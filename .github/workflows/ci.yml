@@ -25,7 +25,7 @@ jobs:
     name: version sync
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: scripts/prepare-release.sh --check
       - run: scripts/test-prepare-release.sh
 
@@ -33,10 +33,10 @@ jobs:
     name: rustfmt
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: "1.94"
+          toolchain: "1.96"
           components: rustfmt
       - run: cargo fmt --all --check
 
@@ -44,10 +44,10 @@ jobs:
     name: clippy
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: "1.94"
+          toolchain: "1.96"
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --workspace --all-targets -- -D warnings
@@ -79,10 +79,10 @@ jobs:
       TEMPORAL_CLI_VERSION: 1.10.1
       TEMPORAL_CLI_SHA256: 4c1500e2ce2d4de136e5fe8852d9b7f82eb62f19b6b383b3e0c040519a9d20b1
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: "1.94"
+          toolchain: "1.96"
       - uses: Swatinem/rust-cache@v2
       - name: Start Temporal dev server
         # Started before the build so it is ready by the time the tests run. Its
@@ -124,10 +124,10 @@ jobs:
     runs-on: ${{ matrix.runner }}
     needs: [fmt, clippy]
     steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-buildx-action@v3
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
       - name: Build production image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: Dockerfile
@@ -147,7 +147,7 @@ jobs:
     name: Lab contract drift
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Compare the vendored schema with the Lab's
         # meilisearch/lab is private: LAB_REPO_TOKEN is a fine-grained PAT with
         # read access to its contents. Without it (forks, missing secret) the check
