@@ -37,7 +37,7 @@ configMapGenerator:
 
 images:
   - name: ghcr.io/qdequele/glutony
-    newTag: 0.1.0
+    newTag: 0.3.0
 
 commonLabels:
   app.kubernetes.io/part-of: meili-ingest
