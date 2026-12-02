@@ -38,7 +38,7 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/meilisearch/meili-ingest"
-rust-version = "1.94"
+rust-version = "1.96"
 
 [workspace.dependencies]
 # internal
@@ -71,7 +71,7 @@ meili-ingest-source = { path = "crates/source" }
 meili-ingest-archive = { path = "crates/archive" }
 
 # async / runtime
-tokio = { version = "1.47", features = ["full"] }
+tokio = { version = "1.54", features = ["full"] }
 tokio-util = "0.7"
 futures = "0.3"
 async-trait = "0.1"
@@ -94,21 +94,21 @@ base64 = "0.23"
 bytes = "1"
 
 # scheduled sources: sealed secrets, change detection, transparent gzip, cron timezones
-chacha20poly1305 = "0.10"
-rand = "0.9"
+chacha20poly1305 = "0.11"
+rand = "0.10"
 blake3 = "1"
 flate2 = "1"
 chrono-tz = "0.10"
 
 # temporal
-temporalio-sdk = "1.0"
-temporalio-client = "1.0"
-temporalio-common = "1.0"
-temporalio-macros = "1.0"
-temporalio-workflow = "1.0"
+temporalio-sdk = "1.3"
+temporalio-client = "1.3"
+temporalio-common = "1.3"
+temporalio-macros = "1.3"
+temporalio-workflow = "1.3"
 # Pulled in only to turn on `vendored-protox`, which makes Temporal's build compile
 # its protos with the pure-Rust `protox` instead of shelling out to a `protoc` binary.
-temporalio-protos = { version = "0.9", features = ["vendored-protox"] }
+temporalio-protos = { version = "0.12", features = ["vendored-protox"] }
 
 # database
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "chrono", "json", "migrate", "macros"] }
@@ -126,10 +126,10 @@ globset = "0.4"
 regex = "1"
 serde_json_path = "0.7"
 pdf-extract = "0.12"
-lopdf = "0.45"
+lopdf = "0.47"
 docx-rs = { version = "0.4", default-features = false }
-calamine = "0.36"
-scraper = "0.27"
+calamine = "0.39"
+scraper = "0.29"
 # WHATWG encodings, to decode HTML pages declared in a legacy charset.
 encoding_rs = "0.8"
 pulldown-cmark = "0.13"
@@ -138,20 +138,20 @@ csv = "1.4"
 # reads Object Container Files, and `parquet` is used through its Arrow reader.
 rmpv = "1.3"
 rmp-serde = "1.3"
-apache-avro = { version = "0.22", features = ["snappy", "zstandard"] }
+apache-avro = { version = "0.23", features = ["snappy", "zstandard"] }
 # Codecs only, no CLI/async: `flate2-rust_backend` keeps deflate pure-Rust
 # (the bare `flate2` feature leaves the zlib backend unchosen and fails to build).
-parquet = { version = "59", default-features = false, features = ["arrow", "snap", "brotli", "flate2-rust_backend", "lz4", "zstd", "base64"] }
-arrow-array = "59"
-arrow-schema = "59"
-arrow-json = "59"
-zip = { version = "8.6", default-features = false, features = ["deflate"] }
+parquet = { version = "60", default-features = false, features = ["arrow", "snap", "brotli", "flate2-rust_backend", "lz4", "zstd", "base64"] }
+arrow-array = "60"
+arrow-schema = "60"
+arrow-json = "60"
+zip = { version = "9.9", default-features = false, features = ["deflate"] }
 # Archive uploads (`meili-ingest-archive`): tar, plain or inside gzip.
 tar = { version = "0.4", default-features = false }
-quick-xml = "0.41"
+quick-xml = "0.42"
 symphonia = { version = "0.6", default-features = false, features = ["isomp4", "mkv", "ogg", "wav", "aac", "mp3", "alac", "flac", "vorbis", "pcm"] }
 hound = "3.5"
-rubato = "5.0"
+rubato = "5.1"
 
 # Sandboxed scripting for the `document_script` plugin. `sync` makes the engine
 # Send + Sync (the `Plugin` trait requires it), `serde` converts documents to and
@@ -166,7 +166,7 @@ tonic-prost = "0.14"
 tonic-prost-build = "0.14"
 # Pure-Rust protobuf compiler: lets build scripts compile .proto files without a
 # `protoc` binary on the machine.
-protox = "0.9"
+protox = "0.10"
 prost = "0.14"
 
 # errors / logging
@@ -182,8 +182,8 @@ dotenvy = "0.15"
 subtle = "2.6"
 
 # Lab events: HMAC-signed delivery and Prometheus metrics
-hmac = "0.12"
-sha2 = "0.10"
+hmac = "0.13"
+sha2 = "0.11"
 hex = "0.4"
 prometheus = { version = "0.14", default-features = false }
 

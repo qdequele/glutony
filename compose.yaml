@@ -134,13 +134,16 @@ services:
       start_period: 10s
 
   meilisearch:
-    image: getmeili/meilisearch:v1.15
+    image: getmeili/meilisearch:v1.59
     ports:
       - "7700:7700"
     environment:
       MEILI_MASTER_KEY: masterKey
       MEILI_ENV: development
       MEILI_NO_ANALYTICS: "true"
+      # Lets an existing `meili_data` volume written by an older v1.x open in place
+      # after an image bump, instead of refusing to start on a version mismatch.
+      MEILI_EXPERIMENTAL_DUMPLESS_UPGRADE: "true"
     volumes:
       - meili_data:/meili_data
     healthcheck:

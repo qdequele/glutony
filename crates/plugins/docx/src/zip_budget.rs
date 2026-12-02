@@ -50,7 +50,11 @@ pub(crate) fn check(data: &[u8], format: &str, limits: &Limits) -> Result<(), Pl
         let Ok(mut entry) = archive.by_index(index) else {
             continue;
         };
-        let name = entry.name().to_owned();
+        // An undecodable name is still bounded: classify its lossy form.
+        let name = entry
+            .name()
+            .map(|n| n.into_owned())
+            .unwrap_or_else(|_| String::from_utf8_lossy(entry.name_raw()).into_owned());
         let part_cap = match (limits.classify)(&name) {
             Part::Parsed => limits.part,
             Part::Copied => u64::MAX,
@@ -79,6 +83,15 @@ pub(crate) fn check(data: &[u8], format: &str, limits: &Limits) -> Result<(), Pl
             match reader.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => read += n as u64,
+                // zip 9 stops an entry at its declared size with an error. The header
+                // understates the size, so nothing tells how far `docx-rs` (which reads with zip 8 and does not stop there)
+                // would inflate it: refuse it as a forged header.
+                Err(e) if e.to_string().contains("larger than its declared") => {
+                    return Err(PluginError::NonRetryable(format!(
+                        "{format} part `{name}` inflates past its declared {declared} \
+                         bytes; refusing to continue (possible zip bomb)"
+                    )));
+                }
                 // A corrupt stream stops the parser at the same point.
                 Err(_) => break,
             }
@@ -173,7 +186,7 @@ mod tests {
         let mut data = archive(&[("a.xml", 5000)]);
         forge_uncompressed_size(&mut data, 10);
         let m = message(check(&data, "docx", &LIMITS));
-        assert!(m.contains("inflates past the 1000 byte limit"), "{m}");
+        assert!(m.contains("inflates past its declared 10 bytes"), "{m}");
     }
 
     /// Rewrite the uncompressed size of every entry, in the local headers and the

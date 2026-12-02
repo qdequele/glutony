@@ -19,7 +19,7 @@ docker compose down -v        # stop and wipe volumes
 |---|---|---|---|
 | `postgres` | `postgres:17-alpine` | 5432 | control plane database, `postgres`/`dev-password` |
 | `temporal` | `temporalio/temporal:latest` | 7233 gRPC, 8233 UI | `temporal server start-dev`, SQLite on a volume |
-| `meilisearch` | `getmeili/meilisearch:v1.15` | 7700 | master key `masterKey` |
+| `meilisearch` | `getmeili/meilisearch:v1.59` | 7700 | master key `masterKey` |
 | `control-plane` | `Dockerfile.dev` | 9000 | `cargo watch -x "run --bin meili-ingest-control-plane"` |
 | `gateway` | `Dockerfile.dev` | 8080 | standalone mode → local Meilisearch |
 | `worker-general` | `Dockerfile.dev` | — | `TASK_QUEUE=workers-general`; runs AI steps too, so it takes the API keys |
@@ -31,7 +31,7 @@ With OrbStack every container also answers on
 
 ## How hot reload works
 
-Each Rust service is built from `Dockerfile.dev` (`rust:1.94-bookworm` +
+Each Rust service is built from `Dockerfile.dev` (`rust:1.96-bookworm` +
 `cargo-watch`) and declares:
 
 ```yaml

@@ -99,7 +99,7 @@ echo "--- infrastructure"
 PG_CID=$(docker run -d --rm --name "$PG_NAME" -p "${PG_PORT}:5432" \
   -e POSTGRES_PASSWORD=dev postgres:17-alpine)
 MEILI_CID=$(docker run -d --rm --name "$MEILI_NAME" -p "${MEILI_PORT}:7700" \
-  -e MEILI_MASTER_KEY=masterKey -e MEILI_NO_ANALYTICS=true getmeili/meilisearch:v1.15)
+  -e MEILI_MASTER_KEY=masterKey -e MEILI_NO_ANALYTICS=true getmeili/meilisearch:v1.59)
 temporal server start-dev --port "${TEMPORAL_PORT}" --ui-port "${TEMPORAL_UI_PORT}" \
   --db-filename "${WORK}/temporal.db" --log-level warn >"${WORK}/temporal.log" 2>&1 &
 PIDS+=($!)

@@ -79,6 +79,13 @@ Releases are tagged `vX.Y.Z` and build `ghcr.io/qdequele/glutony:X.Y.Z`.
   Unset keeps the wrapper-key rule.
 
 ### Fixed
+- `video_audio` trims the resampler's startup delay the way rubato 5.0.1+ does: a clip
+  shorter than one resampling chunk no longer starts with a few milliseconds of silence
+  (and loses as much off its end), and the first chunk of a longer clip is no longer a
+  mix of shifted and unshifted samples.
+- `docx_extractor` and `xlsx_extractor` refuse a part that inflates past the size its
+  zip header declares (a forged header), whatever its real size: `docx-rs` would inflate
+  it in full. Such a part used to pass when it stayed under the part limit.
 - `job.completed` sends the Meilisearch index the job wrote to as `index_uid`, not the
   pipeline uid (now in `pipeline`); a job that names no index still sends the uid.
 - A cancelled job sends `job.cancelled` instead of a `job.failed` reading
@@ -470,6 +477,15 @@ Releases are tagged `vX.Y.Z` and build `ghcr.io/qdequele/glutony:X.Y.Z`.
   `PARSER_MAX_DECODED_MB` holds for a single huge record too.
 
 ### Changed
+- Dependencies upgraded, majors included: Temporal SDK 1.0 -> 1.3 (protos 0.9 -> 0.12),
+  arrow/parquet 59 -> 60, `apache-avro` 0.22 -> 0.23, `calamine` 0.36 -> 0.39, `scraper`
+  0.27 -> 0.29, `lopdf` 0.45 -> 0.47, `quick-xml` 0.41 -> 0.42, `zip` 8 -> 9, `cfb`
+  0.14 -> 0.16, `jsonschema` 0.45 -> 0.64, `extism` 1.30 -> 1.41 (wasmtime 49), `protox`
+  0.9 -> 0.10, `rubato` 5.0 -> 5.1, and the RustCrypto set (`chacha20poly1305` 0.11, `hmac` 0.13, `sha2` 0.11,
+  `rand` 0.10). Sealed source secrets and Lab event signatures keep their format. The
+  Rust floor moves from 1.94 to 1.96 (wasmtime's), in CI and the Docker images. The dev
+  compose stack runs Meilisearch v1.59 (was v1.15) and opens an older dev volume in place
+  (`MEILI_EXPERIMENTAL_DUMPLESS_UPGRADE`); the Kubernetes manifests run Temporal UI 2.58.1.
 - The vendored `lab-events.schema.json` follows the Lab's: it adds `sync.health_changed`, an
   event only Connect sends. Nothing glutony sends changes.
 - Document ids built from a filename keep its folders: `reports/eu/q3.pdf` gives

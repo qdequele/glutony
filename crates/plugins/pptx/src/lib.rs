@@ -286,7 +286,7 @@ fn notes_target(rels_xml: &str, part: &str) -> Result<Option<String>, quick_xml:
     loop {
         match reader.read_event()? {
             Event::Start(ref tag) | Event::Empty(ref tag)
-                if tag.local_name().as_ref() == b"Relationship" =>
+                if tag.local_name().as_ref() == "Relationship" =>
             {
                 let mut is_notes = false;
                 let mut external = false;
@@ -296,9 +296,9 @@ fn notes_target(rels_xml: &str, part: &str) -> Result<Option<String>, quick_xml:
                         continue;
                     };
                     match attr.key.local_name().as_ref() {
-                        b"Type" => is_notes = value.ends_with("/notesSlide"),
-                        b"TargetMode" => external = value.eq_ignore_ascii_case("External"),
-                        b"Target" => target = Some(value.into_owned()),
+                        "Type" => is_notes = value.ends_with("/notesSlide"),
+                        "TargetMode" => external = value.eq_ignore_ascii_case("External"),
+                        "Target" => target = Some(value.into_owned()),
                         _ => {}
                     }
                 }
@@ -347,7 +347,7 @@ impl Shape {
 /// `p14:type` would work too. Lowercased for case-insensitive comparison.
 fn placeholder_type(tag: &BytesStart<'_>) -> Option<String> {
     for attr in tag.attributes().flatten() {
-        if attr.key.local_name().as_ref() == b"type" {
+        if attr.key.local_name().as_ref() == "type" {
             return attr
                 .normalized_value(XmlVersion::Explicit1_0)
                 .ok()
@@ -365,10 +365,7 @@ fn push_reference(reference: &BytesRef<'_>, out: &mut String) {
         out.push(c);
         return;
     }
-    let Ok(name) = reference.decode() else {
-        return;
-    };
-    match name.as_ref() {
+    match reference.as_ref() {
         "lt" => out.push('<'),
         "gt" => out.push('>'),
         "amp" => out.push('&'),
@@ -402,11 +399,11 @@ fn parse_part(xml: &str, part: &str) -> Result<Vec<Shape>, PluginError> {
             Event::Start(ref tag) | Event::Empty(ref tag) => {
                 let empty = matches!(event, Event::Empty(_));
                 match tag.local_name().as_ref() {
-                    b"sp" if !empty => {
+                    "sp" if !empty => {
                         shapes.push(Shape::default());
                         open.push(shapes.len() - 1);
                     }
-                    b"ph" => {
+                    "ph" => {
                         if let Some(idx) = open.last().copied()
                             && let Some(shape) = shapes.get_mut(idx)
                             && shape.placeholder.is_none()
@@ -414,9 +411,9 @@ fn parse_part(xml: &str, part: &str) -> Result<Vec<Shape>, PluginError> {
                             shape.placeholder = placeholder_type(tag);
                         }
                     }
-                    b"p" if !empty => paragraph = Some(String::new()),
-                    b"t" if !empty => text_depth += 1,
-                    b"br" => {
+                    "p" if !empty => paragraph = Some(String::new()),
+                    "t" if !empty => text_depth += 1,
+                    "br" => {
                         if let Some(buf) = paragraph.as_mut() {
                             buf.push('\n');
                         }
@@ -425,12 +422,12 @@ fn parse_part(xml: &str, part: &str) -> Result<Vec<Shape>, PluginError> {
                 }
             }
             Event::End(ref tag) => match tag.local_name().as_ref() {
-                b"sp" => {
+                "sp" => {
                     if open.len() > 1 {
                         open.pop();
                     }
                 }
-                b"p" => {
+                "p" => {
                     if let Some(buf) = paragraph.take() {
                         let line = buf.trim();
                         if !line.is_empty()
@@ -441,21 +438,17 @@ fn parse_part(xml: &str, part: &str) -> Result<Vec<Shape>, PluginError> {
                         }
                     }
                 }
-                b"t" => text_depth = text_depth.saturating_sub(1),
+                "t" => text_depth = text_depth.saturating_sub(1),
                 _ => {}
             },
             Event::Text(ref text) if text_depth > 0 => {
                 if let Some(buf) = paragraph.as_mut() {
-                    buf.push_str(&text.xml10_content().map_err(|e| {
-                        PluginError::NonRetryable(format!("bad text in `{part}` of the pptx: {e}"))
-                    })?);
+                    buf.push_str(&text.xml10_content());
                 }
             }
             Event::CData(ref data) if text_depth > 0 => {
                 if let Some(buf) = paragraph.as_mut() {
-                    buf.push_str(&data.xml10_content().map_err(|e| {
-                        PluginError::NonRetryable(format!("bad text in `{part}` of the pptx: {e}"))
-                    })?);
+                    buf.push_str(&data.xml10_content());
                 }
             }
             Event::GeneralRef(ref reference) if text_depth > 0 => {
@@ -586,7 +579,8 @@ fn extract(ctx: &ActivityContext, blob: Blob, cfg: &Config) -> Result<Vec<Docume
 
     let mut slide_parts: Vec<(u32, String)> = archive
         .file_names()
-        .filter_map(|n| part_number(n, SLIDE_PREFIX).map(|k| (k, n.to_owned())))
+        .filter_map(Result::ok)
+        .filter_map(|n| part_number(&n, SLIDE_PREFIX).map(|k| (k, n.into_owned())))
         .collect();
     // Numeric, NOT lexicographic: slide10.xml comes after slide9.xml.
     slide_parts.sort_by_key(|(number, _)| *number);
@@ -597,7 +591,8 @@ fn extract(ctx: &ActivityContext, blob: Blob, cfg: &Config) -> Result<Vec<Docume
     let notes_parts: BTreeMap<u32, String> = if cfg.include_notes {
         archive
             .file_names()
-            .filter_map(|n| part_number(n, NOTES_PREFIX).map(|k| (k, n.to_owned())))
+            .filter_map(Result::ok)
+            .filter_map(|n| part_number(&n, NOTES_PREFIX).map(|k| (k, n.into_owned())))
             .collect()
     } else {
         BTreeMap::new()

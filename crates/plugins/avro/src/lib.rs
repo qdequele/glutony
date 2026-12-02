@@ -979,7 +979,7 @@ mod tests {
                 ("day", Av::Date(19_000)),
                 ("at", Av::TimestampMillis(1_700_000_000_000)),
                 ("clock", Av::TimeMillis(3_723_000)),
-                ("price", Av::Decimal(Decimal::from(vec![1, 24]))),
+                ("price", Av::Decimal(Decimal::new(vec![1, 24]).unwrap())),
                 ("kind", Av::Enum(1, "B".into())),
                 ("raw", Av::Bytes(vec![1, 2, 3])),
             ]],
@@ -1004,7 +1004,7 @@ mod tests {
         let money = || {
             Av::Record(vec![(
                 "amount".into(),
-                Av::Decimal(Decimal::from(vec![1, 24])),
+                Av::Decimal(Decimal::new(vec![1, 24]).unwrap()),
             )])
         };
         let data = ocf(
@@ -1082,7 +1082,7 @@ mod tests {
                 {"name": "next", "type": ["null", "Node"]}
             ]
         }"#;
-        let amount = || Av::Decimal(Decimal::from(vec![1, 24]));
+        let amount = || Av::Decimal(Decimal::new(vec![1, 24]).unwrap());
         let tail = Av::Record(vec![
             ("amount".into(), amount()),
             ("next".into(), Av::Union(0, Box::new(Av::Null))),
@@ -1465,10 +1465,13 @@ mod tests {
             ("s".into(), Av::String("héllo".into())),
             ("fx".into(), Av::Fixed(4, vec![9, 8, 7, 6])),
             ("e".into(), Av::Enum(1, "LONGER".into())),
-            ("dec".into(), Av::Decimal(Decimal::from(vec![0xff, 0x01]))),
+            (
+                "dec".into(),
+                Av::Decimal(Decimal::new(vec![0xff, 0x01]).unwrap()),
+            ),
             (
                 "decf".into(),
-                Av::Decimal(Decimal::from(vec![0, 0, 0, 0, 0, 1, 2, 3])),
+                Av::Decimal(Decimal::new(vec![0, 0, 0, 0, 0, 1, 2, 3]).unwrap()),
             ),
             ("u".into(), Av::Uuid(Uuid::from_u128(0x1234))),
             ("day".into(), Av::Date(19_000)),

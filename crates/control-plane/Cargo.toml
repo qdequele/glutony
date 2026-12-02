@@ -35,7 +35,7 @@ url.workspace = true
 tokio-util.workspace = true
 subtle.workspace = true
 prometheus.workspace = true
-jsonschema = { version = "0.45", default-features = false }
+jsonschema = { version = "0.64", default-features = false }
 anyhow.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

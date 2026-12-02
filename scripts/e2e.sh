@@ -87,7 +87,7 @@ cargo build -q --bin meili-ingest-gateway --bin meili-ingest-control-plane --bin
 echo "--- infra"
 docker rm -f mi-e2e-pg mi-e2e-meili >/dev/null 2>&1 || true
 docker run -d --rm --name mi-e2e-pg -p "${PG_PORT}:5432" -e POSTGRES_PASSWORD=dev postgres:17-alpine >/dev/null
-docker run -d --rm --name mi-e2e-meili -p "${MEILI_PORT}:7700" -e MEILI_MASTER_KEY=masterKey -e MEILI_NO_ANALYTICS=true getmeili/meilisearch:v1.15 >/dev/null
+docker run -d --rm --name mi-e2e-meili -p "${MEILI_PORT}:7700" -e MEILI_MASTER_KEY=masterKey -e MEILI_NO_ANALYTICS=true getmeili/meilisearch:v1.59 >/dev/null
 temporal server start-dev --headless --port "${TEMPORAL_PORT}" --db-filename "${WORK}/temporal.db" --log-level warn >"${WORK}/temporal.log" 2>&1 &
 PIDS+=($!)
 wait_for "${MEILI_URL}/health" meilisearch
