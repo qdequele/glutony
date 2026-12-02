@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: meili-ingest Gateway API
-  version: 0.1.0
+  version: 0.3.0
   summary: Ingest any content into Meilisearch through configurable pipelines.
   description: |
     The gateway is the public entry point of meili-ingest.

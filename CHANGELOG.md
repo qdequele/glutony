@@ -6,6 +6,8 @@ Releases are tagged `vX.Y.Z` and build `ghcr.io/qdequele/glutony:X.Y.Z`.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-02
+
 ### Added
 - Lab events tell more about how a job ended, for the Lab's emails (the vendored
   `lab-events.schema.json` follows the Lab's). `job.failed` carries a `reason` code
