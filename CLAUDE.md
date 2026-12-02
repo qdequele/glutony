@@ -95,6 +95,9 @@ newest `CHANGELOG.md` section.
   `ghcr.io/qdequele/glutony:X.Y.Z`, publishes the GitHub release and sends
   `glutony-released` to the Lab. Tags come only from that merge: never push
   or move one by hand. Steps: CONTRIBUTING.md, "Releasing".
+  With `ship` ticked the run also waits for the PR's CI, merges it and
+  releases, with no human step: the Lab's Admin > Deploys **Release** button
+  starts it that way.
 - **Contract change** (`docs/openapi.yaml`): merge and release it here, then
   the Lab's Contracts sync PR re-vendors it (or re-vendor in the Lab in the
   same cross-repo task, same branch name, linked PRs). The Lab ships code
