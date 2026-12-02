@@ -10,7 +10,7 @@ Parquet, images, audio, video, …), runs through a DAG of plugin steps
 orchestrated by Temporal, and lands in a Meilisearch index. It runs standalone
 and as the **Pipelines** data plane of the Meilisearch Lab (`../meilisearch-lab`).
 
-100% Rust (edition 2024, Rust 1.94+). The gateway is API-only: the old admin
+100% Rust (edition 2024, Rust 1.96+). The gateway is API-only: the old admin
 `ui/` was removed (any leftover `ui/` folder is untracked build output). Its
 features belong in the Lab console.
 

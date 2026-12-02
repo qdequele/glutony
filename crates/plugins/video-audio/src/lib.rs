@@ -689,19 +689,7 @@ impl StreamResampler {
         while self.pending.len() / self.channels > self.resampler.input_frames_next() {
             let consumed = self.process(None)?;
             self.pending.drain(..consumed * self.channels);
-            let t = self.frames_to_trim;
-            if t > 0 && self.output_len > t {
-                // `process_all_into_buffer` moves `t` frames from `t` to the start of
-                // its buffer (a zero-initialised one, hence the resize).
-                if self.out.len() < 2 * t * self.channels {
-                    self.out.resize(2 * t * self.channels, 0.0);
-                }
-                self.out
-                    .copy_within(t * self.channels..2 * t * self.channels, 0);
-                self.output_len -= t;
-                self.output_offset -= t;
-                self.frames_to_trim = 0;
-            }
+            self.trim();
             if self.frames_to_trim == 0 {
                 // Everything before the write position is final.
                 let done = (self.output_offset - self.flushed) * self.channels;
@@ -723,9 +711,13 @@ impl StreamResampler {
         let left = self.pending.len() / self.channels;
         if left > 0 {
             self.process(Some(left))?;
+            self.trim();
         }
-        while self.output_len < expected {
+        // A delay still to trim comes on top of the expected length: a clip shorter
+        // than one chunk gets its delay trimmed here, while pumping silence.
+        while self.output_len < expected + self.frames_to_trim {
             self.process(Some(0))?;
+            self.trim();
         }
         if expected < self.flushed {
             return Err(PluginError::non_retryable(
@@ -733,6 +725,22 @@ impl StreamResampler {
             ));
         }
         emit(&self.out[..(expected - self.flushed) * self.channels])
+    }
+
+    /// Drop the resampler's startup delay once more than that much output exists:
+    /// `process_all_into_buffer` (rubato 5.0.1+) moves every frame produced so far
+    /// back by the delay. Nothing has been emitted before the trim, so that is the
+    /// first `frames_to_trim` frames of `out`.
+    fn trim(&mut self) {
+        let t = self.frames_to_trim;
+        if t == 0 || self.output_len <= t {
+            return;
+        }
+        debug_assert_eq!(self.flushed, 0, "output is only emitted after the trim");
+        self.out.drain(..t * self.channels);
+        self.output_len -= t;
+        self.output_offset -= t;
+        self.frames_to_trim = 0;
     }
 
     /// Run one chunk and write its output at the current write position. Returns the

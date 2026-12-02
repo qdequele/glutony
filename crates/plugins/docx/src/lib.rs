@@ -542,7 +542,7 @@ mod tests {
         let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
         for i in 0..source.len() {
             let entry = source.by_index(i).unwrap();
-            if entry.name() != name {
+            if entry.name().unwrap() != name {
                 writer.raw_copy_file(entry).unwrap();
             }
         }

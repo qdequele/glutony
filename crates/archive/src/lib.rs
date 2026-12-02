@@ -292,7 +292,11 @@ impl Walker<'_> {
             let (raw_name, safe, is_dir, is_symlink, declared) = {
                 let raw = archive.by_index_raw(i).map_err(corrupt)?;
                 (
-                    raw.name().to_string(),
+                    // zip 9 decodes names on demand; an undecodable one still gets
+                    // reported, lossily, rather than failing the whole archive.
+                    raw.name()
+                        .map(|n| n.into_owned())
+                        .unwrap_or_else(|_| String::from_utf8_lossy(raw.name_raw()).into_owned()),
                     raw.enclosed_name().map(|p| join_components(&p)),
                     raw.is_dir(),
                     raw.is_symlink(),
@@ -543,7 +547,17 @@ impl Walker<'_> {
         // Counted before anything else: bytes inflated for a file that ends up
         // skipped were produced all the same.
         self.decompressed.set(produced.saturating_add(len));
-        read.map_err(|e| Read2::Io(e.to_string()))?;
+        if let Err(e) = read {
+            // zip 9 enforces the declared size itself and fails the read past it, before
+            // handing the extra bytes over. Report it as the check below would, so the
+            // skip reason does not depend on which side noticed. The match is on zip's
+            // message; `a_zip_entry_larger_than_it_declares_is_not_inflated` pins it.
+            let message = e.to_string();
+            if declared.is_some() && message.contains("larger than its declared") {
+                return Err(Read2::Io(DECLARED_SIZE_EXCEEDED.into()));
+            }
+            return Err(Read2::Io(message));
+        }
         if len > left {
             return Err(Read2::Fatal(ArchiveError::TooLarge(
                 self.limits.max_total_bytes,
@@ -553,11 +567,14 @@ impl Walker<'_> {
             return Ok(None);
         }
         if len > bound {
-            return Err(Read2::Io("larger than its declared size".into()));
+            return Err(Read2::Io(DECLARED_SIZE_EXCEEDED.into()));
         }
         Ok(Some(out))
     }
 }
+
+/// Skip reason of an entry that inflates past the size its container declares.
+const DECLARED_SIZE_EXCEEDED: &str = "larger than its declared size";
 
 /// Failure of [`Walker::read_counted`]: an unreadable entry, or a limit that ends the
 /// walk.
@@ -1036,8 +1053,9 @@ mod tests {
             skipped(&events),
             vec![("a", reason), ("b", reason), ("c", reason)]
         );
-        // One byte past the declared size is enough to know.
-        assert_eq!(summary.decompressed_bytes, 6);
+        // zip refuses the read past the declared size itself, before handing any
+        // byte of it over, so nothing is inflated into the walk.
+        assert_eq!(summary.decompressed_bytes, 0);
     }
 
     #[test]

@@ -424,7 +424,7 @@ fn element_sizes(array: &dyn Array) -> Result<Vec<u64>, PluginError> {
             let width = usize::try_from(list.value_length()).unwrap_or(0);
             (0..n)
                 .map(|i| {
-                    let start = usize::try_from(list.value_offset(i)).unwrap_or(0);
+                    let start = list.value_offset_at(i);
                     node_over(&items, start..start + width)
                 })
                 .collect()

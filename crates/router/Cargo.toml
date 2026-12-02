@@ -17,4 +17,4 @@ serde_json.workspace = true
 [dev-dependencies]
 # Builds real OLE compound files for the detection tests; already in the tree
 # through `infer`.
-cfb = "0.14"
+cfb = "0.16"

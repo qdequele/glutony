@@ -16,7 +16,7 @@
 # all hidden by the volume. Now the first `cargo watch` compiles into the volume
 # once and every service reuses it.
 
-FROM rust:1.94-bookworm
+FROM rust:1.96-bookworm
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends pkg-config libssl-dev curl \

@@ -7,7 +7,7 @@
 use base64::Engine as _;
 use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
-use rand::RngCore;
+use rand::Rng;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -61,9 +61,9 @@ impl SecretKey {
         let cipher = ChaCha20Poly1305::new(&self.0);
         let mut nonce_bytes = [0u8; NONCE_LEN];
         rand::rng().fill_bytes(&mut nonce_bytes);
-        let nonce = Nonce::from_slice(&nonce_bytes);
+        let nonce = Nonce::from(nonce_bytes);
         let ciphertext = cipher
-            .encrypt(nonce, plaintext)
+            .encrypt(&nonce, plaintext)
             .map_err(|_| SourceError::Seal("encryption failed".into()))?;
         let mut out = Vec::with_capacity(1 + NONCE_LEN + ciphertext.len());
         out.push(VERSION);
@@ -83,9 +83,10 @@ impl SecretKey {
                 sealed[0]
             )));
         }
-        let nonce = Nonce::from_slice(&sealed[1..1 + NONCE_LEN]);
+        let nonce = Nonce::try_from(&sealed[1..1 + NONCE_LEN])
+            .map_err(|_| SourceError::Seal("malformed nonce".into()))?;
         ChaCha20Poly1305::new(&self.0)
-            .decrypt(nonce, &sealed[1 + NONCE_LEN..])
+            .decrypt(&nonce, &sealed[1 + NONCE_LEN..])
             .map_err(|_| SourceError::Seal("decryption failed: wrong key or tampered value".into()))
     }
 }
