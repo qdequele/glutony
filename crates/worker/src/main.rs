@@ -75,6 +75,28 @@ async fn main() -> anyhow::Result<()> {
             .context("invalid SOURCE_FETCH_HOSTS")?;
     tracing::info!(policy = ?fetch_policy, "fetch host policy (sources and URL refs)");
 
+    // Can this worker resolve what it fetches? Logged on change and reported to the
+    // control plane, which the gateway's /health reads (`workers.fetch`).
+    let probe_host = meili_ingest_worker::egress_probe::probe_host(
+        std::env::var(meili_ingest_worker::egress_probe::PROBE_HOST_ENV)
+            .ok()
+            .as_deref(),
+    )?;
+    match probe_host {
+        Some(host) => {
+            tokio::spawn(
+                meili_ingest_worker::egress_probe::EgressProbe::new(
+                    host,
+                    &config.task_queue,
+                    config.control_plane_url.clone(),
+                    config.control_plane_token.clone(),
+                )
+                .run(meili_ingest_worker::egress_probe::PROBE_INTERVAL),
+            );
+        }
+        None => tracing::info!("FETCH_PROBE_HOST=off: this worker does not probe its DNS"),
+    }
+
     // Blob store
     let blob = match &config.blob_store_url {
         Some(url) => BlobStore::from_url(url).context("invalid BLOB_STORE_URL")?,

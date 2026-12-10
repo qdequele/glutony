@@ -104,7 +104,25 @@ paths:
                       usage_analytics:
                         type: boolean
                         description: "`GET /usage` is configured (otherwise it answers `501`)."
-              example: { "status": "ok", "version": "1.2.3", "tenant_id": null, "features": { "usage_analytics": false } }
+                  workers:
+                    type: object
+                    description: |
+                      What the workers report about their own network, which is not the
+                      gateway's. Read from memory (refreshed every 30 s in the
+                      background), so `/health` never waits on a worker. Older gateways
+                      do not send it.
+                    required: [fetch]
+                    properties:
+                      fetch:
+                        type: string
+                        enum: [ok, failing, unknown]
+                        description: |
+                          Whether the workers can resolve the hosts they fetch (`{"url": …}`
+                          refs, scheduled sources). Each worker resolves `FETCH_PROBE_HOST`
+                          every minute. `failing`: at least one cannot, and jobs that fetch a
+                          URL fail on it. `unknown`: no recent report (no worker running,
+                          `FETCH_PROBE_HOST=off`, or the control plane unreachable).
+              example: { "status": "ok", "version": "1.2.3", "tenant_id": null, "features": { "usage_analytics": false }, "workers": { "fetch": "ok" } }
 
   /ingest:
     post:
