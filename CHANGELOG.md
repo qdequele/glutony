@@ -6,6 +6,8 @@ Releases are tagged `vX.Y.Z` and build `ghcr.io/qdequele/glutony:X.Y.Z`.
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-10
+
 ### Security
 - serde_json 1.0.157 (was 1.0.154), for RUSTSEC-2026-0649, RUSTSEC-2026-0650 and
   RUSTSEC-2026-0659 (a `RawValue` that skips JSON validation, a stack overflow
