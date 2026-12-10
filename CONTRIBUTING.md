@@ -47,7 +47,8 @@ Releases are automated; nobody edits a version or pushes a tag by hand.
    `info.version` in `docs/openapi.yaml` and the image `newTag` in
    `k8s/kustomization.yaml` (`X.Y.Z`, no `v`), and folds `Unreleased` into
    `## [X.Y.Z] - YYYY-MM-DD`. It opens or refreshes the PR
-   `chore(release): vX.Y.Z` and dispatches CI on it.
+   `chore(release): vX.Y.Z`, which gets its ordinary CI run (with
+   `RELEASE_PR_TOKEN`; without it the workflow dispatches CI on the branch).
 3. **Merge the release PR** on green. `release-on-merge.yml` tags the merge
    commit `vX.Y.Z` and runs `release.yml`: the multi-arch image
    `ghcr.io/qdequele/glutony:X.Y.Z` (plus `X.Y` and `latest`), the GitHub
@@ -81,3 +82,10 @@ GitHub's "Draft a new release" form: it tags `main` as it is, unbumped.
 Repository setup: Settings > Actions > General > "Allow GitHub Actions to
 create and approve pull requests". Optional secret `LAB_DISPATCH_TOKEN`: a
 fine-grained token with Contents read and write on `meilisearch/lab`.
+Recommended secret `RELEASE_PR_TOKEN`: a fine-grained token (or a GitHub App
+token) with Contents and Pull requests read and write on this repository.
+"Prepare release" pushes the release branch and opens the PR with it, so the
+PR gets its own `pull_request` CI run. Without it the PR is opened with
+`GITHUB_TOKEN`, which starts no workflow: GitHub records an empty CI run on the
+PR that ends red (ignore it), and the workflow dispatches CI on the branch
+instead, which is the run that counts.
