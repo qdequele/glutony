@@ -118,7 +118,9 @@ When a step's input is a URL (`POST /ingest {"url": ...}`), the worker fetches i
 before the plugin runs. A transport error, `408`, `429` or `5xx` goes through the
 step's retry policy; any other `4xx` (`404`, `403`, `410`…), including one returned
 after a redirect, fails the step at once, since the same request gets the same
-answer. A URL refused by `SOURCE_FETCH_HOSTS` is non-retryable too, and so is an
+answer. A host that does not resolve on the worker goes through the retry policy
+too (a `dns:` error, not a refusal: the worker's resolver may be down). A URL
+refused by `SOURCE_FETCH_HOSTS` is non-retryable, and so is an
 object ref (`{"s3": ...}`) the deployment refuses (the blob store's own bucket, or a
 bucket outside `OBJECT_REF_BUCKETS`; see
 [object refs](/deployment/environment-variables#object-refs)).

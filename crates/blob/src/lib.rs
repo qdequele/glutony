@@ -104,6 +104,12 @@ pub enum BlobError {
     /// request was sent to it. Permanent: retrying fetches the same forbidden address.
     #[error("blocked url: {0}")]
     Blocked(String),
+    /// The [`FetchGuard`] could not decide on a URL because its host did not resolve
+    /// (the resolver was unreachable or answered with an error). Nothing was refused
+    /// and nothing was requested; it may clear up, so it is retried, unlike
+    /// [`BlobError::Blocked`].
+    #[error("dns: {0}")]
+    Dns(String),
     /// A URL fetch got a client error other than 408 / 429 (404, 403, 410, ...), on the
     /// URL itself or on a redirect target, or a URL or object ref turned out larger than
     /// the ref size cap ([`BlobStore::with_ref_max_bytes`]). Permanent: the same request
@@ -382,10 +388,30 @@ async fn tenant_store(
 /// the policy's crate.
 #[async_trait::async_trait]
 pub trait UrlCheck: Send + Sync {
-    /// `Err(reason)` refuses the URL. `list_allowed` says whether the reason may
-    /// describe the policy (what is allowed): `false` for a tenant's fetch, see
-    /// [`BlobStore::with_guard_disclosure`].
-    async fn check(&self, url: &Url, list_allowed: bool) -> Result<(), String>;
+    /// `Ok(())` allows the URL. [`UrlCheckError::Refused`] refuses it for good;
+    /// [`UrlCheckError::Unresolved`] means the check could not be made (DNS failed).
+    /// `list_allowed` says whether a refusal may describe the policy (what is
+    /// allowed): `false` for a tenant's fetch, see [`BlobStore::with_guard_disclosure`].
+    async fn check(&self, url: &Url, list_allowed: bool) -> Result<(), UrlCheckError>;
+}
+
+/// Why a [`UrlCheck`] did not allow a URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UrlCheckError {
+    /// The policy forbids the URL. Permanent: becomes [`BlobError::Blocked`].
+    Refused(String),
+    /// The host could not be resolved, so the policy could not be applied. Says
+    /// nothing about the URL itself and may clear up: becomes [`BlobError::Dns`].
+    Unresolved(String),
+}
+
+impl From<UrlCheckError> for BlobError {
+    fn from(e: UrlCheckError) -> Self {
+        match e {
+            UrlCheckError::Refused(reason) => BlobError::Blocked(reason),
+            UrlCheckError::Unresolved(reason) => BlobError::Dns(reason),
+        }
+    }
 }
 
 /// Guarded fetching of [`ContentRef::Url`]: a [`UrlCheck`] plus a client that never
@@ -446,10 +472,7 @@ impl FetchGuard {
         let mut current = url.clone();
         let mut hops = 0usize;
         loop {
-            self.check
-                .check(&current, self.list_allowed)
-                .await
-                .map_err(BlobError::Blocked)?;
+            self.check.check(&current, self.list_allowed).await?;
             let response = self
                 .http
                 .get(current.clone())
@@ -1361,7 +1384,7 @@ mod tests {
 
     #[async_trait::async_trait]
     impl UrlCheck for AllowOnly {
-        async fn check(&self, url: &Url, _list_allowed: bool) -> Result<(), String> {
+        async fn check(&self, url: &Url, _list_allowed: bool) -> Result<(), UrlCheckError> {
             let authority = format!(
                 "{}:{}",
                 url.host_str().unwrap_or_default(),
@@ -1370,8 +1393,20 @@ mod tests {
             if self.0.contains(&authority) {
                 Ok(())
             } else {
-                Err(format!("{url} is not allowed"))
+                Err(UrlCheckError::Refused(format!("{url} is not allowed")))
             }
+        }
+    }
+
+    /// A check whose resolver is down: every URL is unresolved.
+    struct ResolverDown;
+
+    #[async_trait::async_trait]
+    impl UrlCheck for ResolverDown {
+        async fn check(&self, url: &Url, _list_allowed: bool) -> Result<(), UrlCheckError> {
+            Err(UrlCheckError::Unresolved(format!(
+                "could not resolve {url}: Temporary failure in name resolution"
+            )))
         }
     }
 
@@ -1401,6 +1436,24 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, BlobError::Blocked(_)), "{err:?}");
         assert!(forbidden.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_dns_failure_in_the_guard_is_not_a_refusal() {
+        let server = MockServer::start().await;
+        let store = BlobStore::memory().with_fetch_guard(FetchGuard::new(Arc::new(ResolverDown)));
+        let err = store
+            .fetch_ref(
+                &url_ref(format!("{}/doc.json", server.uri())),
+                &reqwest::Client::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, BlobError::Dns(_)), "{err:?}");
+        let shown = err.to_string();
+        assert!(!shown.contains("blocked"), "{shown}");
+        assert!(shown.contains("Temporary failure"), "{shown}");
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]
