@@ -186,6 +186,8 @@ async fn main() -> anyhow::Result<()> {
     if let Some(lab) = lab {
         state = state.with_lab(lab);
     }
+    // `workers.fetch` in /health: read the workers' egress probes in the background.
+    tokio::spawn(state.worker_health.clone().run(state.control_plane.clone()));
     let app = meili_ingest_gateway::router(state);
 
     let listener = tokio::net::TcpListener::bind(&bind)

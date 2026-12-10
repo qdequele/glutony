@@ -12,6 +12,7 @@ pub mod blob_sweep;
 pub mod config;
 pub mod connection;
 pub mod dag;
+pub mod egress_probe;
 pub mod fetch_guard;
 pub mod registry;
 pub mod source_activity;

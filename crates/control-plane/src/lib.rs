@@ -14,7 +14,8 @@
 //! * the Lab credit pre-check workers run before a source run
 //!   (`/internal/lab/credits/{account_id}`);
 //! * the tenant's Lab Gateway target workers fetch before an AI step
-//!   (`/internal/lab/ai/{account_id}`).
+//!   (`/internal/lab/ai/{account_id}`);
+//! * whether the workers can resolve what they fetch (`/internal/workers/egress`).
 //!
 //! The binary lives in `main.rs`; everything else is exposed as a library so the
 //! router can be exercised in tests without opening a socket.
@@ -35,6 +36,7 @@ pub mod plugins;
 pub mod resolver;
 pub mod retention;
 pub mod sources;
+pub mod workers;
 
 use axum::extract::{FromRequest, Request, State};
 use axum::http::StatusCode;
@@ -78,6 +80,8 @@ pub struct AppState {
     /// Days after a job ended before its blobs are deleted (`BLOB_TTL_DAYS`); `0`
     /// keeps them.
     pub blob_ttl_days: u32,
+    /// The workers' latest egress probes (`/internal/workers/egress`).
+    pub worker_egress: workers::EgressBoard,
 }
 
 impl AppState {
@@ -93,6 +97,7 @@ impl AppState {
             lab_ai: None,
             tenants: false,
             blob_ttl_days: jobs::DEFAULT_BLOB_TTL_DAYS,
+            worker_egress: workers::EgressBoard::default(),
         }
     }
 
@@ -351,6 +356,10 @@ pub fn app(state: AppState) -> Router {
             get(lab_credits::check_credits),
         )
         .route("/internal/lab/ai/{account_id}", get(lab_ai::get_ai_target))
+        .route(
+            "/internal/workers/egress",
+            get(workers::get_egress).post(workers::record_egress),
+        )
         .layer(middleware::from_fn_with_state(
             state.clone(),
             require_internal_token,

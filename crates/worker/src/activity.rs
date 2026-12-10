@@ -452,6 +452,11 @@ impl StepActivities {
                 BlobError::Blocked(_) => {
                     PluginError::NonRetryable(format!("refusing to fetch the step input: {e}"))
                 }
+                // The host did not resolve: nothing was refused, and a resolver that is
+                // down or flaky comes back. Retried, and not called "blocked".
+                BlobError::Dns(_) => {
+                    PluginError::Retryable(format!("could not look up the step input's host: {e}"))
+                }
                 // A 404 / 403 / 410 ... answers the same way on every attempt.
                 BlobError::Rejected(_) => {
                     PluginError::NonRetryable(format!("failed to resolve step input: {e}"))
@@ -1699,6 +1704,31 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("Loopback"), "{err}");
+    }
+
+    /// A DNS failure (here a name that can never resolve) is not a policy refusal: the
+    /// step is retried, and its error neither says "blocked" nor blames
+    /// SOURCE_FETCH_HOSTS. Production reported a worker whose resolver was unreachable
+    /// as "blocked url ... non-retryable".
+    #[tokio::test]
+    async fn a_host_that_does_not_resolve_is_retryable_and_not_blocked() {
+        let a = guarded_acts("public");
+        let err = a
+            .run_step(
+                &PluginContext::noop(),
+                step_input(
+                    "echo",
+                    url_input("https://no-such-host.invalid/posts?userId=1".into()),
+                ),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, PluginError::Retryable(_)), "{err:?}");
+        let err = err.to_string();
+        assert!(err.contains("could not look up"), "{err}");
+        assert!(err.contains("no-such-host.invalid"), "{err}");
+        assert!(!err.contains("blocked"), "{err}");
+        assert!(!err.contains("SOURCE_FETCH_HOSTS"), "{err}");
     }
 
     #[tokio::test]

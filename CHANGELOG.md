@@ -6,6 +6,24 @@ Releases are tagged `vX.Y.Z` and build `ghcr.io/qdequele/glutony:X.Y.Z`.
 
 ## [Unreleased]
 
+### Added
+- `GET /health` reports `workers.fetch` (`ok`, `failing` or `unknown`): whether the
+  workers can resolve the hosts they fetch. Each worker resolves `FETCH_PROBE_HOST`
+  (default `example.com`, `off` to disable) every minute, logs an error when lookups
+  start failing, and reports to the control plane (`/internal/workers/egress`); the
+  gateway reads the aggregate in the background, so `/health` stays as cheap as before.
+  A worker's network is not the gateway's: `/health` used to say `ok` while every
+  `{"url": …}` job failed.
+
+### Fixed
+- A `{"url": …}` ref whose host does not resolve on the worker (resolver unreachable,
+  transient DNS error) is no longer reported as `blocked url … (URL refs obey
+  SOURCE_FETCH_HOSTS)` and is no longer non-retryable: the step fails with `could not
+  look up the step input's host: dns: …` and Temporal retries it. Only a real
+  `SOURCE_FETCH_HOSTS` refusal (a private address, a host outside an allowlist, a
+  forbidden scheme) stays a permanent `blocked url`. Scheduled sources already
+  retried DNS failures.
+
 ## [0.3.1] - 2026-12-10
 
 ### Security

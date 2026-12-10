@@ -808,3 +808,58 @@ async fn ai_target_needs_the_control_plane_token() {
     .await;
     assert_eq!(status, StatusCode::OK);
 }
+
+/// Workers post their egress probe; the gateway reads the aggregate. Both need the
+/// token, and neither touches the database.
+#[tokio::test]
+async fn worker_egress_reports_add_up_behind_the_token() {
+    use meili_ingest_control_plane::workers::{EgressSummary, FetchStatus};
+    let app = app(state().with_internal_token(Some("cp-token".into())));
+    let authed =
+        |req: axum::http::request::Builder| req.header(header::AUTHORIZATION, "Bearer cp-token");
+    let get = || {
+        authed(Request::get("/internal/workers/egress"))
+            .body(Body::empty())
+            .unwrap()
+    };
+    let post = |body: &str| {
+        authed(Request::post("/internal/workers/egress"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+
+    let (status, _) = call(
+        app.clone(),
+        Request::get("/internal/workers/egress")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (status, body) = call(app.clone(), get()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json::<EgressSummary>(&body).fetch, FetchStatus::Unknown);
+
+    let (status, _) = call(
+        app.clone(),
+        post(r#"{"worker":"workers-io/1","task_queue":"workers-io","probe_host":"example.com","ok":false,"error":"Temporary failure in name resolution"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, body) = call(app.clone(), get()).await;
+    let summary: EgressSummary = json(&body);
+    assert_eq!(summary.fetch, FetchStatus::Failing);
+    assert_eq!(
+        summary.workers[0].report.error.as_deref(),
+        Some("Temporary failure in name resolution")
+    );
+
+    let (status, _) = call(
+        app.clone(),
+        post(r#"{"worker":"","task_queue":"workers-io","probe_host":"example.com","ok":true}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+}

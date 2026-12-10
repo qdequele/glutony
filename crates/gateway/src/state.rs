@@ -997,6 +997,26 @@ impl ControlPlaneClient {
         Ok(deleted.archived_sources)
     }
 
+    /// `GET /internal/workers/egress`: the workers' egress probes, aggregated. Bounded
+    /// to a few seconds: a slow control plane must not hold the refresher.
+    pub async fn worker_fetch_status(
+        &self,
+    ) -> Result<crate::worker_health::FetchStatus, GatewayError> {
+        #[derive(serde::Deserialize)]
+        struct Summary {
+            fetch: crate::worker_health::FetchStatus,
+        }
+        let summary: Summary = self
+            .send_json(
+                self.http
+                    .get(self.url("/internal/workers/egress"))
+                    .timeout(std::time::Duration::from_secs(5)),
+                "worker egress",
+            )
+            .await?;
+        Ok(summary.fetch)
+    }
+
     /// `GET /plugins`.
     pub async fn list_plugins(&self) -> Result<Vec<PluginManifest>, GatewayError> {
         self.send_json(self.http.get(self.url("/plugins")), "list plugins")
@@ -1068,6 +1088,9 @@ pub struct AppState {
     /// Bound on the request bodies the ingest routes hold at once
     /// (`MAX_INFLIGHT_UPLOAD_MB`).
     pub upload_budget: UploadBudget,
+    /// Whether the workers can resolve what they fetch, as last read from the control
+    /// plane (`workers.fetch` in `/health`).
+    pub worker_health: crate::worker_health::WorkerHealth,
 }
 
 impl std::fmt::Debug for AppState {
@@ -1106,6 +1129,7 @@ impl AppState {
             fetch_policy: meili_ingest_source::HostPolicy::default(),
             probe_http: meili_ingest_source::ResolveRuntime::http_client(),
             lab: None,
+            worker_health: crate::worker_health::WorkerHealth::default(),
         }
     }
 

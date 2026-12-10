@@ -18,6 +18,7 @@ pub mod routes;
 pub mod schedules;
 pub mod sources;
 pub mod state;
+pub mod worker_health;
 
 use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::header::CONTENT_LENGTH;
@@ -48,6 +49,12 @@ async fn health(
         "tenant_id": context::resolve_tenant_id(&headers, &state.config).ok().flatten(),
         "features": {
             "usage_analytics": state.config.usage_api.is_some(),
+        },
+        // Read from memory, refreshed in the background (`worker_health`): the
+        // gateway's network is not the workers', and a worker that cannot resolve a
+        // host fails every URL job while this gateway is fine.
+        "workers": {
+            "fetch": state.worker_health.fetch(std::time::Instant::now()),
         },
     }))
 }
@@ -595,15 +602,47 @@ mod tests {
         // The UI reads these to render the tenant and to hide features that are off.
         assert_eq!(body["features"]["usage_analytics"], false);
         assert!(body["tenant_id"].is_null());
+        // No worker report read yet: the gateway does not pretend to know.
+        assert_eq!(body["workers"]["fetch"], "unknown");
         assert_matches_openapi("GET", "/health", 200, &body);
         let documented = &openapi_spec()["paths"]["/health"]["get"]["responses"]["200"]["content"]
             ["application/json"]["schema"]["properties"];
-        for field in ["version", "tenant_id", "features"] {
+        for field in ["version", "tenant_id", "features", "workers"] {
             assert!(
                 documented[field].is_object(),
                 "/health returns `{field}`; docs/openapi.yaml must declare it"
             );
         }
+    }
+
+    /// The workers' egress probes show in /health once read, and /health itself never
+    /// calls the control plane.
+    #[tokio::test]
+    async fn health_shows_workers_that_cannot_resolve() {
+        use crate::worker_health::FetchStatus;
+        let server = MockServer::start().await;
+        let state = crate::AppState::new(
+            GatewayConfig {
+                control_plane_url: server.uri(),
+                ..GatewayConfig::default()
+            },
+            std::sync::Arc::new(FakeStarter::default()),
+            meili_ingest_blob::BlobStore::memory(),
+            reqwest::Client::new(),
+        );
+        state
+            .worker_health
+            .set(FetchStatus::Failing, std::time::Instant::now());
+        let resp = crate::router(state)
+            .oneshot(Request::get("/health").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = json_body(resp).await;
+        assert_eq!(body["status"], "ok");
+        assert_eq!(body["workers"]["fetch"], "failing");
+        assert_matches_openapi("GET", "/health", 200, &body);
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]
