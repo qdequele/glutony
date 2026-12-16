@@ -20,6 +20,11 @@ Releases are tagged `vX.Y.Z` and build `ghcr.io/qdequele/glutony:X.Y.Z`.
   `/internal/accounts/*` routes are no longer called.
 - The vendored `lab-events.schema.json` follows the Lab's (`project_id`, the
   deprecated `credits` usage field removed).
+- A refusal by the Lab's balance pre-check (`402 insufficient_credits`, unchanged
+  code) says why, from the optional `reason` of `GET /internal/projects/{id}`: the
+  team has no balance left, the project is over its monthly budget, or it is
+  inactive. Messages and docs say "balance" instead of "credits"; error codes,
+  internal routes, metrics and Tinybird columns keep their names.
 
 ### Added
 - `GET /health` reports `workers.fetch` (`ok`, `failing` or `unknown`): whether the

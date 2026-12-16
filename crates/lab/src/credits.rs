@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use crate::{LabCredentials, LabError, ProjectLookup, fetch_project, is_lab_project};
+use crate::{LabCredentials, LabError, ProjectLookup, SpendRefusal, fetch_project, is_lab_project};
 
 /// A lookup younger than this is reused without asking the Lab.
 pub const FRESH_FOR: Duration = Duration::from_secs(30);
@@ -103,8 +103,9 @@ pub enum CreditDecision {
     /// tenant): nothing is billed for it, so nothing is checked and the Lab is not
     /// asked.
     NotALabProject,
-    /// The project is inactive or its balance is 0 or less (HTTP 402
-    /// `insufficient_credits` for the callers). Carries a message for the client.
+    /// The project is inactive, its team's balance is used up or it reached its monthly
+    /// budget (HTTP 402 `insufficient_credits` for the callers). Carries a message for the
+    /// client that says which.
     NoCredits(String),
     /// The Lab cannot answer and no cached lookup is recent enough (HTTP 503
     /// `lab_unavailable`): fail closed. Carries a message for the client.
@@ -118,6 +119,23 @@ impl CreditDecision {
             Self::NoCredits(m) | Self::Unavailable(m) => Some(m),
             Self::Allowed | Self::NotALabProject => None,
         }
+    }
+}
+
+/// The client message of a refusal: what stops the project, and what lifts it.
+pub fn refusal_message(project_id: &str, refusal: SpendRefusal) -> String {
+    match refusal {
+        SpendRefusal::Inactive => format!(
+            "project {project_id} is not active in the Lab (deleted, unknown, or its team \
+             is inactive); nothing runs for it"
+        ),
+        SpendRefusal::Balance => {
+            format!("project {project_id}'s team has no balance left; top up in the Lab console")
+        }
+        SpendRefusal::Budget => format!(
+            "project {project_id} is over its monthly budget; raise it in the Lab console or \
+             wait for next month"
+        ),
     }
 }
 
@@ -194,17 +212,13 @@ impl ProjectCreditCache {
             return CreditDecision::NotALabProject;
         }
         match self.lookup(project_id).await {
-            Some(lookup) if !lookup.active => CreditDecision::NoCredits(format!(
-                "project {project_id} is not active in the Lab (deleted, unknown, or its team \
-                 is inactive); nothing runs for it"
-            )),
-            Some(lookup) if !lookup.can_spend() => CreditDecision::NoCredits(format!(
-                "project {project_id} has no credits left; top up in the Lab console"
-            )),
-            Some(_) => CreditDecision::Allowed,
+            Some(lookup) => match lookup.refusal() {
+                None => CreditDecision::Allowed,
+                Some(refusal) => CreditDecision::NoCredits(refusal_message(project_id, refusal)),
+            },
             // Fail closed, as Scrapix does: money is checked or the work waits.
             None => CreditDecision::Unavailable(format!(
-                "the Lab has been unreachable for more than {}s; cannot check project {project_id}'s credits",
+                "the Lab has been unreachable for more than {}s; cannot check project {project_id}'s balance",
                 STALE_FOR.as_secs()
             )),
         }
@@ -318,6 +332,33 @@ mod tests {
         let d = cache(&lab).check(PROJECT).await;
         assert!(is_no_credits(&d), "{d:?}");
         assert!(d.message().unwrap().contains(PROJECT), "{d:?}");
+    }
+
+    #[tokio::test]
+    async fn the_refusal_says_budget_or_balance_as_the_lab_does() {
+        for (reason, says) in [
+            (serde_json::json!("budget"), "over its monthly budget"),
+            (serde_json::json!("balance"), "no balance left"),
+            // A Lab that predates `reason`: the balance, its only cause then.
+            (serde_json::Value::Null, "no balance left"),
+        ] {
+            let lab = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path(format!("/internal/projects/{PROJECT}")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "project_id": PROJECT, "account_id": TEAM, "active": true,
+                    "balance_micro_usd": 10, "can_spend": false, "reason": reason,
+                    "cache_ttl": 30
+                })))
+                .mount(&lab)
+                .await;
+            let d = cache(&lab).check(PROJECT).await;
+            assert!(is_no_credits(&d), "{d:?}");
+            let message = d.message().unwrap();
+            assert!(message.contains(says), "{reason}: {message}");
+            assert!(message.contains(PROJECT), "{message}");
+            assert!(!message.contains("credit"), "{message}");
+        }
     }
 
     #[tokio::test]

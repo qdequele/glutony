@@ -373,13 +373,16 @@ impl SourceActivities {
             // The control plane's message already names the project.
             let msg = match detail {
                 Some(d) => format!("source run refused: {d}"),
-                None => format!("project {project} has no Lab credits left; source run refused"),
+                None => format!(
+                    "project {project} may not spend in the Lab (no balance left, over its \
+                     monthly budget, or inactive); source run refused"
+                ),
             };
             return Err(PluginError::NonRetryable(msg));
         }
         Err(PluginError::Retryable(format!(
             "credit check for project {project}: control plane returned {status}; \
-             the run does not start until the credits can be checked"
+             the run does not start until the balance can be checked"
         )))
     }
 
@@ -1496,7 +1499,7 @@ mod tests {
             lab_row(&files),
             pipeline(true),
             ResponseTemplate::new(402).set_body_json(serde_json::json!({
-                "error": format!("project {LAB_PROJECT} has no credits left; top up in the Lab console"),
+                "error": format!("project {LAB_PROJECT} is over its monthly budget; raise it in the Lab console or wait for next month"),
                 "code": "insufficient_credits"
             })),
         )
@@ -1510,8 +1513,8 @@ mod tests {
         assert!(
             matches!(&err, PluginError::NonRetryable(m)
             if m == &format!(
-                "source run refused: project {LAB_PROJECT} has no credits left; \
-                 top up in the Lab console"
+                "source run refused: project {LAB_PROJECT} is over its monthly budget; \
+                 raise it in the Lab console or wait for next month"
             )),
             "the run fails now and the next tick tries again: {err:?}"
         );
@@ -1630,7 +1633,10 @@ mod tests {
             .expect_err("no credits");
         assert!(
             matches!(&err, PluginError::NonRetryable(m)
-                if m == &format!("project {LAB_PROJECT} has no Lab credits left; source run refused")),
+            if m == &format!(
+                "project {LAB_PROJECT} may not spend in the Lab (no balance left, over its \
+                 monthly budget, or inactive); source run refused"
+            )),
             "{err:?}"
         );
     }

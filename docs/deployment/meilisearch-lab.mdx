@@ -1,6 +1,6 @@
 ---
 title: Meilisearch Lab
-description: Run glutony as a Meilisearch Lab data plane - tenants, management auth, usage events, credit pre-check
+description: Run glutony as a Meilisearch Lab data plane - tenants, management auth, usage events, balance pre-check
 ---
 
 glutony runs on its own. The Meilisearch Lab plugs into it through three seams,
@@ -54,7 +54,7 @@ project's rows together with the global and built-in ones every tenant sees, so 
 Lab keeps the rows whose `tenant_id` is the project and deletes each with
 `DELETE /sources/{uid}` (which also removes its schedule), `DELETE /pipelines/{name}`
 and `DELETE /connections/{uid}`; a `404` means already gone. Jobs are not deleted:
-from then on the credit pre-check refuses new work for the project (`402`), and its
+from then on the balance pre-check refuses new work for the project (`402`), and its
 AI steps get no Gateway key.
 
 ## Reporting to the Lab
@@ -146,7 +146,7 @@ Then the job's one lifecycle event, with id `<UUIDv5 of job:{job_id}:lifecycle>`
 |---|---|
 | `invalid_config` | The pipeline does not validate, a step's config is invalid (`InvalidConfig`), or the indexer names a connection the tenant does not have. |
 | `invalid_input` | A step could not read its input (`InvalidInput`). |
-| `insufficient_credits` | The Lab credit check answered 402. |
+| `insufficient_credits` | The Lab balance check answered 402: the team's balance is used up, the project is over its monthly budget, or it is inactive. The code keeps its name. |
 | `gateway_budget_exhausted` | The team's AI Gateway answered 402. |
 | `no_gateway` | An AI step had no Gateway to call (`no_gateway`, `token_required`). |
 | `destination_auth` | Meilisearch refused the key (401/403). |
@@ -170,10 +170,10 @@ retried recording reports the same change once. `consecutive_failures` counts th
 failed runs in a row (0 when `ok`). `reason` is `source_auth` (the source answered
 401/403), `source_not_found` (404/410), `source_unreachable` (a network failure, a
 timeout or a 5xx that outlived the retries), `insufficient_credits` (402, or the Lab
-credit check), the failed job's reason when the run's jobs failed, or `internal`.
+balance check), the failed job's reason when the run's jobs failed, or `internal`.
 
 - The Lab prices `documents`, `ocr_pages` and `provider_cost_micro_usd` (its
-  `pricing.yml`); other units are stored and shown. glutony never computes credits.
+  `pricing.yml`); other units are stored and shown. glutony never prices usage.
 - `ocr_pages` counts the job's `ocr` plugin steps: the pages a step reports, or else
   its output documents (the OCR plugin emits one document per page). The PDF
   extractor's pages are not OCR and stay in the unpriced `pages` unit.
@@ -212,14 +212,18 @@ in `glutony_lab_events_dropped_total`. The check runs hourly, so a Lab outage or
 credential problem fixed within 7 days loses no event, and events that waited while
 `LAB_URL` was unset are delivered once it is set, if they are under 7 days old.
 
-### Credit pre-check
+### Balance pre-check
 
 Before queueing an ingest job or a manual source run (`POST /sources/{uid}/run`) for
 a Lab project, the gateway calls `GET {LAB_URL}/internal/projects/{project}` (cached
 30 s; when the Lab cannot answer, a cached answer up to 300 s old is used) and answers
 `402 {"code": "insufficient_credits"}` unless the answer is both `active` and
-`can_spend` (the team's balance is used up, the team is inactive or the project was
-deleted), or when the Lab does not know the project (`404`). When the Lab cannot answer and no cached answer is that recent, or before
+`can_spend` (the team's balance is used up, the project reached its monthly budget,
+the team is inactive or the project was deleted), or when the Lab does not know the
+project (`404`). The answer's optional `reason` (`balance`, `budget` or `inactive`)
+words the refusal: "has no balance left; top up in the Lab console", "is over its
+monthly budget; raise it in the Lab console or wait for next month", or "is not
+active in the Lab". Without a `reason` the refusal says the balance. When the Lab cannot answer and no cached answer is that recent, or before
 the Lab has confirmed the credentials at boot, it answers
 `503 {"code": "lab_unavailable"}` and starts nothing. After a failed call the gateway
 does not ask the Lab again for 10 s: requests in that window use a cached answer or
@@ -236,10 +240,10 @@ id, the worker asks the control plane before fetching anything
 (`GET /internal/lab/credits/{project}`, with `CONTROL_PLANE_TOKEN`), which asks the Lab
 with the control plane's `LAB_INSTANCE_*` credentials and the same cache rules (30 s
 fresh, 300 s stale, 10 s backoff after a failure). Workers never hold Lab credentials,
-and never ask for tenants that are not Lab project ids. A project without credits fails
+and never ask for tenants that are not Lab project ids. A project that may not spend fails
 the run at once: it is recorded as failed with the reason ("source run refused:" and
-the control plane's message, which names the project and says to top up in the Lab
-console), nothing is fetched, staged or billed, its incremental state is not saved,
+the control plane's message, which names the project and says whether its balance is
+used up, it is over its monthly budget or it is inactive), nothing is fetched, staged or billed, its incremental state is not saved,
 and the next tick tries again. When the Lab cannot be asked (`503`, or a control plane
 that does not answer the check), the run is retried with the activity's retry policy
 and, if the Lab is still unreachable, recorded as failed: the check fails closed. A
@@ -295,7 +299,7 @@ with a key of the project (in the team's Gateway, the project's group) instead o
    failed call the control plane does not ask the Lab again for 10 s, with
    `?refresh=true` too: lookups in that window get the cached answer or the `503`
    straight away, so a hung Lab costs one timeout, not one per AI step. As for the
-   credit pre-check, the pause covers every project when the failure is the Lab's and
+   balance pre-check, the pause covers every project when the failure is the Lab's and
    one project when it is that project's. A refused key (step 3) is reported to the
    Lab regardless.
 2. The plugin calls the Gateway's URL with the project's key and models. The key stays
@@ -327,13 +331,14 @@ so a step that ran on a Lab target still reports its tokens and requests, with
 
 ## Spend enforcement
 
-The gateway refuses work for a project out of credits (`402`) and refuses rather than
+The gateway refuses work for a project whose team has no balance left or that is over
+its monthly budget (`402`) and refuses rather than
 runs unbilled work when it cannot check (`503`): before the Lab has confirmed the
 credentials, and when the Lab cannot answer and the project has no lookup from the
 last 5 minutes. The pre-check is a snapshot: work already running keeps running. It
 guards ingest requests and manual `POST /sources/{uid}/run` in the gateway, and every
 source run of a Lab project, scheduled or manual, at its start in the worker (through
-the control plane). A scheduled run refused for credits is recorded as failed with the
+the control plane). A scheduled run refused this way is recorded as failed with the
 reason and retried on the next tick.
 
 ## Isolation
@@ -378,7 +383,7 @@ the token set answers them `401`. Upgrade in this order:
 2. Deploy the control plane with `CONTROL_PLANE_TOKEN_DISABLED=true` and without
    `CONTROL_PLANE_TOKEN` (when the token is set it is enforced, whatever the flag).
 3. Deploy the gateway and the workers with `CONTROL_PLANE_TOKEN`. The workers ask the
-   control plane for the credit check of every Lab-project source run, and fail the
+   control plane for the balance check of every Lab-project source run, and fail the
    run when it does not answer it: upgrade the control plane first.
 4. Set `CONTROL_PLANE_TOKEN` on the control plane, remove
    `CONTROL_PLANE_TOKEN_DISABLED`, and restart it.

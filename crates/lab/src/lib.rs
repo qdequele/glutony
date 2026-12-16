@@ -23,7 +23,9 @@ use sha2::Sha256;
 pub mod ai;
 pub mod credits;
 pub use ai::{AiLookup, AiTargetCache, LabAiTarget};
-pub use credits::{CreditDecision, FAILURE_BACKOFF, FRESH_FOR, ProjectCreditCache, STALE_FOR};
+pub use credits::{
+    CreditDecision, FAILURE_BACKOFF, FRESH_FOR, ProjectCreditCache, STALE_FOR, refusal_message,
+};
 
 /// Header naming the reporting deployment on every engine-to-Lab request.
 pub const H_INSTANCE_ID: &str = "x-lab-instance-id";
@@ -246,10 +248,16 @@ pub struct ProjectLookup {
     /// `can_spend`.
     #[serde(default)]
     pub balance_micro_usd: Option<i64>,
-    /// Whether the Lab lets the engine bill this project: false once the balance is used
-    /// up, for a deleted project or an inactive team.
+    /// Whether the Lab lets the engine bill this project: false once the team's balance
+    /// is used up, once the project reached its monthly budget, for a deleted project or
+    /// an inactive team.
     #[serde(default)]
     pub can_spend: bool,
+    /// Why `can_spend` is false, as the Lab says it: `balance`, `budget` or `inactive`;
+    /// `None` while it may spend, or from a Lab that predates the field. Informative: the
+    /// decision is `can_spend`'s, this only words the refusal ([`ProjectLookup::refusal`]).
+    #[serde(default)]
+    pub reason: Option<String>,
     /// How long the Lab suggests caching this answer, in seconds.
     #[serde(default)]
     pub cache_ttl: Option<u64>,
@@ -261,6 +269,35 @@ impl ProjectLookup {
     pub fn can_spend(&self) -> bool {
         self.active && self.can_spend
     }
+
+    /// Why billable work may not start, for the refusal's wording; `None` when it may.
+    /// An inactive project is [`SpendRefusal::Inactive`] whatever `reason` says, and a
+    /// missing or unknown `reason` is read as [`SpendRefusal::Balance`], the only cause
+    /// a Lab that predates `reason` had.
+    pub fn refusal(&self) -> Option<SpendRefusal> {
+        if self.can_spend() {
+            return None;
+        }
+        if !self.active {
+            return Some(SpendRefusal::Inactive);
+        }
+        Some(match self.reason.as_deref() {
+            Some("budget") => SpendRefusal::Budget,
+            Some("inactive") => SpendRefusal::Inactive,
+            _ => SpendRefusal::Balance,
+        })
+    }
+}
+
+/// Why the Lab refuses billable work for a project ([`ProjectLookup::refusal`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpendRefusal {
+    /// The project is deleted or unknown, or its team is inactive.
+    Inactive,
+    /// The team's balance is used up.
+    Balance,
+    /// The project reached its monthly budget.
+    Budget,
 }
 
 /// Why a Lab service call failed.
@@ -290,7 +327,7 @@ pub enum LabError {
 /// The product this engine is in the Lab.
 pub const PRODUCT: &str = "glutony";
 
-/// Refuse an identity minted for another product's engine: its events and credit
+/// Refuse an identity minted for another product's engine: its events and balance
 /// checks would be attributed to that product.
 pub fn check_product(info: &InstanceInfo) -> Result<(), LabError> {
     if info.product == PRODUCT {
@@ -601,5 +638,52 @@ mod tests {
         assert!(!spend(true, false));
         assert!(!spend(false, true));
         assert!(!spend(false, false));
+    }
+
+    #[test]
+    fn the_refusal_follows_the_labs_reason() {
+        let lookup = |active, can_spend, reason: Option<&str>| ProjectLookup {
+            active,
+            can_spend,
+            reason: reason.map(str::to_owned),
+            ..Default::default()
+        };
+        assert_eq!(lookup(true, true, None).refusal(), None);
+        assert_eq!(
+            lookup(true, false, Some("budget")).refusal(),
+            Some(SpendRefusal::Budget)
+        );
+        assert_eq!(
+            lookup(true, false, Some("balance")).refusal(),
+            Some(SpendRefusal::Balance)
+        );
+        assert_eq!(
+            lookup(true, false, Some("inactive")).refusal(),
+            Some(SpendRefusal::Inactive)
+        );
+        // A Lab without `reason`, or a reason this engine does not know: the balance.
+        assert_eq!(
+            lookup(true, false, None).refusal(),
+            Some(SpendRefusal::Balance)
+        );
+        assert_eq!(
+            lookup(true, false, Some("quota")).refusal(),
+            Some(SpendRefusal::Balance)
+        );
+        // Inactive wins over any reason.
+        assert_eq!(
+            lookup(false, false, Some("budget")).refusal(),
+            Some(SpendRefusal::Inactive)
+        );
+        let parsed: ProjectLookup = serde_json::from_value(serde_json::json!({
+            "active": true, "can_spend": false, "reason": "budget"
+        }))
+        .unwrap();
+        assert_eq!(parsed.refusal(), Some(SpendRefusal::Budget));
+        let null: ProjectLookup = serde_json::from_value(serde_json::json!({
+            "active": true, "can_spend": true, "reason": null
+        }))
+        .unwrap();
+        assert_eq!(null.reason, None);
     }
 }
