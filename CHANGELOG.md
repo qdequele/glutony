@@ -6,6 +6,21 @@ Releases are tagged `vX.Y.Z` and build `ghcr.io/qdequele/glutony:X.Y.Z`.
 
 ## [Unreleased]
 
+### Changed
+- Behind the Meilisearch Lab the tenant is now the Lab **project** (a UUID), not the
+  team: the Lab sends the project id in `X-Glutony-Tenant-Id` (management) and
+  `X-Meili-Tenant-Id` (ingest), unchanged header names. The credit pre-check asks
+  `GET /internal/projects/{id}` and serves work only while the answer is `active` and
+  `can_spend` (a deleted or unknown project is refused with `402
+  insufficient_credits`, never billed); AI steps get their Gateway key from
+  `GET /internal/projects/{id}/ai`. Lab events carry `project_id` instead of
+  `account_id`. The control plane's internal routes are
+  `/internal/lab/credits/{project_id}` and `/internal/lab/ai/{project_id}` (same
+  paths, renamed parameter). Needs a Lab that serves `/internal/projects/*`; the
+  `/internal/accounts/*` routes are no longer called.
+- The vendored `lab-events.schema.json` follows the Lab's (`project_id`, the
+  deprecated `credits` usage field removed).
+
 ### Added
 - `GET /health` reports `workers.fetch` (`ok`, `failing` or `unknown`): whether the
   workers can resolve the hosts they fetch. Each worker resolves `FETCH_PROBE_HOST`

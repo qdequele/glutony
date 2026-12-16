@@ -309,11 +309,11 @@ pub async fn submit_one(
         ctx.api_key = None;
     }
 
-    // A Lab engine refuses work for an account out of credits (spec v2 §8.1), and
+    // A Lab engine refuses work for a project out of credits (spec v2 §8.1), and
     // refuses rather than runs unbilled work when the Lab cannot answer (decision A:
-    // every Lab-account job is billed).
-    if let (Some(lab), Some(account)) = (&state.lab, ctx.tenant_id.as_deref()) {
-        lab.check_credits(account).await?;
+    // every Lab-project job is billed).
+    if let (Some(lab), Some(project)) = (&state.lab, ctx.tenant_id.as_deref()) {
+        lab.check_credits(project).await?;
     }
 
     let job_id = Uuid::new_v4();
@@ -549,8 +549,8 @@ async fn submit_archive(
         ctx.host = None;
         ctx.api_key = None;
     }
-    if let (Some(lab), Some(account)) = (&state.lab, ctx.tenant_id.as_deref()) {
-        lab.check_credits(account).await?;
+    if let (Some(lab), Some(project)) = (&state.lab, ctx.tenant_id.as_deref()) {
+        lab.check_credits(project).await?;
     }
 
     let job_id = Uuid::new_v4();
@@ -2221,19 +2221,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_hosted_engine_refuses_a_lab_account_without_credits() {
+    async fn a_hosted_engine_refuses_a_lab_project_without_credits() {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
-        const ACCOUNT: &str = "0192f3c1-7c2e-7b1a-9f00-3c9d2e4a5b61";
+        const PROJECT: &str = "0192f3c1-7c2e-7b1a-9f00-3c9d2e4a5b61";
         let server = MockServer::start().await;
         mount_resolve(&server, "builtin.pdf", None).await;
         mount_jobs_ok(&server).await;
         let lab = MockServer::start().await;
         Mock::given(method("GET"))
-            .and(path(format!("/internal/accounts/{ACCOUNT}")))
+            .and(path(format!("/internal/projects/{PROJECT}")))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "active": true, "account_id": ACCOUNT, "tier": "free",
-                "credits": {"balance": 0}, "cache_ttl": 30
+                "active": true, "project_id": PROJECT, "tier": "free",
+                "balance_micro_usd": 0, "can_spend": false, "cache_ttl": 30
             })))
             .mount(&lab)
             .await;
@@ -2257,7 +2257,7 @@ mod tests {
         let (ct, body) = multipart_body("file", "a.pdf", "application/pdf", PDF_MAGIC);
         let mut req = standalone_request("/ingest", ct, body);
         req.headers_mut()
-            .insert("x-meili-tenant-id", ACCOUNT.parse().unwrap());
+            .insert("x-meili-tenant-id", PROJECT.parse().unwrap());
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::PAYMENT_REQUIRED);
         assert_eq!(json_body(resp).await["code"], "insufficient_credits");

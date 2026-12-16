@@ -10,9 +10,9 @@ POST /internal/events          checks X-Lab-Instance-Id, X-Lab-Timestamp (at mos
                                key (a pre-v2 body), stores each event once by id
                                (appended to OUT), answers {"accepted": [ids]}.
 GET  /internal/instances/me    this deployment: a hosted glutony engine.
-GET  /internal/accounts/{id}   every account is active with 100 credits.
-GET  /internal/accounts/{id}/ai[?rejected_key_id=]
-                               the account's Gateway target: an OpenAI-compatible
+GET  /internal/projects/{id}   every project is active and can spend.
+GET  /internal/projects/{id}/ai[?rejected_key_id=]
+                               the project's Gateway target: an OpenAI-compatible
                                base_url (http://127.0.0.1:LLM_PORT/v1, a mock the
                                script starts) and the fixed key AI_API_KEY. Only
                                served when LLM_PORT is given, else 404 (no Gateway).
@@ -42,9 +42,12 @@ AI_KEY_ID = "e2e-lab-key-1"
 LAB_URL = f"http://127.0.0.1:{PORT}"
 MAX_SKEW = 300
 EVENTS: dict[str, dict] = {}
-ACCOUNT = re.compile(r"^/internal/accounts/([0-9a-f-]{36})$")
-ACCOUNT_AI = re.compile(r"^/internal/accounts/([0-9a-f-]{36})/ai$")
-ENVELOPE_KEYS = ("id", "type", "occurred_at", "account_id", "api_key_id", "product", "data")
+PROJECT = re.compile(r"^/internal/projects/([0-9a-f-]{36})$")
+PROJECT_AI = re.compile(r"^/internal/projects/([0-9a-f-]{36})/ai$")
+# Glutony's tenant is the Lab project: it sends project_id and never account_id.
+ENVELOPE_KEYS = ("id", "type", "occurred_at", "project_id", "api_key_id", "product", "data")
+# A stand-in team every project belongs to.
+TEAM_ID = "00000000-0000-4000-8000-00000000e2e0"
 
 
 def v2_error(event) -> str | None:
@@ -54,6 +57,8 @@ def v2_error(event) -> str | None:
     missing = [k for k in ENVELOPE_KEYS if k not in event]
     if missing:
         return f"event {event.get('id')} lacks {missing}"
+    if "account_id" in event:
+        return f"event {event['id']} carries account_id: glutony's tenant is the project"
     if not isinstance(event["id"], str):
         return "an event id is not a string"
     data = event["data"]
@@ -152,7 +157,7 @@ class Handler(BaseHTTPRequestHandler):
                     "lab_url": LAB_URL,
                 },
             )
-        m = ACCOUNT_AI.match(path)
+        m = PROJECT_AI.match(path)
         if m:
             if LLM_PORT is None:
                 return self._json(404, {"error": "no gateway"})
@@ -167,15 +172,18 @@ class Handler(BaseHTTPRequestHandler):
                     "cache_ttl": 30,
                 },
             )
-        m = ACCOUNT.match(path)
+        m = PROJECT.match(path)
         if m:
             return self._json(
                 200,
                 {
+                    "project_id": m.group(1),
+                    "account_id": TEAM_ID,
                     "active": True,
-                    "account_id": m.group(1),
                     "tier": "free",
-                    "credits": {"balance": 100},
+                    "limits": {},
+                    "balance_micro_usd": 100_000_000,
+                    "can_spend": True,
                     "cache_ttl": 30,
                 },
             )

@@ -202,12 +202,12 @@ async fn main() -> anyhow::Result<()> {
     }
     if config.lab_ai_gateway && config.control_plane_url.is_none() {
         anyhow::bail!(
-            "LAB_AI_GATEWAY needs CONTROL_PLANE_URL: AI steps of Lab accounts ask it for \
+            "LAB_AI_GATEWAY needs CONTROL_PLANE_URL: AI steps of Lab projects ask it for \
              the team's Gateway"
         );
     }
     if config.lab_ai_gateway {
-        tracing::info!("AI steps of Lab accounts run on the team's Gateway");
+        tracing::info!("AI steps of Lab projects run on the team's Gateway");
     }
 
     // Finished jobs' blobs are deleted BLOB_TTL_DAYS (control plane) after they

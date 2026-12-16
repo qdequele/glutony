@@ -8,8 +8,8 @@
 //! never the bytes.
 //!
 //! Before it fetches anything, `resolve_source` runs the Lab credit pre-check (spec v2
-//! §8.1) for a tenant that is a Lab account, through the control plane, which holds the
-//! Lab credentials: a run for an account without credits fails before any item is
+//! §8.1) for a tenant that is a Lab project, through the control plane, which holds the
+//! Lab credentials: a run for a project without credits fails before any item is
 //! fetched, staged or billed.
 
 use std::sync::Arc;
@@ -337,17 +337,17 @@ impl SourceActivities {
         }
     }
 
-    /// Ask the control plane whether the Lab `account` may start billable work: workers hold
+    /// Ask the control plane whether the Lab `project` may start billable work: workers hold
     /// no Lab credentials, so it asks the Lab for them (`GET
-    /// /internal/lab/credits/{account}`, same cache rules as the gateway).
+    /// /internal/lab/credits/{project}`, same cache rules as the gateway).
     ///
     /// A `402` fails the run now, non-retryably: it is recorded as failed and the next
     /// tick asks again. Anything else that is not a `2xx` (`503 lab_unavailable`, a
     /// transport error, a `404` from a control plane that predates the route) is
     /// retryable and, once the retries are spent, fails the run too: the check fails
     /// closed.
-    async fn check_credits(&self, account: &str) -> Result<(), PluginError> {
-        let url = self.url(&["internal", "lab", "credits", account])?;
+    async fn check_credits(&self, project: &str) -> Result<(), PluginError> {
+        let url = self.url(&["internal", "lab", "credits", project])?;
         let resp =
             crate::connection::authed(self.http.get(url), self.control_plane_token.as_deref())
                 .timeout(self.control_plane_timeout)
@@ -355,7 +355,7 @@ impl SourceActivities {
                 .await
                 .map_err(|e| {
                     PluginError::Retryable(format!(
-                        "credit check for account {account}: control plane unreachable: {e}"
+                        "credit check for project {project}: control plane unreachable: {e}"
                     ))
                 })?;
         let status = resp.status();
@@ -370,15 +370,15 @@ impl SourceActivities {
                 .ok()
                 .and_then(|b| b.get("error")?.as_str().map(str::to_owned))
                 .filter(|m| !m.trim().is_empty());
-            // The control plane's message already names the account.
+            // The control plane's message already names the project.
             let msg = match detail {
                 Some(d) => format!("source run refused: {d}"),
-                None => format!("account {account} has no Lab credits left; source run refused"),
+                None => format!("project {project} has no Lab credits left; source run refused"),
             };
             return Err(PluginError::NonRetryable(msg));
         }
         Err(PluginError::Retryable(format!(
-            "credit check for account {account}: control plane returned {status}; \
+            "credit check for project {project}: control plane returned {status}; \
              the run does not start until the credits can be checked"
         )))
     }
@@ -403,10 +403,10 @@ impl SourceActivities {
         let d = row.definition;
 
         // Before anything billable is fetched or staged (spec v2 §8.1). Only a Lab
-        // account is billed, so only a Lab account is checked: a worker upgraded ahead
+        // project is billed, so only a Lab project is checked: a worker upgraded ahead
         // of its control plane cannot fail the runs of other tenants.
         if let Some(tenant) = d.tenant_id.as_deref()
-            && meili_ingest_lab::is_lab_account(tenant)
+            && meili_ingest_lab::is_lab_project(tenant)
         {
             self.check_credits(tenant).await?;
         }
@@ -621,7 +621,7 @@ impl SourceActivities {
     }
 
     /// Post a source's `source.status_changed` to the control plane's Lab outbox when
-    /// this worker sends Lab events and the source belongs to a Lab account.
+    /// this worker sends Lab events and the source belongs to a Lab project.
     async fn post_status_change(
         &self,
         input: &RecordRunInput,
@@ -722,7 +722,7 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     const TOKEN: &str = "sk-fetch-NEVER-IN-HISTORY";
-    const LAB_ACCOUNT: &str = "0192f3c1-7c2e-7b1a-9f00-3c9d2e4a5b61";
+    const LAB_PROJECT: &str = "0192f3c1-7c2e-7b1a-9f00-3c9d2e4a5b61";
 
     fn key() -> Arc<SecretKey> {
         Arc::new(SecretKey::from_bytes([8; 32]))
@@ -1367,7 +1367,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_lab_source_that_starts_failing_posts_a_status_change() {
-        let cp = control_plane_recording(Some(failing_change(LAB_ACCOUNT)), 202, 1).await;
+        let cp = control_plane_recording(Some(failing_change(LAB_PROJECT)), 202, 1).await;
         let files = MockServer::start().await;
         let run = failed_run();
         activities(&cp, &files)
@@ -1392,7 +1392,7 @@ mod tests {
             meili_ingest_usage::lab::lab_source_status_event_id(run.source_id, run.run_id)
                 .to_string()
         );
-        assert_eq!(e["account_id"], LAB_ACCOUNT);
+        assert_eq!(e["project_id"], LAB_PROJECT);
         assert_eq!(e["data"]["status"], "failing");
         assert_eq!(e["data"]["reason"], "source_auth");
         assert_eq!(e["data"]["source_name"], "tmdb");
@@ -1405,7 +1405,7 @@ mod tests {
     async fn no_status_change_is_posted_without_the_flag_a_lab_tenant_or_a_change() {
         let files = MockServer::start().await;
         for (flag, change) in [
-            (false, Some(failing_change(LAB_ACCOUNT))),
+            (false, Some(failing_change(LAB_PROJECT))),
             (true, Some(failing_change("hackersearch"))),
             (true, None),
         ] {
@@ -1420,7 +1420,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_outbox_failure_retries_the_recording_not_the_run() {
-        let cp = control_plane_recording(Some(failing_change(LAB_ACCOUNT)), 500, 1).await;
+        let cp = control_plane_recording(Some(failing_change(LAB_PROJECT)), 500, 1).await;
         let files = MockServer::start().await;
         let err = activities(&cp, &files)
             .with_lab_events(true)
@@ -1485,18 +1485,18 @@ mod tests {
 
     fn lab_row(files: &MockServer) -> serde_json::Value {
         let mut row = source_row(&format!("{}/feed.json", files.uri()), None);
-        row["tenant_id"] = serde_json::json!(LAB_ACCOUNT);
+        row["tenant_id"] = serde_json::json!(LAB_PROJECT);
         row
     }
 
     #[tokio::test]
-    async fn a_run_for_an_account_without_credits_fails_before_fetching() {
+    async fn a_run_for_a_project_without_credits_fails_before_fetching() {
         let files = files_never_fetched().await;
         let cp = control_plane_with_credits(
             lab_row(&files),
             pipeline(true),
             ResponseTemplate::new(402).set_body_json(serde_json::json!({
-                "error": format!("account {LAB_ACCOUNT} has no credits left; top up in the Lab console"),
+                "error": format!("project {LAB_PROJECT} has no credits left; top up in the Lab console"),
                 "code": "insufficient_credits"
             })),
         )
@@ -1506,16 +1506,16 @@ mod tests {
             .resolve(&input())
             .await
             .expect_err("no credits");
-        // The control plane's message names the account; it is not repeated.
+        // The control plane's message names the project; it is not repeated.
         assert!(
             matches!(&err, PluginError::NonRetryable(m)
             if m == &format!(
-                "source run refused: account {LAB_ACCOUNT} has no credits left; \
+                "source run refused: project {LAB_PROJECT} has no credits left; \
                  top up in the Lab console"
             )),
             "the run fails now and the next tick tries again: {err:?}"
         );
-        let checks = requests_to(&cp, &format!("/internal/lab/credits/{LAB_ACCOUNT}")).await;
+        let checks = requests_to(&cp, &format!("/internal/lab/credits/{LAB_PROJECT}")).await;
         assert_eq!(checks.len(), 1);
         assert_eq!(
             checks[0]
@@ -1579,7 +1579,7 @@ mod tests {
             .expect("resolves");
         assert!(matches!(out, ResolveSourceOutput::Ready { .. }), "{out:?}");
         assert_eq!(
-            requests_to(&cp, &format!("/internal/lab/credits/{LAB_ACCOUNT}"))
+            requests_to(&cp, &format!("/internal/lab/credits/{LAB_PROJECT}"))
                 .await
                 .len(),
             1
@@ -1587,8 +1587,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_tenant_that_is_not_a_lab_account_is_not_checked() {
-        // A Cloud project id (or any non-canonical id) is never billed: the worker does
+    async fn a_tenant_that_is_not_a_lab_project_is_not_checked() {
+        // A Meilisearch Cloud project id (or any non-canonical id) is never billed: the worker does
         // not ask, so it cannot fail such runs against a control plane without the route.
         for tenant in ["tenant-1", "0192F3C1-7C2E-7B1A-9F00-3C9D2E4A5B61"] {
             let files = MockServer::start().await;
@@ -1606,7 +1606,7 @@ mod tests {
             activities(&cp, &files)
                 .resolve(&input())
                 .await
-                .unwrap_or_else(|e| panic!("{tenant}: not a Lab account, not checked: {e:?}"));
+                .unwrap_or_else(|e| panic!("{tenant}: not a Lab project, not checked: {e:?}"));
             let checks = cp
                 .received_requests()
                 .await
@@ -1619,7 +1619,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_402_without_a_message_names_the_account() {
+    async fn a_402_without_a_message_names_the_project() {
         let files = files_never_fetched().await;
         let cp =
             control_plane_with_credits(lab_row(&files), pipeline(true), ResponseTemplate::new(402))
@@ -1630,7 +1630,7 @@ mod tests {
             .expect_err("no credits");
         assert!(
             matches!(&err, PluginError::NonRetryable(m)
-                if m == &format!("account {LAB_ACCOUNT} has no Lab credits left; source run refused")),
+                if m == &format!("project {LAB_PROJECT} has no Lab credits left; source run refused")),
             "{err:?}"
         );
     }
@@ -1649,7 +1649,7 @@ mod tests {
         activities(&cp, &files)
             .resolve(&input())
             .await
-            .expect("a global source has no account to check");
+            .expect("a global source has no project to check");
         let checks = cp
             .received_requests()
             .await

@@ -252,7 +252,7 @@ impl GatewayConfig {
     ///   published, it would let anyone through.
     /// - A Lab service token, or Lab instance credentials (`lab`), without the edge
     ///   secret would let any client claim a tenant with a bare `X-Meili-Tenant-Id`
-    ///   header (Lab account ids are not secrets) and, on a Lab engine, bill any account.
+    ///   header (Lab project ids are not secrets) and, on a Lab engine, bill any project.
     ///   Both combinations are refused.
     ///
     /// `ADMIN_API_KEY` alone stays allowed: operator mode may run without an edge.
@@ -272,7 +272,7 @@ impl GatewayConfig {
         if lab.is_some() && self.envoy_trusted_header.is_none() {
             anyhow::bail!(
                 "LAB_INSTANCE_ID / LAB_INSTANCE_SECRET are set but ENVOY_TRUSTED_HEADER is not: \
-                 without the edge secret any client could bill any Lab account with \
+                 without the edge secret any client could bill any Lab project with \
                  X-Meili-Tenant-Id; set both"
             );
         }
@@ -1426,8 +1426,8 @@ mod tests {
 
     #[test]
     fn validate_requires_the_edge_secret_on_a_lab_engine() {
-        // With Lab credentials every Lab-account job is billed: without the edge secret
-        // any client could bill any account with X-Meili-Tenant-Id.
+        // With Lab credentials every Lab-project job is billed: without the edge secret
+        // any client could bill any project with X-Meili-Tenant-Id.
         let creds = meili_ingest_lab::LabCredentials::new(
             "https://lab.example",
             "7b4a2c1e-5d6f-4a8b-9c0d-1e2f3a4b5c6d",

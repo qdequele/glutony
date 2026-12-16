@@ -38,8 +38,9 @@ pub struct LabEvent {
     pub kind: String,
     /// The job's (or the source run's) finish time, RFC 3339 with milliseconds.
     pub occurred_at: String,
-    /// The Lab account: the job's (or the source's) tenant id, a canonical UUID.
-    pub account_id: String,
+    /// The Lab project: the job's (or the source's) tenant id, a canonical UUID. Glutony
+    /// never sends `account_id`: the Lab takes the team from the project.
+    pub project_id: String,
     /// Glutony has no Lab key ids.
     pub api_key_id: Option<String>,
     /// Always `glutony`.
@@ -189,7 +190,7 @@ pub struct SourceStatusData {
 pub enum SkipReason {
     /// Standalone job: no tenant.
     NoTenant,
-    /// The tenant is not a Lab account (e.g. a Cloud project id).
+    /// The tenant is not a Lab project (e.g. a Meilisearch Cloud project id).
     NotAUuid,
 }
 
@@ -211,10 +212,10 @@ pub fn lab_event_id(job_id: Uuid) -> Uuid {
     )
 }
 
-/// The Lab account a tenant id names, or why it names none. Only the canonical
+/// The Lab project a tenant id names, or why it names none. Only the canonical
 /// lower-case hyphenated form counts: other spellings of the same UUID (upper-case,
 /// simple, braced, URN) would bill a different string.
-fn lab_account(tenant_id: &str) -> Result<Uuid, SkipReason> {
+fn lab_project(tenant_id: &str) -> Result<Uuid, SkipReason> {
     if tenant_id.is_empty() {
         return Err(SkipReason::NoTenant);
     }
@@ -304,12 +305,12 @@ fn envelope_at(
     kind: &str,
     data: LabEventData,
 ) -> Result<LabEvent, SkipReason> {
-    let account = lab_account(tenant_id)?;
+    let project = lab_project(tenant_id)?;
     Ok(LabEvent {
         id,
         kind: kind.to_string(),
         occurred_at: occurred_at.to_rfc3339_opts(SecondsFormat::Millis, true),
-        account_id: account.hyphenated().to_string(),
+        project_id: project.hyphenated().to_string(),
         api_key_id: None,
         product: PRODUCT.to_string(),
         data,
@@ -566,7 +567,7 @@ pub struct SourceStatusChange {
     pub source_id: Uuid,
     /// The source's name.
     pub source_name: String,
-    /// The source's tenant: the Lab account. Empty for a global source.
+    /// The source's tenant: the Lab project. Empty for a global source.
     pub tenant_id: String,
     /// The pipeline the source runs.
     pub pipeline_uid: String,
@@ -592,7 +593,7 @@ pub fn lab_source_status_event_id(source_id: Uuid, run_id: Uuid) -> Uuid {
 }
 
 /// Build a source's `source.status_changed` event, or say why there is none (the same
-/// account rules as a job's events).
+/// project rules as a job's events).
 pub fn lab_source_status_event(change: &SourceStatusChange) -> Result<LabEvent, SkipReason> {
     let failing = change.status == SourceStatus::Failing;
     let error = change
@@ -638,7 +639,7 @@ mod tests {
 
     use super::*;
 
-    const ACCOUNT: &str = "0192f3c1-7c2e-7b1a-9f00-3c9d2e4a5b61";
+    const PROJECT: &str = "0192f3c1-7c2e-7b1a-9f00-3c9d2e4a5b61";
 
     fn step(id: &str, docs: usize, duration_ms: u64, usage: UsageUnits) -> StepResult {
         StepResult {
@@ -660,7 +661,7 @@ mod tests {
             workflow_id: "ingest-11111111-2222-3333-4444-555555555555".into(),
             pipeline_uid: "builtin.pdf".into(),
             pipeline_builtin: true,
-            tenant_id: ACCOUNT.into(),
+            tenant_id: PROJECT.into(),
             region: String::new(),
             index_name: "documents".into(),
             task_queue: "workers-general".into(),
@@ -711,7 +712,11 @@ mod tests {
         assert!(errors_of(&v).is_empty(), "{:?}\n{v:#}", errors_of(&v));
         assert_eq!(v["type"], "usage.recorded");
         assert_eq!(v["product"], "glutony");
-        assert_eq!(v["account_id"], ACCOUNT);
+        assert_eq!(v["project_id"], PROJECT);
+        assert!(
+            v.get("account_id").is_none(),
+            "the Lab takes the team from the project"
+        );
         assert!(v["api_key_id"].is_null());
         assert_eq!(v["occurred_at"], "2026-10-01T10:00:09.000Z");
         assert_eq!(v["data"]["operation"], "ingest");
@@ -906,11 +911,11 @@ mod tests {
     }
 
     #[test]
-    fn only_the_canonical_uuid_form_is_a_lab_account() {
-        let upper = ACCOUNT.to_uppercase();
-        let simple = ACCOUNT.replace('-', "");
-        let braced = format!("{{{ACCOUNT}}}");
-        let urn = format!("urn:uuid:{ACCOUNT}");
+    fn only_the_canonical_uuid_form_is_a_lab_project() {
+        let upper = PROJECT.to_uppercase();
+        let simple = PROJECT.replace('-', "");
+        let braced = format!("{{{PROJECT}}}");
+        let urn = format!("urn:uuid:{PROJECT}");
         for form in [upper, simple, braced, urn] {
             let mut i = input();
             i.tenant_id = form.clone();
@@ -920,7 +925,7 @@ mod tests {
                 "{form} must be skipped"
             );
         }
-        assert_eq!(lab_event_for_job(&input()).unwrap().account_id, ACCOUNT);
+        assert_eq!(lab_event_for_job(&input()).unwrap().project_id, PROJECT);
     }
 
     #[test]
@@ -1184,7 +1189,7 @@ mod tests {
             ),
             (
                 None,
-                "non-retryable: account 0192 has no Lab credits left; source run refused",
+                "non-retryable: project 0192 has no Lab credits left; source run refused",
                 "insufficient_credits",
             ),
             (
@@ -1194,7 +1199,7 @@ mod tests {
             ),
             (
                 Some("llm_enricher"),
-                "non-retryable: this team has no Gateway in the Lab: account has no Gateway (no_gateway)",
+                "non-retryable: this team has no Gateway in the Lab: project has no Gateway (no_gateway)",
                 "no_gateway",
             ),
             (
@@ -1302,11 +1307,11 @@ mod tests {
                 "source_unreachable",
             ),
             (
-                "non-retryable: source run refused: account a has no Lab credits left; top up",
+                "non-retryable: source run refused: project a has no Lab credits left; top up",
                 "insufficient_credits",
             ),
             (
-                "non-retryable: account a has no Lab credits left; source run refused",
+                "non-retryable: project a has no Lab credits left; source run refused",
                 "insufficient_credits",
             ),
             (
@@ -1336,7 +1341,7 @@ mod tests {
         SourceStatusChange {
             source_id: "aaaaaaaa-2222-3333-4444-555555555555".parse().unwrap(),
             source_name: "nightly export".into(),
-            tenant_id: ACCOUNT.into(),
+            tenant_id: PROJECT.into(),
             pipeline_uid: "movies".into(),
             run_id: "bbbbbbbb-2222-3333-4444-555555555555".parse().unwrap(),
             status,
@@ -1368,7 +1373,11 @@ mod tests {
         assert!(errors_of(&v).is_empty(), "{:?}\n{v:#}", errors_of(&v));
         assert_eq!(v["type"], "source.status_changed");
         assert_eq!(v["product"], "glutony");
-        assert_eq!(v["account_id"], ACCOUNT);
+        assert_eq!(v["project_id"], PROJECT);
+        assert!(
+            v.get("account_id").is_none(),
+            "the Lab takes the team from the project"
+        );
         assert_eq!(v["occurred_at"], "2026-10-01T10:00:09.000Z");
         assert_eq!(
             v["data"],
@@ -1399,7 +1408,7 @@ mod tests {
     }
 
     #[test]
-    fn source_events_follow_the_account_rules() {
+    fn source_events_follow_the_project_rules() {
         let mut global = status_change(SourceStatus::Failing);
         global.tenant_id = String::new();
         assert_eq!(lab_source_status_event(&global), Err(SkipReason::NoTenant));

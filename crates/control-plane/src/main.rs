@@ -53,8 +53,8 @@ async fn main() -> anyhow::Result<()> {
         );
     }
     if let Some(creds) = lab_config.as_ref().map(|c| c.credentials()) {
-        // Workers ask `GET /internal/lab/credits/{account}` before a source run and
-        // `GET /internal/lab/ai/{account}` before an AI step. This client is on that
+        // Workers ask `GET /internal/lab/credits/{project}` before a source run and
+        // `GET /internal/lab/ai/{project}` before an AI step. This client is on that
         // path: short timeouts, and no redirects so the bearer secret is never
         // replayed to another host.
         let http = reqwest::Client::builder()
@@ -65,7 +65,7 @@ async fn main() -> anyhow::Result<()> {
             .context("cannot build the Lab HTTP client")?;
         state = state
             .with_lab_credits(std::sync::Arc::new(
-                meili_ingest_lab::AccountCreditCache::new(creds.clone(), http.clone()),
+                meili_ingest_lab::ProjectCreditCache::new(creds.clone(), http.clone()),
             ))
             .with_lab_ai(std::sync::Arc::new(meili_ingest_lab::AiTargetCache::new(
                 creds.clone(),

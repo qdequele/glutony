@@ -26,7 +26,7 @@ pub struct WorkerConfig {
     pub max_concurrent_activities: usize,
     /// Post Lab billing events to the control plane's outbox (`LAB_EVENTS_ENABLED`).
     pub lab_events_enabled: bool,
-    /// Run the AI steps of Lab accounts on the team's Gateway, with the target the
+    /// Run the AI steps of Lab projects on the team's Gateway, with the target the
     /// control plane serves (`LAB_AI_GATEWAY`).
     pub lab_ai_gateway: bool,
     /// How long in-flight activities may run after SIGTERM / SIGINT before they are

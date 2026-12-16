@@ -506,26 +506,26 @@ fn control_plane_token_policy() {
     }
 }
 
-// --- `GET /internal/lab/credits/{account_id}`: the workers' credit pre-check ---
+// --- `GET /internal/lab/credits/{project_id}`: the workers' credit pre-check ---
 
-const LAB_ACCOUNT: &str = "0192f3c1-7c2e-7b1a-9f00-3c9d2e4a5b61";
+const LAB_PROJECT: &str = "0192f3c1-7c2e-7b1a-9f00-3c9d2e4a5b61";
 const LAB_INSTANCE: &str = "7b4a2c1e-5d6f-4a8b-9c0d-1e2f3a4b5c6d";
 
 fn with_lab(lab_url: &str) -> AppState {
     let creds = meili_ingest_lab::LabCredentials::new(lab_url, LAB_INSTANCE, "s").unwrap();
     state().with_lab_credits(std::sync::Arc::new(
-        meili_ingest_lab::AccountCreditCache::new(creds, reqwest::Client::new()),
+        meili_ingest_lab::ProjectCreditCache::new(creds, reqwest::Client::new()),
     ))
 }
 
 async fn mount_lab_balance(lab: &wiremock::MockServer, balance: i64, expect: u64) {
     use wiremock::matchers::{method, path};
     wiremock::Mock::given(method("GET"))
-        .and(path(format!("/internal/accounts/{LAB_ACCOUNT}")))
+        .and(path(format!("/internal/projects/{LAB_PROJECT}")))
         .respond_with(
             wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "active": true, "account_id": LAB_ACCOUNT, "tier": "pro",
-                "credits": {"balance": balance}, "cache_ttl": 30
+                "active": true, "project_id": LAB_PROJECT, "tier": "pro",
+                "balance_micro_usd": balance, "can_spend": balance > 0, "cache_ttl": 30
             })),
         )
         .expect(expect)
@@ -533,10 +533,10 @@ async fn mount_lab_balance(lab: &wiremock::MockServer, balance: i64, expect: u64
         .await;
 }
 
-async fn credit_check(state: AppState, account: &str) -> (StatusCode, serde_json::Value) {
+async fn credit_check(state: AppState, project: &str) -> (StatusCode, serde_json::Value) {
     let (status, body) = call(
         app(state),
-        Request::get(format!("/internal/lab/credits/{account}"))
+        Request::get(format!("/internal/lab/credits/{project}"))
             .body(Body::empty())
             .unwrap(),
     )
@@ -546,41 +546,41 @@ async fn credit_check(state: AppState, account: &str) -> (StatusCode, serde_json
 
 #[tokio::test]
 async fn credit_checks_without_lab_credentials_are_not_checked() {
-    let (status, body) = credit_check(state(), LAB_ACCOUNT).await;
+    let (status, body) = credit_check(state(), LAB_PROJECT).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body, serde_json::json!({"checked": false}));
 }
 
 #[tokio::test]
-async fn credit_checks_of_a_non_lab_account_never_call_the_lab() {
+async fn credit_checks_of_a_non_lab_project_never_call_the_lab() {
     let lab = wiremock::MockServer::start().await;
     mount_lab_balance(&lab, 0, 0).await;
-    for account in ["hackersearch", "0192F3C1-7C2E-7B1A-9F00-3C9D2E4A5B61"] {
-        let (status, body) = credit_check(with_lab(&lab.uri()), account).await;
-        assert_eq!(status, StatusCode::OK, "{account}");
-        assert_eq!(body, serde_json::json!({"checked": false}), "{account}");
+    for project in ["hackersearch", "0192F3C1-7C2E-7B1A-9F00-3C9D2E4A5B61"] {
+        let (status, body) = credit_check(with_lab(&lab.uri()), project).await;
+        assert_eq!(status, StatusCode::OK, "{project}");
+        assert_eq!(body, serde_json::json!({"checked": false}), "{project}");
     }
     // `expect(0)` is verified when `lab` drops.
 }
 
 #[tokio::test]
-async fn credit_checks_of_an_account_with_credits_pass() {
+async fn credit_checks_of_a_project_with_credits_pass() {
     let lab = wiremock::MockServer::start().await;
     mount_lab_balance(&lab, 10, 1).await;
-    let (status, body) = credit_check(with_lab(&lab.uri()), LAB_ACCOUNT).await;
+    let (status, body) = credit_check(with_lab(&lab.uri()), LAB_PROJECT).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body, serde_json::json!({"checked": true}));
 }
 
 #[tokio::test]
-async fn credit_checks_of_an_account_without_credits_are_402() {
+async fn credit_checks_of_a_project_without_credits_are_402() {
     let lab = wiremock::MockServer::start().await;
     mount_lab_balance(&lab, 0, 1).await;
-    let (status, body) = credit_check(with_lab(&lab.uri()), LAB_ACCOUNT).await;
+    let (status, body) = credit_check(with_lab(&lab.uri()), LAB_PROJECT).await;
     assert_eq!(status, StatusCode::PAYMENT_REQUIRED);
     assert_eq!(body["code"], "insufficient_credits");
     assert!(
-        body["error"].as_str().unwrap().contains(LAB_ACCOUNT),
+        body["error"].as_str().unwrap().contains(LAB_PROJECT),
         "{body}"
     );
 }
@@ -588,7 +588,7 @@ async fn credit_checks_of_an_account_without_credits_are_402() {
 #[tokio::test]
 async fn credit_checks_fail_closed_when_the_lab_cannot_answer() {
     // Nothing listens on port 1, and nothing is cached yet.
-    let (status, body) = credit_check(with_lab("http://127.0.0.1:1"), LAB_ACCOUNT).await;
+    let (status, body) = credit_check(with_lab("http://127.0.0.1:1"), LAB_PROJECT).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(body["code"], "lab_unavailable");
 }
@@ -597,14 +597,14 @@ async fn credit_checks_fail_closed_when_the_lab_cannot_answer() {
 async fn credit_checks_need_the_control_plane_token() {
     let (status, body) = credit_check(
         state().with_internal_token(Some("cp-token".into())),
-        LAB_ACCOUNT,
+        LAB_PROJECT,
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_eq!(body["code"], "unauthorized");
 }
 
-// --- `GET /internal/lab/ai/{account_id}`: the workers' Gateway target ---
+// --- `GET /internal/lab/ai/{project_id}`: the workers' Gateway target ---
 
 const TEAM_KEY: &str = "sk-team-key-do-not-leak";
 
@@ -642,7 +642,7 @@ async fn ai_target(state: AppState, uri: &str) -> (StatusCode, serde_json::Value
 }
 
 fn ai_uri() -> String {
-    format!("/internal/lab/ai/{LAB_ACCOUNT}")
+    format!("/internal/lab/ai/{LAB_PROJECT}")
 }
 
 #[tokio::test]
@@ -654,7 +654,7 @@ async fn ai_target_without_lab_credentials_is_null() {
 }
 
 #[tokio::test]
-async fn ai_target_of_a_non_lab_account_is_null_and_never_calls_the_lab() {
+async fn ai_target_of_a_non_lab_project_is_null_and_never_calls_the_lab() {
     let lab = wiremock::MockServer::start().await;
     let (status, body) = ai_target(with_lab_ai(&lab.uri()), "/internal/lab/ai/hackersearch").await;
     assert_eq!(status, StatusCode::OK);
@@ -667,7 +667,7 @@ async fn ai_target_is_served_from_the_lab() {
     use wiremock::matchers::{method, path};
     let lab = wiremock::MockServer::start().await;
     wiremock::Mock::given(method("GET"))
-        .and(path(format!("/internal/accounts/{LAB_ACCOUNT}/ai")))
+        .and(path(format!("/internal/projects/{LAB_PROJECT}/ai")))
         .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(ai_body("k1")))
         .expect(1)
         .mount(&lab)
@@ -686,7 +686,7 @@ async fn ai_target_passes_rejected_key_id() {
     use wiremock::matchers::{method, path, query_param};
     let lab = wiremock::MockServer::start().await;
     wiremock::Mock::given(method("GET"))
-        .and(path(format!("/internal/accounts/{LAB_ACCOUNT}/ai")))
+        .and(path(format!("/internal/projects/{LAB_PROJECT}/ai")))
         .and(query_param("rejected_key_id", "k1"))
         .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(ai_body("k2")))
         .expect(1)
@@ -706,7 +706,7 @@ async fn ai_target_refresh_asks_the_lab_past_a_fresh_entry() {
     use wiremock::matchers::{method, path};
     let lab = wiremock::MockServer::start().await;
     wiremock::Mock::given(method("GET"))
-        .and(path(format!("/internal/accounts/{LAB_ACCOUNT}/ai")))
+        .and(path(format!("/internal/projects/{LAB_PROJECT}/ai")))
         .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(ai_body("k1")))
         .mount(&lab)
         .await;
@@ -731,7 +731,7 @@ async fn ai_target_is_refused_when_the_token_is_disabled() {
     use wiremock::matchers::{method, path};
     let lab = wiremock::MockServer::start().await;
     wiremock::Mock::given(method("GET"))
-        .and(path(format!("/internal/accounts/{LAB_ACCOUNT}/ai")))
+        .and(path(format!("/internal/projects/{LAB_PROJECT}/ai")))
         .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(ai_body("k1")))
         .mount(&lab)
         .await;
@@ -753,7 +753,7 @@ async fn ai_target_lab_404_is_no_gateway() {
     use wiremock::matchers::{method, path};
     let lab = wiremock::MockServer::start().await;
     wiremock::Mock::given(method("GET"))
-        .and(path(format!("/internal/accounts/{LAB_ACCOUNT}/ai")))
+        .and(path(format!("/internal/projects/{LAB_PROJECT}/ai")))
         .respond_with(wiremock::ResponseTemplate::new(404))
         .mount(&lab)
         .await;
@@ -767,7 +767,7 @@ async fn ai_target_lab_503_is_lab_unavailable() {
     use wiremock::matchers::{method, path};
     let lab = wiremock::MockServer::start().await;
     wiremock::Mock::given(method("GET"))
-        .and(path(format!("/internal/accounts/{LAB_ACCOUNT}/ai")))
+        .and(path(format!("/internal/projects/{LAB_PROJECT}/ai")))
         .respond_with(wiremock::ResponseTemplate::new(503))
         .mount(&lab)
         .await;
@@ -782,7 +782,7 @@ async fn ai_target_needs_the_control_plane_token() {
     use wiremock::matchers::{method, path};
     let lab = wiremock::MockServer::start().await;
     wiremock::Mock::given(method("GET"))
-        .and(path(format!("/internal/accounts/{LAB_ACCOUNT}/ai")))
+        .and(path(format!("/internal/projects/{LAB_PROJECT}/ai")))
         .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(ai_body("k1")))
         .mount(&lab)
         .await;

@@ -33,14 +33,14 @@ pub enum CpError {
     /// Missing or wrong `CONTROL_PLANE_TOKEN` on a guarded route (401, `unauthorized`).
     #[error("missing or invalid control plane token")]
     Unauthorized,
-    /// A Lab account is out of credits or inactive (402, `insufficient_credits`).
+    /// A Lab project is out of credits or inactive (402, `insufficient_credits`).
     #[error("{0}")]
     InsufficientCredits(String),
     /// The Lab cannot answer a credit check and no cached lookup is recent enough
     /// (503, `lab_unavailable`): the caller must not start billable work.
     #[error("{0}")]
     LabUnavailable(String),
-    /// The Lab has no Gateway for the account (404, `no_gateway`).
+    /// The Lab has no Gateway for the project (404, `no_gateway`).
     #[error("{0}")]
     NoGateway(String),
     /// A route that serves secrets is refused because `/internal/*` runs without

@@ -131,7 +131,7 @@ async fn main() -> anyhow::Result<()> {
     // Lab identity and credit pre-check (spec v2 §3.6, §8.1). Optional: without
     // LAB_INSTANCE_* this gateway never talks to the Lab. One synchronous attempt
     // first: a 401 aborts boot (wrong or revoked credentials); any other failure is
-    // retried in the background, and Lab-account jobs are refused until it succeeds.
+    // retried in the background, and Lab-project jobs are refused until it succeeds.
     let lab = match lab_creds {
         Some(creds) => {
             tracing::info!(

@@ -4,10 +4,10 @@
 //! credentials (`LAB_URL`, `LAB_INSTANCE_ID`, `LAB_INSTANCE_SECRET`), the headers of
 //! service calls and signed event batches, `GET /internal/instances/me` (are these
 //! credentials good, and which product and region is this?) and
-//! `GET /internal/accounts/{id}` (can this account still spend?), and the cached credit
-//! check built on it ([`AccountCreditCache`], spec §8.1). The callers decide what a
+//! `GET /internal/projects/{id}` (can this project still spend?), and the cached credit
+//! check built on it ([`ProjectCreditCache`], spec §8.1). The callers decide what a
 //! [`CreditDecision`] means for them (an HTTP status, a failed run). Also
-//! `GET /internal/accounts/{id}/ai`, the team's Gateway target for AI steps
+//! `GET /internal/projects/{id}/ai`, the project's Gateway target for AI steps
 //! ([`AiTargetCache`]).
 
 #![forbid(unsafe_code)]
@@ -23,7 +23,7 @@ use sha2::Sha256;
 pub mod ai;
 pub mod credits;
 pub use ai::{AiLookup, AiTargetCache, LabAiTarget};
-pub use credits::{AccountCreditCache, CreditDecision, FAILURE_BACKOFF, FRESH_FOR, STALE_FOR};
+pub use credits::{CreditDecision, FAILURE_BACKOFF, FRESH_FOR, ProjectCreditCache, STALE_FOR};
 
 /// Header naming the reporting deployment on every engine-to-Lab request.
 pub const H_INSTANCE_ID: &str = "x-lab-instance-id";
@@ -187,9 +187,9 @@ pub fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
-/// Whether `id` is a Lab account id: the canonical lower-case hyphenated UUID form,
-/// the only spelling the Lab keys accounts by. Also what makes it safe in a URL path.
-pub fn is_lab_account(id: &str) -> bool {
+/// Whether `id` is a Lab project id, the tenant a Lab caller holds: the canonical
+/// lower-case hyphenated UUID form, the only spelling the Lab keys projects by. Also what makes it safe in a URL path.
+pub fn is_lab_project(id: &str) -> bool {
     let b = id.as_bytes();
     b.len() == 36
         && b.iter().enumerate().all(|(i, c)| match i {
@@ -204,7 +204,7 @@ pub fn is_lab_account(id: &str) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum InstanceKind {
-    /// Meilisearch-run: reports for any active account, every job debited.
+    /// Meilisearch-run: reports for any active project, every job debited.
     Hosted,
 }
 
@@ -225,36 +225,41 @@ pub struct InstanceInfo {
     pub lab_url: Option<String>,
 }
 
-/// `credits` of an account lookup.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub struct Credits {
-    /// Spendable balance; 0 or less means no more work.
-    pub balance: i64,
-}
-
-/// `GET /internal/accounts/{id}`: `{"active": false}` for an unknown or inactive account.
+/// `GET /internal/projects/{id}`: what the Lab says about a tenant (a Lab project).
+/// An unknown project is a 404, which [`fetch_project`] reads as [`ProjectLookup::default`]
+/// (inactive, cannot spend); a deleted one answers `active: false, can_spend: false`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub struct AccountLookup {
-    /// Whether the account exists and is active.
-    pub active: bool,
-    /// The account id, when active.
+pub struct ProjectLookup {
+    /// The project id.
+    #[serde(default)]
+    pub project_id: Option<String>,
+    /// The team (Lab account) the project belongs to.
     #[serde(default)]
     pub account_id: Option<String>,
-    /// Plan tier, when active.
+    /// Whether the project exists, is not deleted and its team is active.
+    #[serde(default)]
+    pub active: bool,
+    /// The team's plan tier.
     #[serde(default)]
     pub tier: Option<String>,
-    /// Balance, when active.
+    /// The team's spendable balance in micro-USD. Informative only: engines branch on
+    /// `can_spend`.
     #[serde(default)]
-    pub credits: Option<Credits>,
+    pub balance_micro_usd: Option<i64>,
+    /// Whether the Lab lets the engine bill this project: false once the balance is used
+    /// up, for a deleted project or an inactive team.
+    #[serde(default)]
+    pub can_spend: bool,
     /// How long the Lab suggests caching this answer, in seconds.
     #[serde(default)]
     pub cache_ttl: Option<u64>,
 }
 
-impl AccountLookup {
-    /// Active with a positive balance (spec §8: refuse when `credits.balance <= 0`).
+impl ProjectLookup {
+    /// May billable work start? Only when the project is active and the Lab says it can
+    /// spend.
     pub fn can_spend(&self) -> bool {
-        self.active && self.credits.is_some_and(|c| c.balance > 0)
+        self.active && self.can_spend
     }
 }
 
@@ -325,19 +330,23 @@ pub async fn fetch_instance_info(
     get_json(http, creds, "/internal/instances/me").await
 }
 
-/// Look an account up (spec §8). `account_id` must be a canonical UUID: anything else
-/// is refused here rather than sent as a path segment.
-pub async fn fetch_account(
+/// Look a project up (spec §8). `project_id` must be a canonical UUID: anything else
+/// is refused here rather than sent as a path segment. A 404 (a project the Lab does
+/// not know) is an inactive project that cannot spend, not an error.
+pub async fn fetch_project(
     http: &reqwest::Client,
     creds: &LabCredentials,
-    account_id: &str,
-) -> Result<AccountLookup, LabError> {
-    if !is_lab_account(account_id) {
+    project_id: &str,
+) -> Result<ProjectLookup, LabError> {
+    if !is_lab_project(project_id) {
         return Err(LabError::Malformed(format!(
-            "{account_id:?} is not a Lab account id"
+            "{project_id:?} is not a Lab project id"
         )));
     }
-    get_json(http, creds, &format!("/internal/accounts/{account_id}")).await
+    match get_json(http, creds, &format!("/internal/projects/{project_id}")).await {
+        Err(LabError::Status(404)) => Ok(ProjectLookup::default()),
+        other => other,
+    }
 }
 
 #[cfg(test)]
@@ -463,13 +472,13 @@ mod tests {
     }
 
     #[test]
-    fn only_canonical_lowercase_uuids_are_lab_accounts() {
-        assert!(is_lab_account(ID));
-        assert!(!is_lab_account(&ID.to_uppercase()));
-        assert!(!is_lab_account(&ID.replace('-', "")));
-        assert!(!is_lab_account("hackersearch"));
-        assert!(!is_lab_account(""));
-        assert!(!is_lab_account("../internal/ping"));
+    fn only_canonical_lowercase_uuids_are_lab_projects() {
+        assert!(is_lab_project(ID));
+        assert!(!is_lab_project(&ID.to_uppercase()));
+        assert!(!is_lab_project(&ID.replace('-', "")));
+        assert!(!is_lab_project("hackersearch"));
+        assert!(!is_lab_project(""));
+        assert!(!is_lab_project("../internal/ping"));
     }
 
     #[tokio::test]
@@ -495,53 +504,68 @@ mod tests {
         assert_eq!(info.product, "glutony");
     }
 
+    const TEAM: &str = "0192f3c1-7c2e-7b1a-9f00-3c9d2e4a5b61";
+    const DELETED: &str = "00000000-0000-0000-0000-000000000000";
+    const UNKNOWN: &str = "22222222-2222-2222-2222-222222222222";
+    const REFUSED: &str = "11111111-1111-1111-1111-111111111111";
+
     #[tokio::test]
-    async fn account_lookups_parse_and_errors_are_classified() {
+    async fn project_lookups_parse_and_errors_are_classified() {
         let lab = MockServer::start().await;
         Mock::given(method("GET"))
-            .and(path(format!("/internal/accounts/{ID}")))
+            .and(path(format!("/internal/projects/{ID}")))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "active": true, "account_id": ID, "tier": "pro",
-                "credits": {"balance": 42}, "cache_ttl": 30
+                "project_id": ID, "account_id": TEAM, "active": true, "tier": "pro",
+                "limits": {"concurrent_jobs": 5}, "balance_micro_usd": 42_000_000,
+                "can_spend": true, "cache_ttl": 30
+            })))
+            .mount(&lab)
+            .await;
+        // A deleted project: still known, no longer active, never billed.
+        Mock::given(method("GET"))
+            .and(path(format!("/internal/projects/{DELETED}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "project_id": DELETED, "account_id": TEAM, "active": false, "tier": "pro",
+                "limits": {}, "balance_micro_usd": 42_000_000, "can_spend": false,
+                "cache_ttl": 30
             })))
             .mount(&lab)
             .await;
         Mock::given(method("GET"))
-            .and(path(
-                "/internal/accounts/00000000-0000-0000-0000-000000000000",
-            ))
+            .and(path(format!("/internal/projects/{UNKNOWN}")))
             .respond_with(
-                ResponseTemplate::new(200).set_body_json(serde_json::json!({"active": false})),
+                ResponseTemplate::new(404).set_body_json(serde_json::json!({"error": "not_found"})),
             )
             .mount(&lab)
             .await;
         Mock::given(method("GET"))
-            .and(path(
-                "/internal/accounts/11111111-1111-1111-1111-111111111111",
-            ))
+            .and(path(format!("/internal/projects/{REFUSED}")))
             .respond_with(ResponseTemplate::new(401))
             .mount(&lab)
             .await;
         let creds = LabCredentials::new(&lab.uri(), ID, "s").unwrap();
         let http = reqwest::Client::new();
-        let ok = fetch_account(&http, &creds, ID).await.unwrap();
+        let ok = fetch_project(&http, &creds, ID).await.unwrap();
         assert!(ok.can_spend());
-        assert_eq!(ok.credits.unwrap().balance, 42);
-        let inactive = fetch_account(&http, &creds, "00000000-0000-0000-0000-000000000000")
-            .await
-            .unwrap();
-        assert!(!inactive.can_spend());
+        assert_eq!(ok.account_id.as_deref(), Some(TEAM));
+        assert_eq!(ok.balance_micro_usd, Some(42_000_000));
+        let deleted = fetch_project(&http, &creds, DELETED).await.unwrap();
+        assert!(!deleted.can_spend());
+        // An unknown project is not an error: it cannot spend.
+        let unknown = fetch_project(&http, &creds, UNKNOWN).await.unwrap();
+        assert_eq!(unknown, ProjectLookup::default());
+        assert!(!unknown.can_spend());
         assert_eq!(
-            fetch_account(&http, &creds, "11111111-1111-1111-1111-111111111111").await,
+            fetch_project(&http, &creds, REFUSED).await,
             Err(LabError::Unauthorized)
         );
         assert!(matches!(
-            fetch_account(&http, &creds, "not-an-account").await,
+            fetch_project(&http, &creds, "not-a-project").await,
             Err(LabError::Malformed(_))
         ));
         let dead = LabCredentials::new("http://127.0.0.1:1", ID, "s").unwrap();
         assert!(matches!(
-            fetch_account(&http, &dead, ID).await,
+            fetch_project(&http, &dead, ID).await,
             Err(LabError::Transport(_))
         ));
     }
@@ -564,18 +588,18 @@ mod tests {
     }
 
     #[test]
-    fn zero_balance_cannot_spend() {
-        let a = AccountLookup {
-            active: true,
-            credits: Some(Credits { balance: 0 }),
-            ..Default::default()
+    fn only_an_active_project_the_lab_lets_spend_can_spend() {
+        let spend = |active, can_spend| {
+            ProjectLookup {
+                active,
+                can_spend,
+                ..Default::default()
+            }
+            .can_spend()
         };
-        assert!(!a.can_spend());
-        let b = AccountLookup {
-            active: true,
-            credits: None,
-            ..Default::default()
-        };
-        assert!(!b.can_spend());
+        assert!(spend(true, true));
+        assert!(!spend(true, false));
+        assert!(!spend(false, true));
+        assert!(!spend(false, false));
     }
 }
