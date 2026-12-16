@@ -11,7 +11,7 @@ and workers never hold credentials in their environment.
 ## Tenants
 
 A **tenant** is an opaque string that glutony never interprets. Behind the
-[Meilisearch Lab](/deployment/meilisearch-lab) it is the Lab account id (a UUID),
+[Meilisearch Lab](/deployment/meilisearch-lab) it is the Lab project id (a UUID, one of a team's projects),
 behind Meilisearch Cloud's Envoy it is the project id, and standalone there is
 none.
 
@@ -28,7 +28,7 @@ Every operation is scoped to a `MeiliContext`:
 
 ```rust
 pub struct MeiliContext {
-    pub tenant_id:  Option<String>, // opaque: Lab account, Cloud project, or none
+    pub tenant_id:  Option<String>, // opaque: Lab project, Cloud project, or none
     pub host:       String,         // https://xxx.us-west.meilisearch.io
     pub api_key:    String,         // write-capable key
     pub index:      Option<String>, // fully resolved before the workflow starts
