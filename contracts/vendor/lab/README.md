@@ -1,7 +1,7 @@
 # Vendored Lab contracts
 
 `lab-events.schema.json` is a byte copy of `contracts/lab-events.schema.json` in
-`meilisearch/lab` (platform contract v2, 2026-10-08). The Lab owns it.
+`meilisearch/lab` (platform contract v2, with the project as tenant since 2026-12-16). The Lab owns it.
 
 - Never edit it here. Change it in the Lab, then copy the file:
   `curl -fsSL -H "Authorization: Bearer $LAB_REPO_TOKEN" https://raw.githubusercontent.com/meilisearch/lab/main/contracts/lab-events.schema.json -o contracts/vendor/lab/lab-events.schema.json`
