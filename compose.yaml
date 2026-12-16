@@ -112,6 +112,9 @@ services:
 
   temporal:
     image: temporalio/temporal:latest
+    # The image runs as `temporal`, but a new temporal_data volume is owned by root,
+    # so the dev server could not create its SQLite file there.
+    user: root
     command:
       - server
       - start-dev
