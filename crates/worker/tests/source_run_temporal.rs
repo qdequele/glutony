@@ -311,20 +311,20 @@ async fn a_pipeline_without_a_connection_fails_the_run_and_records_why() {
 }
 
 #[tokio::test]
-async fn an_account_without_credits_fails_the_run_before_fetching_and_records_why() {
+async fn a_project_without_credits_fails_the_run_before_fetching_and_records_why() {
     let Some(client) = client().await else {
         return;
     };
     let files = MockServer::start().await;
-    // Only a Lab account id is checked.
-    let account = "0192f3c1-7c2e-7b1a-9f00-3c9d2e4a5b61";
+    // Only a Lab project id is checked.
+    let project = "0192f3c1-7c2e-7b1a-9f00-3c9d2e4a5b61";
     let mut row = source_row(&format!("{}/feed.json", files.uri()), None);
-    row["tenant_id"] = serde_json::json!(account);
+    row["tenant_id"] = serde_json::json!(project);
     let cp = control_plane_with_credits(
         row,
         pipeline(Some("prod-movies")),
         ResponseTemplate::new(402).set_body_json(serde_json::json!({
-            "error": format!("account {account} has no credits left; top up in the Lab console"),
+            "error": format!("project {project} has no credits left; top up in the Lab console"),
             "code": "insufficient_credits"
         })),
     )
@@ -351,7 +351,7 @@ async fn an_account_without_credits_fails_the_run_before_fetching_and_records_wh
             .await
             .unwrap_or_default()
             .is_empty(),
-        "nothing is fetched for an account without credits"
+        "nothing is fetched for a project without credits"
     );
     assert!(bodies(&cp, "POST", "/internal/jobs").await.is_empty());
     assert!(

@@ -1,5 +1,5 @@
 //! The team's Gateway (Lumen) target for AI steps, as the Lab serves it at
-//! `GET /internal/accounts/{id}/ai`: the base URL, a per-team key and the models to ask for.
+//! `GET /internal/projects/{id}/ai`: the base URL, a key of the project's Gateway group and the models to ask for.
 //!
 //! Workers hold no Lab credentials, so the control plane holds an [`AiTargetCache`] and
 //! hands the answer to workers over its authenticated internal route. The key
@@ -13,17 +13,17 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::credits::FailureBackoff;
-use crate::{LabCredentials, LabError, STALE_FOR, is_lab_account};
+use crate::{LabCredentials, LabError, STALE_FOR, is_lab_project};
 
 /// The longest a target is reused without asking the Lab, whatever `cache_ttl` says.
 pub const MAX_FRESH_FOR: Duration = Duration::from_secs(300);
 
-/// `GET /internal/accounts/{id}/ai`, 200.
+/// `GET /internal/projects/{id}/ai`, 200.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LabAiTarget {
     /// The Gateway's OpenAI-compatible base URL.
     pub base_url: String,
-    /// The team's Gateway key. Secret.
+    /// The project's Gateway key (in the team's Gateway, the project's group). Secret.
     pub api_key: String,
     /// The Lab's id of that key, sent back as `rejected_key_id` when the Gateway refuses it.
     pub key_id: String,
@@ -55,12 +55,12 @@ impl std::fmt::Debug for LabAiTarget {
 /// What an AI target lookup concluded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AiLookup {
-    /// The account's Gateway target.
+    /// The project's Gateway target.
     Target(LabAiTarget),
-    /// The id is not a canonical Lab account id: it has no Gateway, and the Lab is not
+    /// The id is not a canonical Lab project id: it has no Gateway, and the Lab is not
     /// asked.
-    NotALabAccount,
-    /// The Lab does not know the account or its Gateway (404).
+    NotALabProject,
+    /// The Lab does not know the project or its Gateway (404).
     NoGateway,
     /// The Lab cannot answer and no cached target is recent enough. Carries a message
     /// that never includes the key.
@@ -81,7 +81,7 @@ impl Cached {
     }
 }
 
-/// Per-account cache of the Lab's Gateway targets. One per process, shared by every
+/// Per-project cache of the Lab's Gateway targets. One per process, shared by every
 /// request.
 pub struct AiTargetCache {
     creds: LabCredentials,
@@ -137,22 +137,22 @@ impl AiTargetCache {
         *self.skew.lock().unwrap_or_else(|p| p.into_inner()) += by;
     }
 
-    fn cached(&self, account_id: &str) -> Option<Cached> {
+    fn cached(&self, project_id: &str) -> Option<Cached> {
         self.targets
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .get(account_id)
+            .get(project_id)
             .cloned()
     }
 
-    fn forget(&self, account_id: &str) {
+    fn forget(&self, project_id: &str) {
         self.targets
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .remove(account_id);
+            .remove(project_id);
     }
 
-    /// The Gateway target of `account_id`.
+    /// The Gateway target of `project_id`.
     ///
     /// A cached target younger than `min(cache_ttl, 300 s)` is returned without asking
     /// the Lab, unless `refresh` is set: a retried step asks for it, because another
@@ -166,24 +166,24 @@ impl AiTargetCache {
     /// After a failed fetch the Lab is not asked again for
     /// [`FAILURE_BACKOFF`](crate::FAILURE_BACKOFF), with `refresh` too, so a hung Lab
     /// costs one timeout, not one per step: lookups in that window get the stale target
-    /// or `Unavailable` at once. The pause covers every account when the failure is the
-    /// Lab's, and one account when it is that account's, as for the credit check. A
+    /// or `Unavailable` at once. The pause covers every project when the failure is the
+    /// Lab's, and one project when it is that project's, as for the credit check. A
     /// lookup with `rejected_key_id` is sent regardless: the worker reports a refused
     /// key once, and the Lab has to hear it to replace the key.
     pub async fn get(
         &self,
-        account_id: &str,
+        project_id: &str,
         rejected_key_id: Option<&str>,
         refresh: bool,
     ) -> AiLookup {
-        if !is_lab_account(account_id) {
-            return AiLookup::NotALabAccount;
+        if !is_lab_project(project_id) {
+            return AiLookup::NotALabProject;
         }
         let now = self.now();
         match rejected_key_id {
             None => {
                 if !refresh
-                    && let Some(c) = self.cached(account_id)
+                    && let Some(c) = self.cached(project_id)
                     && c.fresh(now)
                 {
                     return AiLookup::Target(c.target);
@@ -191,24 +191,24 @@ impl AiTargetCache {
             }
             Some(rejected) => {
                 if self
-                    .cached(account_id)
+                    .cached(project_id)
                     .is_some_and(|c| c.target.key_id == rejected)
                 {
-                    self.forget(account_id);
+                    self.forget(project_id);
                 }
             }
         }
         let blocked = match rejected_key_id {
-            None => self.failures.blocked(account_id, now),
+            None => self.failures.blocked(project_id, now),
             Some(_) => None,
         };
         let fetched = match blocked {
             Some(e) => Err(e),
             None => {
-                let fetched = self.fetch(account_id, rejected_key_id).await;
+                let fetched = self.fetch(project_id, rejected_key_id).await;
                 // Timed from when the failure was seen, so a 5 s timeout still leaves
                 // the full backoff before the next attempt.
-                self.failures.record(account_id, &fetched, self.now());
+                self.failures.record(project_id, &fetched, self.now());
                 fetched
             }
         };
@@ -218,7 +218,7 @@ impl AiTargetCache {
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .insert(
-                        account_id.to_string(),
+                        project_id.to_string(),
                         Cached {
                             fetched_at: now,
                             target: target.clone(),
@@ -227,18 +227,18 @@ impl AiTargetCache {
                 AiLookup::Target(target)
             }
             Ok(Fetched::NotFound) => {
-                self.forget(account_id);
+                self.forget(project_id);
                 AiLookup::NoGateway
             }
-            Err(e) => match self.cached(account_id) {
+            Err(e) => match self.cached(project_id) {
                 Some(c) if now.duration_since(c.fetched_at) < STALE_FOR => {
-                    tracing::warn!(error = %e, account_id, "the Lab could not answer; using a stale AI target");
+                    tracing::warn!(error = %e, project_id, "the Lab could not answer; using a stale AI target");
                     AiLookup::Target(c.target)
                 }
                 _ => {
-                    tracing::error!(error = %e, account_id, "Lab cannot serve the AI target");
+                    tracing::error!(error = %e, project_id, "Lab cannot serve the AI target");
                     AiLookup::Unavailable(format!(
-                        "cannot get the Gateway target of account {account_id}: {e}"
+                        "cannot get the Gateway target of project {project_id}: {e}"
                     ))
                 }
             },
@@ -247,13 +247,13 @@ impl AiTargetCache {
 
     async fn fetch(
         &self,
-        account_id: &str,
+        project_id: &str,
         rejected_key_id: Option<&str>,
     ) -> Result<Fetched, LabError> {
         let mut url = url::Url::parse(
             &self
                 .creds
-                .endpoint(&format!("/internal/accounts/{account_id}/ai")),
+                .endpoint(&format!("/internal/projects/{project_id}/ai")),
         )
         .map_err(|e| LabError::Malformed(format!("not a URL: {e}")))?;
         if let Some(id) = rejected_key_id {
@@ -302,7 +302,7 @@ mod tests {
     use wiremock::matchers::{header, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    const ACCOUNT: &str = "0192f3c1-7c2e-7b1a-9f00-3c9d2e4a5b61";
+    const PROJECT: &str = "0192f3c1-7c2e-7b1a-9f00-3c9d2e4a5b61";
     const ID: &str = "7b4a2c1e-5d6f-4a8b-9c0d-1e2f3a4b5c6d";
     const SECRET: &str = "lab-secret";
     const KEY: &str = "sk-team-key-do-not-leak";
@@ -330,7 +330,7 @@ mod tests {
     }
 
     fn ai_path() -> String {
-        format!("/internal/accounts/{ACCOUNT}/ai")
+        format!("/internal/projects/{PROJECT}/ai")
     }
 
     async fn requests(lab: &MockServer) -> usize {
@@ -354,11 +354,11 @@ mod tests {
             .await;
         let c = cache(&lab);
         assert_eq!(
-            c.get(ACCOUNT, None, false).await,
+            c.get(PROJECT, None, false).await,
             AiLookup::Target(target("k1"))
         );
         assert_eq!(
-            c.get(ACCOUNT, None, false).await,
+            c.get(PROJECT, None, false).await,
             AiLookup::Target(target("k1"))
         );
         lab.verify().await;
@@ -374,12 +374,12 @@ mod tests {
             .mount(&lab)
             .await;
         let c = cache(&lab);
-        c.get(ACCOUNT, None, false).await;
+        c.get(PROJECT, None, false).await;
         c.advance(Duration::from_secs(59));
-        c.get(ACCOUNT, None, false).await;
+        c.get(PROJECT, None, false).await;
         assert_eq!(requests(&lab).await, 1);
         c.advance(Duration::from_secs(2));
-        c.get(ACCOUNT, None, false).await;
+        c.get(PROJECT, None, false).await;
         assert_eq!(requests(&lab).await, 2);
 
         // A cache_ttl above 300 is capped.
@@ -390,12 +390,12 @@ mod tests {
             .mount(&lab)
             .await;
         let c = cache(&lab);
-        c.get(ACCOUNT, None, false).await;
+        c.get(PROJECT, None, false).await;
         c.advance(Duration::from_secs(299));
-        c.get(ACCOUNT, None, false).await;
+        c.get(PROJECT, None, false).await;
         assert_eq!(requests(&lab).await, 1);
         c.advance(Duration::from_secs(2));
-        c.get(ACCOUNT, None, false).await;
+        c.get(PROJECT, None, false).await;
         assert_eq!(requests(&lab).await, 2);
     }
 
@@ -417,17 +417,17 @@ mod tests {
             .await;
         let c = cache(&lab);
         assert_eq!(
-            c.get(ACCOUNT, None, false).await,
+            c.get(PROJECT, None, false).await,
             AiLookup::Target(target("k1"))
         );
         assert_eq!(
-            c.get(ACCOUNT, Some("k1"), false).await,
+            c.get(PROJECT, Some("k1"), false).await,
             AiLookup::Target(target("k2"))
         );
         lab.verify().await;
         // The new key is what is cached now.
         assert_eq!(
-            c.get(ACCOUNT, None, false).await,
+            c.get(PROJECT, None, false).await,
             AiLookup::Target(target("k2"))
         );
         assert_eq!(requests(&lab).await, 2);
@@ -445,14 +445,14 @@ mod tests {
             .await;
         let c = cache(&lab);
         c.targets.lock().unwrap().insert(
-            ACCOUNT.to_string(),
+            PROJECT.to_string(),
             Cached {
                 fetched_at: c.now(),
                 target: target("k2"),
             },
         );
         assert_eq!(
-            c.get(ACCOUNT, Some("k1"), false).await,
+            c.get(PROJECT, Some("k1"), false).await,
             AiLookup::Target(target("k2"))
         );
         lab.verify().await;
@@ -465,11 +465,11 @@ mod tests {
             .mount(&lab)
             .await;
         assert_eq!(
-            c.get(ACCOUNT, Some("k1"), false).await,
+            c.get(PROJECT, Some("k1"), false).await,
             AiLookup::Target(target("k2"))
         );
         // A rejected key that is cached is never served, even stale.
-        assert!(is_unavailable(&c.get(ACCOUNT, Some("k2"), false).await));
+        assert!(is_unavailable(&c.get(PROJECT, Some("k2"), false).await));
     }
 
     #[tokio::test]
@@ -483,7 +483,7 @@ mod tests {
             .await;
         let c = cache(&lab);
         assert_eq!(
-            c.get(ACCOUNT, None, false).await,
+            c.get(PROJECT, None, false).await,
             AiLookup::Target(target("k1"))
         );
         lab.verify().await;
@@ -497,19 +497,19 @@ mod tests {
             .mount(&lab)
             .await;
         assert_eq!(
-            c.get(ACCOUNT, None, false).await,
+            c.get(PROJECT, None, false).await,
             AiLookup::Target(target("k1")),
             "without refresh the fresh entry is reused"
         );
         assert_eq!(requests(&lab).await, 0);
         assert_eq!(
-            c.get(ACCOUNT, None, true).await,
+            c.get(PROJECT, None, true).await,
             AiLookup::Target(target("k2"))
         );
         lab.verify().await;
         // The refreshed answer is what is cached now.
         assert_eq!(
-            c.get(ACCOUNT, None, false).await,
+            c.get(PROJECT, None, false).await,
             AiLookup::Target(target("k2"))
         );
         assert_eq!(requests(&lab).await, 1);
@@ -524,7 +524,7 @@ mod tests {
             .mount(&lab)
             .await;
         let c = cache(&lab);
-        c.get(ACCOUNT, None, false).await;
+        c.get(PROJECT, None, false).await;
         lab.reset().await;
         Mock::given(method("GET"))
             .respond_with(ResponseTemplate::new(503))
@@ -532,28 +532,28 @@ mod tests {
             .await;
         // Fresh, then stale (past cache_ttl, within 300 s): both are still served.
         assert_eq!(
-            c.get(ACCOUNT, None, true).await,
+            c.get(PROJECT, None, true).await,
             AiLookup::Target(target("k1"))
         );
         c.advance(Duration::from_secs(120));
         assert_eq!(
-            c.get(ACCOUNT, None, true).await,
+            c.get(PROJECT, None, true).await,
             AiLookup::Target(target("k1"))
         );
         assert_eq!(requests(&lab).await, 2, "refresh asked the Lab each time");
         // Past 300 s: nothing usable.
         c.advance(Duration::from_secs(181));
-        assert!(is_unavailable(&c.get(ACCOUNT, None, true).await));
+        assert!(is_unavailable(&c.get(PROJECT, None, true).await));
         // Refresh never serves a rejected key.
         let c = cache(&lab);
         c.targets.lock().unwrap().insert(
-            ACCOUNT.to_string(),
+            PROJECT.to_string(),
             Cached {
                 fetched_at: c.now(),
                 target: target("k1"),
             },
         );
-        assert!(is_unavailable(&c.get(ACCOUNT, Some("k1"), true).await));
+        assert!(is_unavailable(&c.get(PROJECT, Some("k1"), true).await));
     }
 
     #[tokio::test]
@@ -568,8 +568,8 @@ mod tests {
             .mount(&lab)
             .await;
         let c = cache(&lab);
-        assert_eq!(c.get(ACCOUNT, None, false).await, AiLookup::NoGateway);
-        assert_eq!(c.get(ACCOUNT, None, false).await, AiLookup::NoGateway);
+        assert_eq!(c.get(PROJECT, None, false).await, AiLookup::NoGateway);
+        assert_eq!(c.get(PROJECT, None, false).await, AiLookup::NoGateway);
         lab.verify().await;
     }
 
@@ -582,24 +582,24 @@ mod tests {
             .mount(&lab)
             .await;
         let c = cache(&lab);
-        c.get(ACCOUNT, None, false).await;
+        c.get(PROJECT, None, false).await;
         lab.reset().await;
         Mock::given(method("GET"))
             .respond_with(ResponseTemplate::new(404))
             .mount(&lab)
             .await;
         c.advance(Duration::from_secs(61));
-        assert_eq!(c.get(ACCOUNT, None, false).await, AiLookup::NoGateway);
+        assert_eq!(c.get(PROJECT, None, false).await, AiLookup::NoGateway);
         // Gone for good: not served stale on the next hiccup.
         lab.reset().await;
         Mock::given(method("GET"))
             .respond_with(ResponseTemplate::new(503))
             .mount(&lab)
             .await;
-        assert!(is_unavailable(&c.get(ACCOUNT, None, false).await));
+        assert!(is_unavailable(&c.get(PROJECT, None, false).await));
     }
 
-    // The cache is aged by its own clock (`advance`), as `AccountCreditCache` is.
+    // The cache is aged by its own clock (`advance`), as `ProjectCreditCache` is.
     #[tokio::test]
     async fn lab_down_serves_a_stale_entry_then_unavailable() {
         let lab = MockServer::start().await;
@@ -610,7 +610,7 @@ mod tests {
             .await;
         let c = cache(&lab);
         assert_eq!(
-            c.get(ACCOUNT, None, false).await,
+            c.get(PROJECT, None, false).await,
             AiLookup::Target(target("k1"))
         );
         lab.reset().await;
@@ -621,13 +621,13 @@ mod tests {
         // Past cache_ttl but within 300 s: the Lab is asked, fails, the entry is served.
         c.advance(Duration::from_secs(120)); // past cache_ttl (60 s)
         assert_eq!(
-            c.get(ACCOUNT, None, false).await,
+            c.get(PROJECT, None, false).await,
             AiLookup::Target(target("k1"))
         );
         assert_eq!(requests(&lab).await, 1);
         // Past 300 s: nothing usable.
         c.advance(Duration::from_secs(181));
-        let l = c.get(ACCOUNT, None, false).await;
+        let l = c.get(PROJECT, None, false).await;
         assert!(is_unavailable(&l), "{l:?}");
     }
 
@@ -637,11 +637,11 @@ mod tests {
         let c = cache(&lab);
         assert_eq!(
             c.get("tenant-1", None, false).await,
-            AiLookup::NotALabAccount
+            AiLookup::NotALabProject
         );
         assert_eq!(
-            c.get(&ACCOUNT.to_uppercase(), Some("k1"), false).await,
-            AiLookup::NotALabAccount
+            c.get(&PROJECT.to_uppercase(), Some("k1"), false).await,
+            AiLookup::NotALabProject
         );
         assert_eq!(requests(&lab).await, 0);
     }
@@ -657,7 +657,7 @@ mod tests {
                 )
                 .mount(&lab)
                 .await;
-            let l = cache(&lab).get(ACCOUNT, None, false).await;
+            let l = cache(&lab).get(PROJECT, None, false).await;
             assert!(is_unavailable(&l), "{status}: {l:?}");
             assert!(!format!("{l:?}").contains(KEY), "{status}: {l:?}");
         }
@@ -669,7 +669,7 @@ mod tests {
             LabCredentials::new("http://127.0.0.1:1", ID, SECRET).unwrap(),
             reqwest::Client::new(),
         );
-        let l = c.get(ACCOUNT, None, false).await;
+        let l = c.get(PROJECT, None, false).await;
         assert!(is_unavailable(&l), "{l:?}");
     }
 
@@ -683,7 +683,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_json(bad))
             .mount(&lab)
             .await;
-        let l = cache(&lab).get(ACCOUNT, None, false).await;
+        let l = cache(&lab).get(PROJECT, None, false).await;
         assert!(is_unavailable(&l), "{l:?}");
         assert!(!format!("{l:?}").contains(KEY), "{l:?}");
 
@@ -692,7 +692,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_string("not json"))
             .mount(&lab)
             .await;
-        assert!(is_unavailable(&cache(&lab).get(ACCOUNT, None, false).await));
+        assert!(is_unavailable(&cache(&lab).get(PROJECT, None, false).await));
     }
 
     #[test]
@@ -707,7 +707,7 @@ mod tests {
         let lab_creds = LabCredentials::new("http://127.0.0.1:1", ID, SECRET).unwrap();
         let c = AiTargetCache::new(lab_creds, reqwest::Client::new());
         c.targets.lock().unwrap().insert(
-            ACCOUNT.to_string(),
+            PROJECT.to_string(),
             Cached {
                 fetched_at: c.now(),
                 target: t.clone(),
@@ -742,7 +742,7 @@ mod tests {
             .mount(&lab)
             .await;
         let c = cache(&lab);
-        c.get(ACCOUNT, None, false).await;
+        c.get(PROJECT, None, false).await;
         lab.reset().await;
         Mock::given(method("GET"))
             .respond_with(ResponseTemplate::new(503))
@@ -751,24 +751,24 @@ mod tests {
         c.advance(Duration::from_secs(61));
         for refresh in [false, false, true] {
             assert_eq!(
-                c.get(ACCOUNT, None, refresh).await,
+                c.get(PROJECT, None, refresh).await,
                 AiLookup::Target(target("k1"))
             );
         }
         assert_eq!(requests(&lab).await, 1, "only the first lookup asked");
-        // An account with nothing cached is refused without asking.
+        // A project with nothing cached is refused without asking.
         assert!(is_unavailable(&c.get(OTHER, None, false).await));
         assert_eq!(requests(&lab).await, 1);
         // A rejected key is still reported: the Lab has to hear about it to replace it.
         assert_eq!(
-            c.get(ACCOUNT, Some("k0"), false).await,
+            c.get(PROJECT, Some("k0"), false).await,
             AiLookup::Target(target("k1"))
         );
         assert_eq!(requests(&lab).await, 2);
         // And the cached key that was rejected is not served, backoff or not.
-        assert!(is_unavailable(&c.get(ACCOUNT, Some("k1"), false).await));
+        assert!(is_unavailable(&c.get(PROJECT, Some("k1"), false).await));
         assert_eq!(requests(&lab).await, 3);
-        assert!(is_unavailable(&c.get(ACCOUNT, None, false).await));
+        assert!(is_unavailable(&c.get(PROJECT, None, false).await));
         assert_eq!(requests(&lab).await, 3);
 
         // Past the backoff the Lab is asked again, and a success ends it.
@@ -779,7 +779,7 @@ mod tests {
             .await;
         c.advance(Duration::from_secs(11));
         assert_eq!(
-            c.get(ACCOUNT, None, false).await,
+            c.get(PROJECT, None, false).await,
             AiLookup::Target(target("k2"))
         );
         assert_eq!(
@@ -790,7 +790,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn one_account_s_bad_answer_is_remembered_for_that_account_only() {
+    async fn one_project_s_bad_answer_is_remembered_for_that_project_only() {
         let lab = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path(ai_path()))
@@ -798,22 +798,22 @@ mod tests {
             .mount(&lab)
             .await;
         Mock::given(method("GET"))
-            .and(path(format!("/internal/accounts/{OTHER}/ai")))
+            .and(path(format!("/internal/projects/{OTHER}/ai")))
             .respond_with(ResponseTemplate::new(200).set_body_json(body("k1", 60)))
             .mount(&lab)
             .await;
         let c = cache(&lab);
-        assert!(is_unavailable(&c.get(ACCOUNT, None, false).await));
-        assert!(is_unavailable(&c.get(ACCOUNT, None, true).await));
+        assert!(is_unavailable(&c.get(PROJECT, None, false).await));
+        assert!(is_unavailable(&c.get(PROJECT, None, true).await));
         assert_eq!(requests(&lab).await, 1);
         assert_eq!(
             c.get(OTHER, None, false).await,
             AiLookup::Target(target("k1"))
         );
-        assert!(is_unavailable(&c.get(ACCOUNT, None, false).await));
+        assert!(is_unavailable(&c.get(PROJECT, None, false).await));
         assert_eq!(requests(&lab).await, 2);
         c.advance(Duration::from_secs(11));
-        assert!(is_unavailable(&c.get(ACCOUNT, None, false).await));
+        assert!(is_unavailable(&c.get(PROJECT, None, false).await));
         assert_eq!(requests(&lab).await, 3);
     }
 }

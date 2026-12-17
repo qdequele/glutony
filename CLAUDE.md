@@ -32,7 +32,7 @@ Library crates:
 - `plugin-runtime`: WASM (extism) and gRPC (`proto/plugin.proto`) plugins behind the same trait.
 - `source`: scheduled URL sources (cron, ETag/Last-Modified/hash skip).
 - `usage`: per-job usage events to Tinybird (`tinybird/`), deduplicated, at-least-once.
-- `lab`: the Lab client (per-instance credentials, signed event batches, account lookups, AI Gateway targets; platform contract v2).
+- `lab`: the Lab client (per-instance credentials, signed event batches, project lookups, AI Gateway targets; platform contract v2).
 - `crates/plugins/*`: built-in plugins. `llm-enricher` is the reference example.
 
 ### Invariants

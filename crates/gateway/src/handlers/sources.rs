@@ -456,8 +456,8 @@ pub async fn run_source(
     // A manual run starts billable work for the tenant: the same credit pre-check as
     // POST /ingest (spec v2 §8.1). Every run, scheduled or manual, is checked again at
     // its start by the worker, through the control plane.
-    if let (Some(lab), Some(account)) = (&state.lab, tenant_id.as_deref()) {
-        lab.check_credits(account).await?;
+    if let (Some(lab), Some(project)) = (&state.lab, tenant_id.as_deref()) {
+        lab.check_credits(project).await?;
     }
     state
         .schedules
@@ -1369,14 +1369,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_manual_run_for_a_lab_account_without_credits_is_402_and_nothing_runs() {
+    async fn a_manual_run_for_a_lab_project_without_credits_is_402_and_nothing_runs() {
         // A manual run starts billable work for the tenant, so it gets the same credit
         // pre-check as POST /ingest (spec v2 §8.1).
-        const ACCOUNT: &str = "0192f3c1-7c2e-7b1a-9f00-3c9d2e4a5b61";
+        const PROJECT: &str = "0192f3c1-7c2e-7b1a-9f00-3c9d2e4a5b61";
         const INSTANCE: &str = "7b4a2c1e-5d6f-4a8b-9c0d-1e2f3a4b5c6d";
         let cp = MockServer::start().await;
         let mut owned = record(false);
-        owned["tenant_id"] = serde_json::json!(ACCOUNT);
+        owned["tenant_id"] = serde_json::json!(PROJECT);
         Mock::given(method("GET"))
             .and(path("/internal/sources/tmdb"))
             .respond_with(ResponseTemplate::new(200).set_body_json(owned))
@@ -1384,10 +1384,10 @@ mod tests {
             .await;
         let lab = MockServer::start().await;
         Mock::given(method("GET"))
-            .and(path(format!("/internal/accounts/{ACCOUNT}")))
+            .and(path(format!("/internal/projects/{PROJECT}")))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "active": true, "account_id": ACCOUNT, "tier": "free",
-                "credits": {"balance": 0}, "cache_ttl": 30
+                "active": true, "project_id": PROJECT, "tier": "free",
+                "balance_micro_usd": 0, "can_spend": false, "cache_ttl": 30
             })))
             .expect(1)
             .mount(&lab)
@@ -1422,7 +1422,7 @@ mod tests {
         let req = Request::builder()
             .method("POST")
             .uri("/sources/tmdb/run")
-            .header("x-meili-tenant-id", ACCOUNT)
+            .header("x-meili-tenant-id", PROJECT)
             .body(Body::empty())
             .expect("request");
         let (status, body) = call(&app, req).await;

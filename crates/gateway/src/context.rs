@@ -29,7 +29,7 @@ use crate::state::GatewayConfig;
 pub const H_HOST: &str = "x-meili-host";
 /// Envoy-injected header: Meilisearch API key.
 pub const H_API_KEY: &str = "x-meili-api-key";
-/// Edge-injected header: tenant id (the Lab's account id). Wins over `X-Meili-Project-Id`.
+/// Edge-injected header: tenant id (the Lab's project id). Wins over `X-Meili-Project-Id`.
 pub const H_TENANT_ID: &str = "x-meili-tenant-id";
 /// Envoy-injected header: project (tenant) id.
 pub const H_PROJECT_ID: &str = "x-meili-project-id";

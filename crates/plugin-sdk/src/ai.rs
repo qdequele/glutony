@@ -96,8 +96,8 @@ impl fmt::Debug for AiTarget {
 /// * 401: the key was revoked or rotated (Lumen's `LM-4004`, its only answer to a refused
 ///   key). Marks `target` rejected and returns a retryable error, so the retry runs with a
 ///   freshly fetched key.
-/// * 402: the team's Gateway budget is spent. Retrying cannot help until the team adds Lab
-///   credits, so the error is final.
+/// * 402: the team's Gateway budget is spent. Retrying cannot help until the team tops up
+///   its Lab balance or raises the budget, so the error is final.
 ///
 /// A 403 is not a refused key (Lumen answers 403 for filtered content, `LM-2013`, and
 /// platform-only routes, `LM-4005`): it returns `None`, so the plugin's usual final
@@ -114,7 +114,8 @@ pub fn gateway_failure(target: &AiTarget, code: u16, body: &str) -> Option<Plugi
             )))
         }
         402 => Some(PluginError::NonRetryable(format!(
-            "the team's Gateway budget is exhausted: add Lab credits (HTTP 402): {}",
+            "the team's Gateway budget is exhausted: top up the Lab balance or raise the budget \
+             (HTTP 402): {}",
             truncate_chars(body, SNIPPET_CHARS)
         ))),
         _ => None,

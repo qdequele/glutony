@@ -1,6 +1,6 @@
 [package]
 name = "meili-ingest-lab"
-description = "Meilisearch Lab client shared by the gateway and the control plane: per-instance credentials, event-batch signatures, instance identity and account lookups (platform contract v2)."
+description = "Meilisearch Lab client shared by the gateway and the control plane: per-instance credentials, event-batch signatures, instance identity and project lookups (platform contract v2)."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

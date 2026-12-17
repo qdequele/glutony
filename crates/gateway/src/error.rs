@@ -34,10 +34,10 @@ pub enum GatewayError {
     /// caller's Meilisearch key may not write the target index (403).
     #[error("{0}")]
     Forbidden(String),
-    /// A hosted Lab engine refused work for an account out of credits (402).
+    /// A hosted Lab engine refused work for a project out of credits (402).
     #[error("{0}")]
     PaymentRequired(String),
-    /// A hosted Lab engine could not check an account's credits: the Lab has been
+    /// A hosted Lab engine could not check a project's credits: the Lab has been
     /// unreachable for longer than the stale window (503, retry later).
     #[error("{0}")]
     LabUnavailable(String),

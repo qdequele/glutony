@@ -1,4 +1,4 @@
-//! `GET /internal/lab/ai/{account_id}`: the tenant's Gateway target for AI steps.
+//! `GET /internal/lab/ai/{project_id}`: the tenant's Gateway target for AI steps.
 //!
 //! Workers hold no Lab credentials (`LAB_INSTANCE_SECRET` signs billing events), so just
 //! before an AI step they ask the control plane, which asks the Lab
@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{AppState, CpError};
 
-/// Query of `GET /internal/lab/ai/{account_id}`.
+/// Query of `GET /internal/lab/ai/{project_id}`.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct AiTargetQuery {
     /// The key id the Gateway just refused: the Lab is asked for a replacement.
@@ -31,18 +31,18 @@ pub struct AiTargetQuery {
 /// `200` answer of an AI target lookup.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AiTargetAnswer {
-    /// The account's Gateway target. `null`: nothing to use, because this control plane
-    /// has no Lab credentials or the id is not a Lab account id.
+    /// The project's Gateway target. `null`: nothing to use, because this control plane
+    /// has no Lab credentials or the id is not a Lab project id.
     pub target: Option<LabAiTarget>,
 }
 
 /// `200 {"target": {...}}`, `200 {"target": null}` when there is no Lab target to
 /// serve, `403 token_required` when `/internal/*` runs without `CONTROL_PLANE_TOKEN`,
-/// `404 no_gateway` when the Lab has no Gateway for the account, `503
+/// `404 no_gateway` when the Lab has no Gateway for the project, `503
 /// lab_unavailable` when the Lab cannot answer and no cached target is recent enough.
 pub async fn get_ai_target(
     State(state): State<AppState>,
-    Path(account_id): Path<String>,
+    Path(project_id): Path<String>,
     Query(query): Query<AiTargetQuery>,
 ) -> Result<Json<AiTargetAnswer>, CpError> {
     if state.internal_token.is_none() {
@@ -56,15 +56,15 @@ pub async fn get_ai_target(
         return Ok(Json(AiTargetAnswer { target: None }));
     };
     match cache
-        .get(&account_id, query.rejected_key_id.as_deref(), query.refresh)
+        .get(&project_id, query.rejected_key_id.as_deref(), query.refresh)
         .await
     {
         AiLookup::Target(target) => Ok(Json(AiTargetAnswer {
             target: Some(target),
         })),
-        AiLookup::NotALabAccount => Ok(Json(AiTargetAnswer { target: None })),
+        AiLookup::NotALabProject => Ok(Json(AiTargetAnswer { target: None })),
         AiLookup::NoGateway => Err(CpError::NoGateway(format!(
-            "account {account_id} has no Gateway"
+            "project {project_id} has no Gateway"
         ))),
         AiLookup::Unavailable(m) => Err(CpError::LabUnavailable(m)),
     }

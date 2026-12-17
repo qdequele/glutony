@@ -1,6 +1,6 @@
 //! Tenant ids: the opaque owner of pipelines, sources, connections and jobs.
 //!
-//! Glutony never interprets a tenant id. Behind the Meilisearch Lab it is an account
+//! Glutony never interprets a tenant id. Behind the Meilisearch Lab it is a project
 //! UUID; behind Meilisearch Cloud's Envoy it is a project id; standalone it is absent.
 //! It is validated wherever it enters so it is always safe to log and to put in a
 //! query string.

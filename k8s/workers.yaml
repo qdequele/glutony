@@ -86,7 +86,7 @@ spec:
                   name: meili-ingest-secrets
                   key: TRANSCRIBE_API_KEY
                   optional: true
-            # Behind the Lab: the AI steps of Lab accounts run on the team's
+            # Behind the Lab: the AI steps of Lab projects run on the team's
             # Gateway, with the target the control plane gets from the Lab.
             # - name: LAB_AI_GATEWAY
             #   value: "true"

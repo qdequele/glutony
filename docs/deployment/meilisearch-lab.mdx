@@ -1,6 +1,6 @@
 ---
 title: Meilisearch Lab
-description: Run glutony as a Meilisearch Lab data plane - tenants, management auth, usage events, credit pre-check
+description: Run glutony as a Meilisearch Lab data plane - tenants, management auth, usage events, balance pre-check
 ---
 
 glutony runs on its own. The Meilisearch Lab plugs into it through three seams,
@@ -9,13 +9,14 @@ each off until you configure it.
 ## Tenants
 
 Every pipeline, source, connection and job belongs to a **tenant** or to the global
-scope. Behind the Lab the tenant is the Lab account id (a UUID). Ingest traffic
+scope. Behind the Lab the tenant is the Lab project id (a UUID): a Lab team has several
+projects, each with its own Pipelines engine view. Ingest traffic
 arrives on a Meilisearch hostname, so the Lab's edge injects it:
 
 | Header | Value |
 |---|---|
 | `X-Meili-Envoy-Secret` | the gateway's `ENVOY_TRUSTED_HEADER` |
-| `X-Meili-Tenant-Id` | the account id that owns the instance |
+| `X-Meili-Tenant-Id` | the id of the Lab project that owns the instance |
 
 `X-Meili-Project-Id` still works (Meilisearch Cloud's Envoy sends it);
 `X-Meili-Tenant-Id` wins when both are present.
@@ -30,7 +31,7 @@ arrives on a Meilisearch hostname, so the Lab's edge injects it:
 
 Management routes are every route except ingest, `GET /jobs/{id}` and `/health`.
 `LAB_SERVICE_TOKEN` requires `ENVOY_TRUSTED_HEADER`: the gateway refuses to start with
-the token and no edge secret, because Lab account ids are not secrets and any client
+the token and no edge secret, because Lab project ids are not secrets and any client
 could otherwise claim a tenant with a bare `X-Meili-Tenant-Id` header. `ADMIN_API_KEY`
 alone keeps working without an edge (operator mode; the gateway only warns).
 Once either secret is set, `X-Meili-*` headers no longer grant management access.
@@ -43,6 +44,18 @@ accepts either a valid management token (scoped by its `X-Glutony-Tenant-Id`; an
 admin without one sees every job) or a trusted edge tenant, and anything else gets
 `401`. Ingest callers keep polling their jobs on the public hostname with the edge
 headers.
+
+### Deleting a project
+
+When a Lab project is deleted, the Lab empties it through the same management routes,
+with `LAB_SERVICE_TOKEN` and the project's id in `X-Glutony-Tenant-Id`:
+`GET /sources?include_archived=true`, `GET /pipelines` and `GET /connections` list the
+project's rows together with the global and built-in ones every tenant sees, so the
+Lab keeps the rows whose `tenant_id` is the project and deletes each with
+`DELETE /sources/{uid}` (which also removes its schedule), `DELETE /pipelines/{name}`
+and `DELETE /connections/{uid}`; a `404` means already gone. Jobs are not deleted:
+from then on the balance pre-check refuses new work for the project (`402`), and its
+AI steps get no Gateway key.
 
 ## Reporting to the Lab
 
@@ -66,11 +79,11 @@ The task prints:
 | `LAB_INSTANCE_ID` | control plane, gateway | this deployment's id in the Lab |
 | `LAB_INSTANCE_SECRET` | control plane, gateway | 64 hex chars; rotate or revoke in the Lab |
 | `LAB_EVENTS_ENABLED` | workers | `true` writes events to the control plane's outbox |
-| `LAB_AI_GATEWAY` | workers | `true` runs Lab accounts' AI steps on the team's Gateway ([below](#ai-steps-on-the-teams-gateway)) |
+| `LAB_AI_GATEWAY` | workers | `true` runs Lab projects' AI steps on the team's Gateway ([below](#ai-steps-on-the-teams-gateway)) |
 
 On the gateway the three `LAB_*` variables go together: all three or none, and they
 require `ENVOY_TRUSTED_HEADER` (without the edge secret any client could bill any Lab
-account with `X-Meili-Tenant-Id`, so the gateway refuses to boot). The control plane
+project with `X-Meili-Tenant-Id`, so the gateway refuses to boot). The control plane
 takes the same three values, all three or none. The Lab accepts glutony's event
 batches only when they are signed with these instance credentials, so the pre-v2
 global events secret is gone: the control plane refuses to boot while it is still set
@@ -81,7 +94,7 @@ to confirm the credentials and log the product and region. A 401 aborts boot, an
 does an answer whose `product` is not `glutony` (the credentials belong to another
 product's engine). Any other failure is logged and boot goes on: the control plane
 sends events anyway, and the gateway retries every 30 s and, until the Lab answers,
-refuses jobs for Lab accounts with `503 {"code": "lab_unavailable"}` (every job is
+refuses jobs for Lab projects with `503 {"code": "lab_unavailable"}` (every job is
 billed, so none runs unchecked). If the Lab, once reachable, names another product,
 the gateway stops retrying and keeps refusing those jobs.
 
@@ -96,7 +109,7 @@ cost:
   "id": "<UUIDv5 of job:{job_id}:usage>",
   "type": "usage.recorded",
   "occurred_at": "2026-10-01T10:00:09.000Z",
-  "account_id": "<tenant id>",
+  "project_id": "<tenant id>",
   "api_key_id": null,
   "product": "glutony",
   "data": {
@@ -133,7 +146,7 @@ Then the job's one lifecycle event, with id `<UUIDv5 of job:{job_id}:lifecycle>`
 |---|---|
 | `invalid_config` | The pipeline does not validate, a step's config is invalid (`InvalidConfig`), or the indexer names a connection the tenant does not have. |
 | `invalid_input` | A step could not read its input (`InvalidInput`). |
-| `insufficient_credits` | The Lab credit check answered 402. |
+| `insufficient_credits` | The Lab balance check answered 402: the team's balance is used up, the project is over its monthly budget, or it is inactive. The code keeps its name. |
 | `gateway_budget_exhausted` | The team's AI Gateway answered 402. |
 | `no_gateway` | An AI step had no Gateway to call (`no_gateway`, `token_required`). |
 | `destination_auth` | Meilisearch refused the key (401/403). |
@@ -146,7 +159,7 @@ Then the job's one lifecycle event, with id `<UUIDv5 of job:{job_id}:lifecycle>`
 scheduled source run, `{kind: "archive", id: <archive job id>}` for the files of an
 uploaded archive. Other jobs have none.
 
-When a scheduled source of a Lab account starts failing or recovers, the worker also
+When a scheduled source of a Lab project starts failing or recovers, the worker also
 sends `source.status_changed`, with id `<UUIDv5 of source:{source_id}:run:{run_id}:status>`:
 `{source_id, source_name, status, run_id, pipeline, reason?, error_message?,
 consecutive_failures}`. `status` is `failing` on the first failed run after one that
@@ -157,10 +170,10 @@ retried recording reports the same change once. `consecutive_failures` counts th
 failed runs in a row (0 when `ok`). `reason` is `source_auth` (the source answered
 401/403), `source_not_found` (404/410), `source_unreachable` (a network failure, a
 timeout or a 5xx that outlived the retries), `insufficient_credits` (402, or the Lab
-credit check), the failed job's reason when the run's jobs failed, or `internal`.
+balance check), the failed job's reason when the run's jobs failed, or `internal`.
 
 - The Lab prices `documents`, `ocr_pages` and `provider_cost_micro_usd` (its
-  `pricing.yml`); other units are stored and shown. glutony never computes credits.
+  `pricing.yml`); other units are stored and shown. glutony never prices usage.
 - `ocr_pages` counts the job's `ocr` plugin steps: the pages a step reports, or else
   its output documents (the OCR plugin emits one document per page). The PDF
   extractor's pages are not OCR and stay in the unpriced `pages` unit.
@@ -199,33 +212,38 @@ in `glutony_lab_events_dropped_total`. The check runs hourly, so a Lab outage or
 credential problem fixed within 7 days loses no event, and events that waited while
 `LAB_URL` was unset are delivered once it is set, if they are under 7 days old.
 
-### Credit pre-check
+### Balance pre-check
 
 Before queueing an ingest job or a manual source run (`POST /sources/{uid}/run`) for
-a Lab account, the gateway calls `GET {LAB_URL}/internal/accounts/{account}` (cached
+a Lab project, the gateway calls `GET {LAB_URL}/internal/projects/{project}` (cached
 30 s; when the Lab cannot answer, a cached answer up to 300 s old is used) and answers
-`402 {"code": "insufficient_credits"}` when the balance is 0 or the account is
-inactive. When the Lab cannot answer and no cached answer is that recent, or before
+`402 {"code": "insufficient_credits"}` unless the answer is both `active` and
+`can_spend` (the team's balance is used up, the project reached its monthly budget,
+the team is inactive or the project was deleted), or when the Lab does not know the
+project (`404`). The answer's optional `reason` (`balance`, `budget` or `inactive`)
+words the refusal: "has no balance left; top up in the Lab console", "is over its
+monthly budget; raise it in the Lab console or wait for next month", or "is not
+active in the Lab". Without a `reason` the refusal says the balance. When the Lab cannot answer and no cached answer is that recent, or before
 the Lab has confirmed the credentials at boot, it answers
 `503 {"code": "lab_unavailable"}` and starts nothing. After a failed call the gateway
 does not ask the Lab again for 10 s: requests in that window use a cached answer or
 get the `503` straight away, so a hung Lab costs one timeout, not one per request.
-That pause covers every account when the failure is the Lab's (unreachable or timed
-out, `401`, `403`, `429`, any `5xx`), and only the account that was asked about when
+That pause covers every project when the failure is the Lab's (unreachable or timed
+out, `401`, `403`, `429`, any `5xx`), and only the project that was asked about when
 the failure is its own (an answer the gateway cannot read, any other `4xx`): the other
-accounts are still checked. Tenants that are not Lab account ids (Cloud projects) are
+projects are still checked. Tenants that are not Lab project ids (Meilisearch Cloud projects) are
 never checked.
 
 Scheduled source runs start from Temporal, not through the gateway, so they are
-checked at the start of each run instead: when the source's tenant is a Lab account
+checked at the start of each run instead: when the source's tenant is a Lab project
 id, the worker asks the control plane before fetching anything
-(`GET /internal/lab/credits/{account}`, with `CONTROL_PLANE_TOKEN`), which asks the Lab
+(`GET /internal/lab/credits/{project}`, with `CONTROL_PLANE_TOKEN`), which asks the Lab
 with the control plane's `LAB_INSTANCE_*` credentials and the same cache rules (30 s
 fresh, 300 s stale, 10 s backoff after a failure). Workers never hold Lab credentials,
-and never ask for tenants that are not Lab account ids. An account without credits fails
+and never ask for tenants that are not Lab project ids. A project that may not spend fails
 the run at once: it is recorded as failed with the reason ("source run refused:" and
-the control plane's message, which names the account and says to top up in the Lab
-console), nothing is fetched, staged or billed, its incremental state is not saved,
+the control plane's message, which names the project and says whether its balance is
+used up, it is over its monthly budget or it is inactive), nothing is fetched, staged or billed, its incremental state is not saved,
 and the next tick tries again. When the Lab cannot be asked (`503`, or a control plane
 that does not answer the check), the run is retried with the activity's retry policy
 and, if the Lab is still unreachable, recorded as failed: the check fails closed. A
@@ -265,13 +283,13 @@ threshold as Lumen), and on any increase of `glutony_lab_events_dropped_total`:
 
 ## AI steps on the team's Gateway
 
-With `LAB_AI_GATEWAY=true` on the workers, the AI steps of a Lab account
+With `LAB_AI_GATEWAY=true` on the workers, the AI steps of a Lab project
 (`llm_enricher`, `image_captioner`, `jev_enricher`) run on the team's hosted Gateway
-with a per-team key instead of the worker's own `LLM_API_KEY` / `TYPESAFE_API_KEY`:
+with a key of the project (in the team's Gateway, the project's group) instead of the worker's own `LLM_API_KEY` / `TYPESAFE_API_KEY`:
 
 1. Just before the step, the worker asks the control plane
-   (`GET /internal/lab/ai/{account}`, with `CONTROL_PLANE_TOKEN`), which asks the Lab
-   (`GET {LAB_URL}/internal/accounts/{account}/ai`) with its `LAB_INSTANCE_*`
+   (`GET /internal/lab/ai/{project}`, with `CONTROL_PLANE_TOKEN`), which asks the Lab
+   (`GET {LAB_URL}/internal/projects/{project}/ai`) with its `LAB_INSTANCE_*`
    credentials. The answer is reused for the Lab's `cache_ttl`, at most 300 s, and
    when the Lab cannot answer, a cached one up to 300 s old is used. Each control
    plane replica keeps its own cache, so a retried step (attempt 2 and later) asks
@@ -281,10 +299,10 @@ with a per-team key instead of the worker's own `LLM_API_KEY` / `TYPESAFE_API_KE
    failed call the control plane does not ask the Lab again for 10 s, with
    `?refresh=true` too: lookups in that window get the cached answer or the `503`
    straight away, so a hung Lab costs one timeout, not one per AI step. As for the
-   credit pre-check, the pause covers every account when the failure is the Lab's and
-   one account when it is that account's. A refused key (step 3) is reported to the
+   balance pre-check, the pause covers every project when the failure is the Lab's and
+   one project when it is that project's. A refused key (step 3) is reported to the
    Lab regardless.
-2. The plugin calls the Gateway's URL with the team's key and models. The key stays
+2. The plugin calls the Gateway's URL with the project's key and models. The key stays
    in the worker's memory for that step: it is not part of the activity input, so it
    never reaches Temporal history, and no log line or error carries it.
 3. When the Gateway refuses the key (`401`), the step fails retryably and the
@@ -292,15 +310,15 @@ with a per-team key instead of the worker's own `LLM_API_KEY` / `TYPESAFE_API_KE
    the retry. A `402` (the team's Gateway budget is spent) fails the step for good, and
    so does a `403` (filtered content or a platform-only route: not a key problem).
 
-A team without a Gateway (`404 no_gateway`) fails the step for good; a Lab that cannot
+A project without a Gateway (`404 no_gateway`) fails the step for good; a Lab that cannot
 answer (`503 lab_unavailable`), or a control plane answering any other error (a `404`
 without `no_gateway`, for example a replica not yet running this route during a
-rolling deploy), is retried with the activity's retry policy. The route serves team
+rolling deploy), is retried with the activity's retry policy. The route serves project
 keys, so it needs `CONTROL_PLANE_TOKEN`: with `CONTROL_PLANE_TOKEN_DISABLED=true` it
-answers `403 token_required` and the step fails for good. A Lab account's AI step
+answers `403 token_required` and the step fails for good. A Lab project's AI step
 never falls back to the worker's own key: a control plane without `LAB_INSTANCE_*`
 serves no target, so it could not ask the Lab, and the step fails retryably (then for
-good once the activity's retries run out). Tenants that are not Lab account ids are
+good once the activity's retries run out). Tenants that are not Lab project ids are
 never looked up. On such a worker the AI plugins register even without their env
 key, so another tenant's AI step fails with `InvalidConfig` naming it
 (`LLM_API_KEY`, `TYPESAFE_API_KEY`).
@@ -313,13 +331,14 @@ so a step that ran on a Lab target still reports its tokens and requests, with
 
 ## Spend enforcement
 
-The gateway refuses work for an account out of credits (`402`) and refuses rather than
+The gateway refuses work for a project whose team has no balance left or that is over
+its monthly budget (`402`) and refuses rather than
 runs unbilled work when it cannot check (`503`): before the Lab has confirmed the
-credentials, and when the Lab cannot answer and the account has no lookup from the
+credentials, and when the Lab cannot answer and the project has no lookup from the
 last 5 minutes. The pre-check is a snapshot: work already running keeps running. It
 guards ingest requests and manual `POST /sources/{uid}/run` in the gateway, and every
-source run of a Lab account, scheduled or manual, at its start in the worker (through
-the control plane). A scheduled run refused for credits is recorded as failed with the
+source run of a Lab project, scheduled or manual, at its start in the worker (through
+the control plane). A scheduled run refused this way is recorded as failed with the
 reason and retried on the next tick.
 
 ## Isolation
@@ -348,7 +367,8 @@ gives the full sequence.
 1. The events schema this repo vendors (`contracts/vendor/lab/lab-events.schema.json`).
 2. Per-deployment credentials (`LAB_INSTANCE_ID` / `LAB_INSTANCE_SECRET`) and
    `GET /internal/instances/me`.
-3. `GET /internal/accounts/{id}` for the hosted pre-check.
+3. `GET /internal/projects/{id}` for the hosted pre-check and
+   `GET /internal/projects/{id}/ai` for AI steps.
 4. `X-Meili-Tenant-Id` and `X-Meili-Envoy-Secret` injected on glutony's ingest routes.
 5. The console calls the management routes server side with `LAB_SERVICE_TOKEN` and
    `X-Glutony-Tenant-Id`.
@@ -363,7 +383,7 @@ the token set answers them `401`. Upgrade in this order:
 2. Deploy the control plane with `CONTROL_PLANE_TOKEN_DISABLED=true` and without
    `CONTROL_PLANE_TOKEN` (when the token is set it is enforced, whatever the flag).
 3. Deploy the gateway and the workers with `CONTROL_PLANE_TOKEN`. The workers ask the
-   control plane for the credit check of every Lab-account source run, and fail the
+   control plane for the balance check of every Lab-project source run, and fail the
    run when it does not answer it: upgrade the control plane first.
 4. Set `CONTROL_PLANE_TOKEN` on the control plane, remove
    `CONTROL_PLANE_TOKEN_DISABLED`, and restart it.

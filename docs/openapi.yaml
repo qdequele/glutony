@@ -235,7 +235,7 @@ paths:
                 - { "s3": "s3://my-bucket/b.pdf", "filename": "b.pdf" }
       responses:
         "202":
-          description: "One entry per item, in input order. An item that cannot be queued is an `{error, code}` entry instead of a job: on a hosted Lab engine that includes `insufficient_credits` (the Lab account has no credits left) and `lab_unavailable` (the Lab could not be asked; retry later)."
+          description: "One entry per item, in input order. An item that cannot be queued is an `{error, code}` entry instead of a job: on a hosted Lab engine that includes `insufficient_credits` (the Lab project's team has no balance left, or the project is over its monthly budget) and `lab_unavailable` (the Lab could not be asked; retry later)."
           content:
             application/json:
               schema:
@@ -416,7 +416,7 @@ paths:
               $ref: "#/components/schemas/BatchIngestRequest"
       responses:
         "202":
-          description: "One entry per item, in input order. An item that cannot be queued is an `{error, code}` entry instead of a job: on a hosted Lab engine that includes `insufficient_credits` (the Lab account has no credits left) and `lab_unavailable` (the Lab could not be asked; retry later)."
+          description: "One entry per item, in input order. An item that cannot be queued is an `{error, code}` entry instead of a job: on a hosted Lab engine that includes `insufficient_credits` (the Lab project's team has no balance left, or the project is over its monthly budget) and `lab_unavailable` (the Lab could not be asked; retry later)."
           content:
             application/json:
               schema:
@@ -1268,8 +1268,8 @@ paths:
       security: [{ LabServiceToken: [] }, { AdminKey: [] }, {}]
       description: >-
         Starts one run off-schedule. Skipped by Temporal when a run is already in flight.
-        On a Lab engine the tenant's credits are checked first, as for ingest. Every
-        run of a Lab account, scheduled or manual, is checked again by the worker before
+        On a Lab engine the tenant's balance is checked first, as for ingest. Every
+        run of a Lab project, scheduled or manual, is checked again by the worker before
         it fetches anything; a run refused there is recorded as failed with the reason.
       parameters:
         - $ref: "#/components/parameters/XGlutonyTenantId"
@@ -1670,19 +1670,19 @@ components:
           schema:
             $ref: "#/components/schemas/Error"
     InsufficientCredits:
-      description: "Hosted Lab engine only. The Lab account has no credits left (`code: insufficient_credits`); nothing was queued."
+      description: "Hosted Lab engine only. The Lab project may not spend (`code: insufficient_credits`, a stable name): its team has no balance left, the project is over its monthly budget, or it is inactive; the message says which. Nothing was queued."
       content:
         application/json:
           schema:
             $ref: "#/components/schemas/Error"
-          example: { "error": "account 0192f3c1-7c2e-7b1a-9f00-3c9d2e4a5b61 has no credits left; top up in the Lab console", "code": "insufficient_credits" }
+          example: { "error": "project 0192f3c1-7c2e-7b1a-9f00-3c9d2e4a5b61's team has no balance left; top up in the Lab console", "code": "insufficient_credits" }
     LabUnavailable:
-      description: "Hosted Lab engine only. The account's credits could not be checked (`code: lab_unavailable`): the Lab has not yet confirmed this deployment's credentials, or it cannot answer and there is no answer for the account from the last 300 s. Nothing was queued or started; retry later."
+      description: "Hosted Lab engine only. The project's balance could not be checked (`code: lab_unavailable`): the Lab has not yet confirmed this deployment's credentials, or it cannot answer and there is no answer for the project from the last 300 s. Nothing was queued or started; retry later."
       content:
         application/json:
           schema:
             $ref: "#/components/schemas/Error"
-          example: { "error": "the Lab has been unreachable for more than 300s; cannot check account 0192f3c1-7c2e-7b1a-9f00-3c9d2e4a5b61's credits", "code": "lab_unavailable" }
+          example: { "error": "the Lab has been unreachable for more than 300s; cannot check project 0192f3c1-7c2e-7b1a-9f00-3c9d2e4a5b61's balance", "code": "lab_unavailable" }
     IngestUnavailable:
       description: |
         Nothing was queued or started; retry later. Either:
@@ -1691,9 +1691,9 @@ components:
           `MAX_INFLIGHT_UPLOAD_MB` allows (by default twice `MAX_UPLOAD_MB`), and
           no room freed up within 2 s. A request is charged its `Content-Length`,
           or the whole upload limit when it sends none. Comes with `Retry-After`.
-        - `code: lab_unavailable` (hosted Lab engine only): the account's credits
+        - `code: lab_unavailable` (hosted Lab engine only): the project's balance
           could not be checked. The Lab has not yet confirmed this deployment's
-          credentials, or it cannot answer and there is no answer for the account
+          credentials, or it cannot answer and there is no answer for the project
           from the last 300 s.
       headers:
         Retry-After:

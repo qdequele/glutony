@@ -779,7 +779,7 @@ if [ "$LAB" = 1 ]; then
   # One usage.recorded (v2: operation ingest) and one job.completed per job.
   for _ in $(seq 1 30); do
     EV=$(curl -fsS "http://127.0.0.1:${LAB_PORT}/events" \
-      | jq -c "[.[] | select(.data.job_id == \"${JOBL}\" and .account_id == \"${TA}\" and .product == \"glutony\")]")
+      | jq -c "[.[] | select(.data.job_id == \"${JOBL}\" and .project_id == \"${TA}\" and .product == \"glutony\")]")
     N=$(echo "$EV" | jq '[.[] | select(.type == "usage.recorded" and .data.operation == "ingest")] | length')
     NL=$(echo "$EV" | jq '[.[] | select(.type == "job.completed")] | length')
     [ "$N" = 1 ] && [ "$NL" = 1 ] && break
@@ -824,7 +824,7 @@ if [ "$LAB" = 1 ]; then
   # The job's Lab event: units keep the tokens, the provider cost is zero (the Gateway bills the team).
   for _ in $(seq 1 30); do
     AIEV=$(curl -fsS "http://127.0.0.1:${LAB_PORT}/events" \
-      | jq -c "[.[] | select(.type == \"usage.recorded\" and .data.job_id == \"${JOBAI}\" and .account_id == \"${TA}\")]")
+      | jq -c "[.[] | select(.type == \"usage.recorded\" and .data.job_id == \"${JOBAI}\" and .project_id == \"${TA}\")]")
     [ "$(echo "$AIEV" | jq length)" = 1 ] && break
     sleep 1
   done

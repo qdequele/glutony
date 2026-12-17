@@ -12,9 +12,9 @@
 //! * scheduled sources (`/internal/sources`, `/internal/sources-by-id`,
 //!   `/internal/source-runs`);
 //! * the Lab credit pre-check workers run before a source run
-//!   (`/internal/lab/credits/{account_id}`);
+//!   (`/internal/lab/credits/{project_id}`);
 //! * the tenant's Lab Gateway target workers fetch before an AI step
-//!   (`/internal/lab/ai/{account_id}`);
+//!   (`/internal/lab/ai/{project_id}`);
 //! * whether the workers can resolve what they fetch (`/internal/workers/egress`).
 //!
 //! The binary lives in `main.rs`; everything else is exposed as a library so the
@@ -67,10 +67,10 @@ pub struct AppState {
     /// Bearer token internal callers (gateway, workers) present on every route but
     /// `/health` and `/metrics`; `None` leaves them all open (dev only).
     pub internal_token: Option<String>,
-    /// Lab account lookups behind `GET /internal/lab/credits/{account_id}`; `None`
+    /// Lab project lookups behind `GET /internal/lab/credits/{project_id}`; `None`
     /// when the control plane has no Lab instance credentials (nothing is checked).
-    pub lab_credits: Option<std::sync::Arc<meili_ingest_lab::AccountCreditCache>>,
-    /// Lab Gateway targets behind `GET /internal/lab/ai/{account_id}`; `None` when the
+    pub lab_credits: Option<std::sync::Arc<meili_ingest_lab::ProjectCreditCache>>,
+    /// Lab Gateway targets behind `GET /internal/lab/ai/{project_id}`; `None` when the
     /// control plane has no Lab instance credentials (no target is served).
     pub lab_ai: Option<std::sync::Arc<meili_ingest_lab::AiTargetCache>>,
     /// The deployment serves tenants: the control plane runs with the Lab seams
@@ -116,7 +116,7 @@ impl AppState {
     /// Answer the workers' credit checks from this cache (spec v2 §8.1).
     pub fn with_lab_credits(
         mut self,
-        cache: std::sync::Arc<meili_ingest_lab::AccountCreditCache>,
+        cache: std::sync::Arc<meili_ingest_lab::ProjectCreditCache>,
     ) -> Self {
         self.lab_credits = Some(cache);
         self
@@ -352,10 +352,10 @@ pub fn app(state: AppState) -> Router {
         .route("/internal/source-runs", post(sources::record_source_run))
         .route("/internal/lab-events", post(lab_events::ingest_lab_events))
         .route(
-            "/internal/lab/credits/{account_id}",
+            "/internal/lab/credits/{project_id}",
             get(lab_credits::check_credits),
         )
-        .route("/internal/lab/ai/{account_id}", get(lab_ai::get_ai_target))
+        .route("/internal/lab/ai/{project_id}", get(lab_ai::get_ai_target))
         .route(
             "/internal/workers/egress",
             get(workers::get_egress).post(workers::record_egress),

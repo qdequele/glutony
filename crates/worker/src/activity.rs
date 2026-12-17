@@ -155,7 +155,7 @@ pub struct StepActivities {
     pub connections: ConnectionSettings,
     /// Post Lab billing events to the control plane (spec §5.3).
     pub lab_events: bool,
-    /// Run the AI steps of Lab accounts on the team's Gateway (`LAB_AI_GATEWAY`).
+    /// Run the AI steps of Lab projects on the team's Gateway (`LAB_AI_GATEWAY`).
     pub lab_ai_gateway: bool,
 }
 
@@ -208,8 +208,8 @@ impl StepActivities {
         self
     }
 
-    /// Run the AI steps ([`LAB_AI_PLUGINS`]) of Lab accounts on the team's Gateway,
-    /// with the target the control plane serves (`GET /internal/lab/ai/{account}`).
+    /// Run the AI steps ([`LAB_AI_PLUGINS`]) of Lab projects on the team's Gateway,
+    /// with the target the control plane serves (`GET /internal/lab/ai/{project}`).
     pub fn with_lab_ai_gateway(mut self, enabled: bool) -> Self {
         self.lab_ai_gateway = enabled;
         self
@@ -226,7 +226,7 @@ impl StepActivities {
 
     /// Attach the step's Lab Gateway target to `plugin_ctx` when this worker runs AI
     /// steps on the Lab, the plugin is one of [`LAB_AI_PLUGINS`] and `tenant` is a Lab
-    /// account. Returns whether one was attached. The key stays in memory: it is not
+    /// project. Returns whether one was attached. The key stays in memory: it is not
     /// part of the activity input, so it never reaches Temporal history.
     ///
     /// A retried attempt asks the control plane to refresh its cached target: the
@@ -240,7 +240,7 @@ impl StepActivities {
         if !self.lab_ai_gateway || !LAB_AI_PLUGINS.contains(&plugin) {
             return Ok(false);
         }
-        let Some(tenant) = tenant.filter(|t| meili_ingest_lab::is_lab_account(t)) else {
+        let Some(tenant) = tenant.filter(|t| meili_ingest_lab::is_lab_project(t)) else {
             return Ok(false);
         };
         let refresh = plugin_ctx.attempt() > 1;
@@ -249,15 +249,15 @@ impl StepActivities {
                 plugin_ctx.set_ai_target(target);
                 Ok(true)
             }
-            // A Lab account's AI step always runs on the team's Gateway, never on this
+            // A Lab project's AI step always runs on the team's Gateway, never on this
             // worker's own provider key. A control plane that served no target could not
             // ask the Lab (a replica without `LAB_INSTANCE_*`, say mid-rollout): retryable,
             // bounded by the step's retry policy. A team without a Gateway is the final
             // `404 no_gateway` above.
             None => Err(PluginError::Retryable(format!(
                 "LAB_AI_GATEWAY is on but the control plane served no Lab Gateway target for \
-                 this Lab account; {plugin} never runs on this worker's own provider key for \
-                 a Lab account (is LAB_INSTANCE_* set on every control plane replica?)"
+                 this Lab project; {plugin} never runs on this worker's own provider key for \
+                 a Lab project (is LAB_INSTANCE_* set on every control plane replica?)"
             ))),
         }
     }
@@ -985,9 +985,9 @@ mod tests {
         assert_eq!(received["connection"], "prod-movies");
     }
 
-    /// A Lab account id (canonical UUID), so its AI steps go through the Lab.
-    const LAB_ACCOUNT: &str = "0192f3c1-7c2e-7b1a-9f00-3c9d2e4a5b61";
-    const OTHER_LAB_ACCOUNT: &str = "0192f3c1-7c2e-7b1a-9f00-3c9d2e4a5b62";
+    /// A Lab project id (canonical UUID), so its AI steps go through the Lab.
+    const LAB_PROJECT: &str = "0192f3c1-7c2e-7b1a-9f00-3c9d2e4a5b61";
+    const OTHER_LAB_PROJECT: &str = "0192f3c1-7c2e-7b1a-9f00-3c9d2e4a5b62";
     const LAB_KEY: &str = "sk-lab-NEVER-IN-HISTORY";
 
     /// Stands in for an AI plugin: answers with the `key_id` of the target it saw
@@ -1063,7 +1063,7 @@ mod tests {
         }})
     }
 
-    /// A control plane answering `GET /internal/lab/ai/{account}` with `answer`.
+    /// A control plane answering `GET /internal/lab/ai/{project}` with `answer`.
     async fn ai_control_plane(answer: ResponseTemplate) -> MockServer {
         let cp = MockServer::start().await;
         Mock::given(method("GET"))
@@ -1100,7 +1100,7 @@ mod tests {
     async fn a_lab_tenant_ai_step_gets_its_target() {
         let cp = ai_control_plane(ResponseTemplate::new(200).set_body_json(lab_target("k1"))).await;
         let a = ai_acts(&cp, Probe::new("llm_enricher"), true);
-        let input = ai_step("llm_enricher", LAB_ACCOUNT);
+        let input = ai_step("llm_enricher", LAB_PROJECT);
 
         // What Temporal records for this activity.
         let recorded = serde_json::to_string(&input).expect("serialize");
@@ -1118,7 +1118,7 @@ mod tests {
         assert_eq!(reqs.len(), 1);
         assert_eq!(
             reqs[0].url.path(),
-            format!("/internal/lab/ai/{LAB_ACCOUNT}")
+            format!("/internal/lab/ai/{LAB_PROJECT}")
         );
         assert_eq!(
             reqs[0]
@@ -1156,7 +1156,7 @@ mod tests {
         let cp = ai_control_plane(ResponseTemplate::new(200).set_body_json(lab_target("k1"))).await;
         let a = ai_acts(&cp, Probe::new("llm_enricher"), false);
         let out = a
-            .run_step(&PluginContext::noop(), ai_step("llm_enricher", LAB_ACCOUNT))
+            .run_step(&PluginContext::noop(), ai_step("llm_enricher", LAB_PROJECT))
             .await
             .expect("step runs");
         assert_eq!(seen_key(&out), "none");
@@ -1168,7 +1168,7 @@ mod tests {
         let cp = ai_control_plane(ResponseTemplate::new(200).set_body_json(lab_target("k1"))).await;
         let a = ai_acts(&cp, Probe::new("chunker"), true);
         let out = a
-            .run_step(&PluginContext::noop(), ai_step("chunker", LAB_ACCOUNT))
+            .run_step(&PluginContext::noop(), ai_step("chunker", LAB_PROJECT))
             .await
             .expect("step runs");
         assert_eq!(seen_key(&out), "none");
@@ -1182,7 +1182,7 @@ mod tests {
         let runs = probe.runs.clone();
         let a = ai_acts(&cp, probe, true);
         let err = a
-            .run_step(&PluginContext::noop(), ai_step("llm_enricher", LAB_ACCOUNT))
+            .run_step(&PluginContext::noop(), ai_step("llm_enricher", LAB_PROJECT))
             .await
             .expect_err("the Gateway refused the key");
         assert!(err.is_retryable(), "{err:?}");
@@ -1217,10 +1217,10 @@ mod tests {
                 Arc::new(std::sync::atomic::AtomicBool::new(false)),
             )
         };
-        a.run_step(&ctx_at(1), ai_step("llm_enricher", LAB_ACCOUNT))
+        a.run_step(&ctx_at(1), ai_step("llm_enricher", LAB_PROJECT))
             .await
             .expect("attempt 1 runs");
-        a.run_step(&ctx_at(2), ai_step("llm_enricher", LAB_ACCOUNT))
+        a.run_step(&ctx_at(2), ai_step("llm_enricher", LAB_PROJECT))
             .await
             .expect("attempt 2 runs");
         let reqs = ai_requests(&cp).await;
@@ -1234,7 +1234,7 @@ mod tests {
         let cp = ai_control_plane(ResponseTemplate::new(200).set_body_json(lab_target("k1"))).await;
         let a = ai_acts(&cp, Probe::new("llm_enricher"), true);
         let out = a
-            .run_step(&PluginContext::noop(), ai_step("llm_enricher", LAB_ACCOUNT))
+            .run_step(&PluginContext::noop(), ai_step("llm_enricher", LAB_PROJECT))
             .await
             .expect("step runs");
         assert_eq!(out.usage.cost_micro_usd, 0, "the Gateway bills the team");
@@ -1253,9 +1253,9 @@ mod tests {
     #[tokio::test]
     async fn two_tenants_get_their_own_keys() {
         let cp = MockServer::start().await;
-        for (account, key_id) in [(LAB_ACCOUNT, "k-a"), (OTHER_LAB_ACCOUNT, "k-b")] {
+        for (project, key_id) in [(LAB_PROJECT, "k-a"), (OTHER_LAB_PROJECT, "k-b")] {
             Mock::given(method("GET"))
-                .and(path(format!("/internal/lab/ai/{account}")))
+                .and(path(format!("/internal/lab/ai/{project}")))
                 .respond_with(
                     ResponseTemplate::new(200)
                         .set_body_json(lab_target(key_id))
@@ -1267,8 +1267,8 @@ mod tests {
         let a = ai_acts(&cp, Probe::new("llm_enricher"), true);
         let (ctx_a, ctx_b) = (PluginContext::noop(), PluginContext::noop());
         let (out_a, out_b) = tokio::join!(
-            a.run_step(&ctx_a, ai_step("llm_enricher", LAB_ACCOUNT)),
-            a.run_step(&ctx_b, ai_step("llm_enricher", OTHER_LAB_ACCOUNT)),
+            a.run_step(&ctx_a, ai_step("llm_enricher", LAB_PROJECT)),
+            a.run_step(&ctx_b, ai_step("llm_enricher", OTHER_LAB_PROJECT)),
         );
         assert_eq!(seen_key(&out_a.expect("a runs")), "k-a");
         assert_eq!(seen_key(&out_b.expect("b runs")), "k-b");
@@ -1277,7 +1277,7 @@ mod tests {
     #[tokio::test]
     async fn no_gateway_is_final() {
         let cp = ai_control_plane(ResponseTemplate::new(404).set_body_json(serde_json::json!({
-            "error": format!("account {LAB_ACCOUNT} has no Gateway"),
+            "error": format!("project {LAB_PROJECT} has no Gateway"),
             "code": "no_gateway",
         })))
         .await;
@@ -1285,7 +1285,7 @@ mod tests {
         let runs = probe.runs.clone();
         let a = ai_acts(&cp, probe, true);
         let err = a
-            .run_step(&PluginContext::noop(), ai_step("llm_enricher", LAB_ACCOUNT))
+            .run_step(&PluginContext::noop(), ai_step("llm_enricher", LAB_PROJECT))
             .await
             .expect_err("no Gateway");
         assert!(!err.is_retryable(), "{err:?}");
@@ -1306,9 +1306,9 @@ mod tests {
         let runs = probe.runs.clone();
         let a = ai_acts(&cp, probe, true);
         let err = a
-            .run_step(&PluginContext::noop(), ai_step("llm_enricher", LAB_ACCOUNT))
+            .run_step(&PluginContext::noop(), ai_step("llm_enricher", LAB_PROJECT))
             .await
-            .expect_err("no target means no AI step for a Lab account");
+            .expect_err("no target means no AI step for a Lab project");
         assert!(err.is_retryable(), "{err:?}");
         assert!(err.to_string().contains("no Lab Gateway target"), "{err}");
         assert_eq!(runs.load(Ordering::SeqCst), 0, "the plugin never runs");
@@ -2186,7 +2186,7 @@ mod tests {
         let a = impatient(ai_acts(&cp, Probe::new("llm_enricher"), true));
         let started = Instant::now();
         let err = a
-            .run_step(&PluginContext::noop(), ai_step("llm_enricher", LAB_ACCOUNT))
+            .run_step(&PluginContext::noop(), ai_step("llm_enricher", LAB_PROJECT))
             .await
             .expect_err("the control plane never answered");
         assert!(matches!(err, PluginError::Retryable(_)), "{err:?}");
