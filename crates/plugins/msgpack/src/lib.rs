@@ -39,8 +39,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use meili_ingest_plugin_json::limits::NODE_BYTES;
 use meili_ingest_plugin_json::{
-    DecodeBudget, DecodeLimits, FlattenConfig, UniqueKeys, documents_from_values, id_stem,
-    select_roots,
+    DecodeBudget, DecodeLimits, FlattenConfig, UniqueKeys, documents_within, id_stem, select_roots,
 };
 use meili_ingest_plugin_sdk::prelude::*;
 use rmpv::Utf8String;
@@ -334,12 +333,12 @@ fn measure_value(
 }
 
 /// Read the concatenated MessagePack values in the payload: all of them, or the
-/// first `max_records` when set. Each value is measured against `limits` before it
+/// first `max_records` when set. Each value is measured against `budget` before it
 /// is decoded, and the records produced are counted against them.
 fn decode_payload(
     data: &[u8],
     max_records: Option<usize>,
-    limits: DecodeLimits,
+    budget: &mut DecodeBudget,
     cancelled: &AtomicBool,
 ) -> Result<Vec<Value>, PluginError> {
     if data.is_empty() {
@@ -347,7 +346,6 @@ fn decode_payload(
             "{NAME}: payload is empty"
         )));
     }
-    let mut budget = DecodeBudget::new(limits, NAME);
     let mut rest = data;
     let mut values = Vec::new();
     while !rest.is_empty() {
@@ -365,7 +363,7 @@ fn decode_payload(
             ))
         };
         budget.add_rows(1)?;
-        let size = measure_value(rest, &budget, cancelled)?
+        let size = measure_value(rest, budget, cancelled)?
             .ok_or_else(|| invalid(&"the value is truncated or uses a reserved marker"))?;
         budget.add_bytes(size)?;
         let value = rmpv::decode::read_value(&mut rest).map_err(|e| invalid(&e))?;
@@ -464,14 +462,16 @@ impl Plugin for MsgpackParserPlugin {
         let ctx = ctx.clone();
         // Decoding and flattening are CPU-bound: keep them off the async runtime.
         let docs = run_blocking(move || {
-            let roots = decode_payload(&data, max_records, limits, &ctx.cancellation_flag())?;
+            let mut budget = DecodeBudget::new(limits, NAME).with_memory(ctx.memory().clone());
+            let cancelled = ctx.cancellation_flag();
+            let roots = decode_payload(&data, max_records, &mut budget, &cancelled)?;
             drop(data);
             let items = roots
                 .into_iter()
                 .enumerate()
                 .map(|(i, v)| (v, format!("{stem}_{i}")))
                 .collect();
-            documents_from_values(&ctx, items, &flatten, &meta, NAME)
+            documents_within(&ctx, items, &flatten, &meta, NAME, &mut budget)
         })
         .await??;
         Ok(PluginOutput::Documents(docs))
@@ -738,26 +738,46 @@ mod tests {
         };
         // Concatenated values, and the elements of a single array value.
         for data in [vec![0xC0; 4], pack(&json!([1, 2, 3, 4]))] {
-            let err = decode_payload(&data, None, rows_cap, &never).unwrap_err();
+            let err = decode_payload(&data, None, &mut DecodeBudget::new(rows_cap, NAME), &never)
+                .unwrap_err();
             assert!(
                 matches!(&err, PluginError::InvalidInput(m) if m.contains("PARSER_MAX_ROWS")),
                 "{err}"
             );
             // Truncating below the cap is the step's own choice; above it is not.
             assert_eq!(
-                decode_payload(&data, Some(3), rows_cap, &never)
-                    .unwrap()
-                    .len(),
+                decode_payload(
+                    &data,
+                    Some(3),
+                    &mut DecodeBudget::new(rows_cap, NAME),
+                    &never
+                )
+                .unwrap()
+                .len(),
                 3
             );
-            assert!(decode_payload(&data, Some(4), rows_cap, &never).is_err());
+            assert!(
+                decode_payload(
+                    &data,
+                    Some(4),
+                    &mut DecodeBudget::new(rows_cap, NAME),
+                    &never
+                )
+                .is_err()
+            );
         }
         // `max_records` reading only the first value still treats the payload as
         // a concatenation, as before.
         let mut two = pack(&json!([1, 2]));
         two.extend(pack(&json!([3])));
         assert_eq!(
-            decode_payload(&two, Some(1), DecodeLimits::default(), &never).unwrap(),
+            decode_payload(
+                &two,
+                Some(1),
+                &mut DecodeBudget::new(DecodeLimits::default(), NAME),
+                &never
+            )
+            .unwrap(),
             vec![json!([1, 2])]
         );
 
@@ -770,15 +790,21 @@ mod tests {
             max_decoded_bytes: 1024 * 1024,
             ..DecodeLimits::default()
         };
-        let err = decode_payload(&data, None, bytes_cap, &never).unwrap_err();
+        let err = decode_payload(&data, None, &mut DecodeBudget::new(bytes_cap, NAME), &never)
+            .unwrap_err();
         assert!(
             matches!(&err, PluginError::InvalidInput(m) if m.contains("PARSER_MAX_DECODED_MB")),
             "{err}"
         );
         assert_eq!(
-            decode_payload(&data, None, DecodeLimits::default(), &never)
-                .unwrap()
-                .len(),
+            decode_payload(
+                &data,
+                None,
+                &mut DecodeBudget::new(DecodeLimits::default(), NAME),
+                &never
+            )
+            .unwrap()
+            .len(),
             1
         );
     }
@@ -811,8 +837,13 @@ mod tests {
     #[test]
     fn a_cancel_stops_the_decode_loop() {
         let cancelled = AtomicBool::new(true);
-        let err =
-            decode_payload(&[0xC0; 10], None, DecodeLimits::default(), &cancelled).unwrap_err();
+        let err = decode_payload(
+            &[0xC0; 10],
+            None,
+            &mut DecodeBudget::new(DecodeLimits::default(), NAME),
+            &cancelled,
+        )
+        .unwrap_err();
         assert!(matches!(err, PluginError::Cancelled), "{err}");
     }
 
@@ -826,5 +857,36 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, PluginError::Cancelled), "{err}");
+    }
+
+    #[tokio::test]
+    async fn flattened_keys_count_against_the_worker_limit_and_its_shared_memory() {
+        use meili_ingest_plugin_sdk::memory::MemoryPool;
+        // One 1,000-byte key over 1,000 leaves: 1 MB once flattened.
+        let leaves: Map<String, Value> = (0..1_000).map(|i| (i.to_string(), json!(1))).collect();
+        let data = pack(&json!({ "k".repeat(1_000): leaves }));
+        let plugin = MsgpackParserPlugin::with_limits(DecodeLimits {
+            max_decoded_bytes: 512 * 1024,
+            ..DecodeLimits::default()
+        });
+        let err = plugin
+            .execute(
+                &ActivityContext::noop(),
+                bytes(data.clone(), None),
+                json!({}),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, PluginError::InvalidInput(m) if m.contains("PARSER_MAX_DECODED_MB")),
+            "{err}"
+        );
+        let pool = MemoryPool::new(1 << 30);
+        let ctx = ActivityContext::noop().with_memory(pool.lease(Default::default()));
+        MsgpackParserPlugin::new()
+            .execute(&ctx, bytes(data, None), json!({}))
+            .await
+            .unwrap();
+        assert!(pool.used() > 2_000_000, "{}", pool.used());
     }
 }
