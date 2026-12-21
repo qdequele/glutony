@@ -17,6 +17,7 @@ use std::collections::HashSet;
 
 use ego_tree::NodeRef;
 use ego_tree::iter::Edge;
+use meili_ingest_plugin_sdk::DecodeLimits;
 use meili_ingest_plugin_sdk::prelude::*;
 use scraper::{ElementRef, Html, Node, Selector};
 use serde::Deserialize;
@@ -75,12 +76,19 @@ const CELL_TAGS: &[&str] = &["td", "th"];
 
 /// The HTML extractor plugin. Stateless; construct with [`HtmlExtractorPlugin::new`].
 #[derive(Debug, Clone, Default)]
-pub struct HtmlExtractorPlugin;
+pub struct HtmlExtractorPlugin {
+    limits: DecodeLimits,
+}
 
 impl HtmlExtractorPlugin {
     /// Create the plugin.
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    /// Create the plugin with the worker's [`DecodeLimits`].
+    pub fn with_limits(limits: DecodeLimits) -> Self {
+        Self { limits }
     }
 }
 

@@ -16,6 +16,7 @@
 //! blank pages included: extracting a page is the work, whether or not it yields a
 //! document.
 
+use meili_ingest_plugin_sdk::DecodeLimits;
 use meili_ingest_plugin_sdk::prelude::*;
 use serde::Deserialize;
 
@@ -27,12 +28,19 @@ const HEARTBEAT_EVERY: u32 = 10;
 
 /// The PDF extractor plugin. Stateless; construct with [`PdfExtractorPlugin::new`].
 #[derive(Debug, Clone, Default)]
-pub struct PdfExtractorPlugin;
+pub struct PdfExtractorPlugin {
+    limits: DecodeLimits,
+}
 
 impl PdfExtractorPlugin {
     /// Create the plugin.
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    /// Create the plugin with the worker's [`DecodeLimits`].
+    pub fn with_limits(limits: DecodeLimits) -> Self {
+        Self { limits }
     }
 }
 

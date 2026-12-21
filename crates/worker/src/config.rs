@@ -38,9 +38,11 @@ pub struct WorkerConfig {
     /// Decompressed archive content held in memory at once, in bytes
     /// (`ARCHIVE_INFLIGHT_MB`).
     pub archive_inflight_bytes: u64,
-    /// Bounds on one Parquet / Avro / MessagePack step (`PARSER_MAX_ROWS`,
-    /// `PARSER_MAX_DECODED_MB`).
+    /// Bounds on one parsing step (`PARSER_MAX_ROWS`, `PARSER_MAX_DECODED_MB`).
     pub parser_limits: meili_ingest_plugin_json::DecodeLimits,
+    /// Memory all running steps may hold together, in bytes
+    /// (`WORKER_MEMORY_BUDGET_MB`).
+    pub memory_budget_bytes: u64,
 }
 
 /// Default of `SHUTDOWN_GRACE_SECS`: with [`SHUTDOWN_HARD_MARGIN`] the worker is gone
@@ -71,6 +73,7 @@ impl WorkerConfig {
         let archive_limits = archive_limits(|name| std::env::var(name).ok())?;
         let archive_inflight_bytes = archive_inflight_bytes(|name| std::env::var(name).ok())?;
         let parser_limits = parser_limits(|name| std::env::var(name).ok())?;
+        let memory_budget_bytes = memory_budget_bytes(|name| std::env::var(name).ok())?;
         Ok(Self {
             temporal_url: std::env::var("TEMPORAL_URL")
                 .unwrap_or_else(|_| "http://temporal-frontend:7233".to_string()),
@@ -98,6 +101,7 @@ impl WorkerConfig {
             archive_limits,
             archive_inflight_bytes,
             parser_limits,
+            memory_budget_bytes,
         })
     }
 }
@@ -147,7 +151,20 @@ pub fn archive_inflight_bytes(env: impl Fn(&str) -> Option<String>) -> anyhow::R
         }))
 }
 
-/// What one `parquet_parser` / `avro_parser` / `msgpack_parser` step may decode
+/// Default of `WORKER_MEMORY_BUDGET_MB`, in bytes (1 GiB): half of the 2 GiB a worker is
+/// given by the shipped manifests, the rest being the process itself, allocator slack
+/// and what the estimates miss.
+pub const DEFAULT_MEMORY_BUDGET_BYTES: u64 = 1024 * MIB;
+
+/// `WORKER_MEMORY_BUDGET_MB`, in bytes: what the inputs and decoded values of all
+/// running steps may take together (default [`DEFAULT_MEMORY_BUDGET_BYTES`]). A step
+/// that finds it full waits, then is retried.
+pub fn memory_budget_bytes(env: impl Fn(&str) -> Option<String>) -> anyhow::Result<u64> {
+    Ok(positive_var(&env, "WORKER_MEMORY_BUDGET_MB")?
+        .map_or(DEFAULT_MEMORY_BUDGET_BYTES, |n| n.saturating_mul(MIB)))
+}
+
+/// What one parsing step may decode
 /// (`PARSER_MAX_ROWS`, `PARSER_MAX_DECODED_MB`), each from its variable when set
 /// (blank is unset), with the same rules as [`archive_limits`].
 pub fn parser_limits(
@@ -183,6 +200,7 @@ impl std::fmt::Debug for WorkerConfig {
             .field("archive_limits", &self.archive_limits)
             .field("archive_inflight_bytes", &self.archive_inflight_bytes)
             .field("parser_limits", &self.parser_limits)
+            .field("memory_budget_bytes", &self.memory_budget_bytes)
             .finish()
     }
 }
@@ -233,6 +251,18 @@ pub fn lab_events_use_placeholder_prices(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn memory_budget_parsing() {
+        let read = |v: &'static str| super::memory_budget_bytes(move |_| Some(v.to_string()));
+        assert_eq!(
+            super::memory_budget_bytes(|_| None).unwrap(),
+            super::DEFAULT_MEMORY_BUDGET_BYTES
+        );
+        assert_eq!(read("256").unwrap(), 256 * super::MIB);
+        assert!(read("0").is_err());
+        assert!(read("1G").is_err());
+    }
+
     #[test]
     fn placeholder_prices_are_flagged_only_for_lab_events() {
         use meili_ingest_plugin_sdk::cost::ProviderCosts;
@@ -337,6 +367,7 @@ mod tests {
             archive_limits: meili_ingest_archive::Limits::default(),
             archive_inflight_bytes: crate::archive_activity::DEFAULT_INFLIGHT_BYTES,
             parser_limits: meili_ingest_plugin_json::DecodeLimits::default(),
+            memory_budget_bytes: super::DEFAULT_MEMORY_BUDGET_BYTES,
         };
         let shown = format!("{cfg:?}");
         assert!(!shown.contains("cp-token-value"), "{shown}");

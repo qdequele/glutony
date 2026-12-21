@@ -40,8 +40,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 
-pub mod limits;
-pub use limits::{DecodeBudget, DecodeLimits, decoded_size};
+pub use meili_ingest_plugin_sdk::limits::{self, DecodeBudget, DecodeLimits, decoded_size};
 
 /// Plugin name referenced by `steps[].plugin`.
 pub const NAME: &str = "json_flattener";
@@ -54,12 +53,19 @@ const WRAPPER_KEYS: [&str; 5] = ["documents", "items", "data", "results", "hits"
 
 /// The JSON flattener plugin. Stateless; construct with [`JsonFlattenerPlugin::new`].
 #[derive(Debug, Clone, Default)]
-pub struct JsonFlattenerPlugin;
+pub struct JsonFlattenerPlugin {
+    limits: DecodeLimits,
+}
 
 impl JsonFlattenerPlugin {
     /// Create the plugin.
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    /// Create the plugin with the worker's [`DecodeLimits`].
+    pub fn with_limits(limits: DecodeLimits) -> Self {
+        Self { limits }
     }
 }
 
@@ -723,7 +729,7 @@ mod tests {
 
     #[test]
     fn manifest_is_correct() {
-        let m = JsonFlattenerPlugin.manifest();
+        let m = JsonFlattenerPlugin::new().manifest();
         assert_eq!(m.name, NAME);
         assert_eq!(
             m.accepts,

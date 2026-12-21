@@ -16,6 +16,7 @@ use docx_rs::{
     DocumentChild, Docx, InsertChild, Paragraph, ParagraphChild, RunChild, StructuredDataTagChild,
     Table, TableCellContent, TableChild, TableRowChild,
 };
+use meili_ingest_plugin_sdk::DecodeLimits;
 use meili_ingest_plugin_sdk::prelude::*;
 use serde::Deserialize;
 
@@ -60,12 +61,19 @@ const LIMITS: zip_budget::Limits = zip_budget::Limits {
 
 /// The DOCX extractor plugin. Stateless; construct with [`DocxExtractorPlugin::new`].
 #[derive(Debug, Clone, Default)]
-pub struct DocxExtractorPlugin;
+pub struct DocxExtractorPlugin {
+    limits: DecodeLimits,
+}
 
 impl DocxExtractorPlugin {
     /// Create the plugin.
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    /// Create the plugin with the worker's [`DecodeLimits`].
+    pub fn with_limits(limits: DecodeLimits) -> Self {
+        Self { limits }
     }
 }
 

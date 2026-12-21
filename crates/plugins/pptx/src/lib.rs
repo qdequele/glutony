@@ -78,6 +78,7 @@
 use std::collections::BTreeMap;
 use std::io::{Cursor, Read};
 
+use meili_ingest_plugin_sdk::DecodeLimits;
 use meili_ingest_plugin_sdk::prelude::*;
 use quick_xml::events::{BytesRef, BytesStart, Event};
 use quick_xml::{Reader, XmlVersion};
@@ -110,12 +111,19 @@ const TITLE_PLACEHOLDERS: [&str; 2] = ["title", "ctrtitle"];
 
 /// The PPTX extractor plugin. Stateless; construct with [`PptxExtractorPlugin::new`].
 #[derive(Debug, Clone, Default)]
-pub struct PptxExtractorPlugin;
+pub struct PptxExtractorPlugin {
+    limits: DecodeLimits,
+}
 
 impl PptxExtractorPlugin {
     /// Create the plugin.
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    /// Create the plugin with the worker's [`DecodeLimits`].
+    pub fn with_limits(limits: DecodeLimits) -> Self {
+        Self { limits }
     }
 }
 

@@ -2,13 +2,14 @@
 //! heartbeat, checkpoint progress across retries, observe cancellation, report billable
 //! usage, and reach the team's AI Gateway ([`AiTarget`]).
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::ai::AiTarget;
+use crate::memory::MemoryLease;
 use crate::types::UsageUnits;
 
 /// Handle a plugin uses to heartbeat, observe cancellation, record usage and, for AI plugins,
@@ -32,6 +33,10 @@ pub struct ActivityContext {
     previous_progress: Option<Arc<serde_json::Value>>,
     /// The latest checkpoint, repeated in every heartbeat of this attempt.
     progress: Arc<Mutex<Option<serde_json::Value>>>,
+    /// The step's share of the worker's memory.
+    memory: MemoryLease,
+    /// Documents the destination accepted, whatever the step's outcome.
+    documents_written: Arc<AtomicU64>,
 }
 
 /// Key under which [`ActivityContext::heartbeat_details`] nests a checkpoint.
@@ -59,6 +64,8 @@ impl ActivityContext {
             ai_target: Arc::new(OnceLock::new()),
             previous_progress: None,
             progress: Arc::new(Mutex::new(None)),
+            memory: MemoryLease::unlimited(),
+            documents_written: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -80,6 +87,8 @@ impl ActivityContext {
             ai_target: Arc::new(OnceLock::new()),
             previous_progress: None,
             progress: Arc::new(Mutex::new(None)),
+            memory: MemoryLease::unlimited(),
+            documents_written: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -97,6 +106,31 @@ impl ActivityContext {
             self.previous_progress = Some(Arc::new(previous));
         }
         self
+    }
+
+    /// Hold the step's memory through `memory`. The worker sets it; without it nothing
+    /// is counted.
+    pub fn with_memory(mut self, memory: MemoryLease) -> Self {
+        self.memory = memory;
+        self
+    }
+
+    /// The step's share of the worker's memory. Grow it before loading or building
+    /// something large; it is given back when the step ends.
+    pub fn memory(&self) -> &MemoryLease {
+        &self.memory
+    }
+
+    /// Set how many documents of this step the destination has accepted so far, over
+    /// every attempt. They are billed even when the step then fails, so call it as
+    /// batches are accepted rather than at the end.
+    pub fn set_documents_written(&self, total: u64) {
+        self.documents_written.store(total, Ordering::Relaxed);
+    }
+
+    /// The last value given to [`ActivityContext::set_documents_written`].
+    pub fn documents_written(&self) -> u64 {
+        self.documents_written.load(Ordering::Relaxed)
     }
 
     /// The job (workflow) this activity belongs to.

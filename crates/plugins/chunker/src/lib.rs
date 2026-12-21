@@ -23,6 +23,7 @@
 //! `meta.chunk_total` and `meta.parent_id`. With `keep_parent_fields` (default
 //! `true`) the parent's `title`, `fields` and `meta` are copied first.
 
+use meili_ingest_plugin_sdk::DecodeLimits;
 use meili_ingest_plugin_sdk::prelude::*;
 use serde::Deserialize;
 use serde_json::Value;
@@ -35,12 +36,19 @@ const HEARTBEAT_EVERY: usize = 10;
 
 /// The chunker plugin. Stateless; construct with [`ChunkerPlugin::new`].
 #[derive(Debug, Clone, Default)]
-pub struct ChunkerPlugin;
+pub struct ChunkerPlugin {
+    limits: DecodeLimits,
+}
 
 impl ChunkerPlugin {
     /// Create the plugin.
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    /// Create the plugin with the worker's [`DecodeLimits`].
+    pub fn with_limits(limits: DecodeLimits) -> Self {
+        Self { limits }
     }
 }
 
@@ -571,7 +579,7 @@ mod tests {
 
     #[test]
     fn manifest_is_correct() {
-        let m = ChunkerPlugin.manifest();
+        let m = ChunkerPlugin::new().manifest();
         assert_eq!(m.name, NAME);
         assert_eq!(
             m.accepts,
@@ -894,7 +902,7 @@ mod tests {
             "text/plain",
             Some("notes.txt".to_string()),
         );
-        let out = ChunkerPlugin
+        let out = ChunkerPlugin::new()
             .execute(
                 &ActivityContext::noop(),
                 PluginInput::Bytes(blob),
@@ -920,7 +928,7 @@ mod tests {
             "application/octet-stream",
             None,
         );
-        let err = ChunkerPlugin
+        let err = ChunkerPlugin::new()
             .execute(
                 &ActivityContext::noop(),
                 PluginInput::Bytes(blob),

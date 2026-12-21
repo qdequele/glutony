@@ -19,6 +19,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::io::Cursor;
 
 use calamine::{Data, DataRef, Reader, Sheets};
+use meili_ingest_plugin_sdk::DecodeLimits;
 use meili_ingest_plugin_sdk::prelude::*;
 use serde::Deserialize;
 
@@ -58,12 +59,19 @@ const LIMITS: zip_budget::Limits = zip_budget::Limits {
 
 /// The spreadsheet extractor plugin. Stateless; construct with [`XlsxExtractorPlugin::new`].
 #[derive(Debug, Clone, Default)]
-pub struct XlsxExtractorPlugin;
+pub struct XlsxExtractorPlugin {
+    limits: DecodeLimits,
+}
 
 impl XlsxExtractorPlugin {
     /// Create the plugin.
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    /// Create the plugin with the worker's [`DecodeLimits`].
+    pub fn with_limits(limits: DecodeLimits) -> Self {
+        Self { limits }
     }
 }
 

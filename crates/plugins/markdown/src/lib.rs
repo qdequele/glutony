@@ -13,6 +13,7 @@
 //! * `front_matter: true` (default) parses a leading `---` YAML block into `fields`
 //!   (a `title` key becomes the document title).
 
+use meili_ingest_plugin_sdk::DecodeLimits;
 use meili_ingest_plugin_sdk::prelude::*;
 use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use serde::Deserialize;
@@ -28,12 +29,19 @@ const CANCEL_CHECK_EVERY_EVENTS: usize = 1_000;
 
 /// The Markdown extractor plugin. Stateless; construct with [`MarkdownExtractorPlugin::new`].
 #[derive(Debug, Clone, Default)]
-pub struct MarkdownExtractorPlugin;
+pub struct MarkdownExtractorPlugin {
+    limits: DecodeLimits,
+}
 
 impl MarkdownExtractorPlugin {
     /// Create the plugin.
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    /// Create the plugin with the worker's [`DecodeLimits`].
+    pub fn with_limits(limits: DecodeLimits) -> Self {
+        Self { limits }
     }
 }
 

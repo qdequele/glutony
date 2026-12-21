@@ -36,6 +36,7 @@ use std::collections::{HashMap, HashSet};
 use encoding_rs::Encoding;
 
 use csv::{ByteRecord, ReaderBuilder, StringRecord, Trim};
+use meili_ingest_plugin_sdk::DecodeLimits;
 use meili_ingest_plugin_sdk::prelude::*;
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -58,12 +59,19 @@ const SNIFF_RECORDS: usize = 100;
 
 /// The CSV parser plugin. Stateless; construct with [`CsvParserPlugin::new`].
 #[derive(Debug, Clone, Default)]
-pub struct CsvParserPlugin;
+pub struct CsvParserPlugin {
+    limits: DecodeLimits,
+}
 
 impl CsvParserPlugin {
     /// Create the plugin.
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    /// Create the plugin with the worker's [`DecodeLimits`].
+    pub fn with_limits(limits: DecodeLimits) -> Self {
+        Self { limits }
     }
 }
 
@@ -616,7 +624,7 @@ mod tests {
 
     #[test]
     fn manifest_is_correct() {
-        let m = CsvParserPlugin.manifest();
+        let m = CsvParserPlugin::new().manifest();
         assert_eq!(m.name, NAME);
         assert_eq!(m.accepts, vec![InputKind::Bytes]);
         assert_eq!(m.produces, OutputKind::Documents);

@@ -1,17 +1,19 @@
-//! Operator-level bounds on what one record-format step may decode.
+//! Operator-level bounds on what one parsing step may decode.
 //!
-//! `parquet_parser`, `avro_parser` and `msgpack_parser` turn compact binary input
-//! into JSON values held in the worker's memory, which every activity on the task
-//! queue shares. A few-KB Parquet file with one run-length encoded column can
-//! hold a billion rows, so the upload size bounds nothing. [`DecodeLimits`] caps
+//! Parsers turn compact input into values and documents held in the worker's memory,
+//! which every activity on the task queue shares. A few-KB Parquet file with one
+//! run-length encoded column can hold a billion rows, and an 11 KB workbook can repeat
+//! one long string into gigabytes, so the upload size bounds nothing. [`DecodeLimits`] caps
 //! the rows a step may produce and the memory its decoded values may take. The
 //! worker sets them from `PARSER_MAX_ROWS` and `PARSER_MAX_DECODED_MB`; a pipeline
 //! cannot raise them (its `max_rows` / `max_records` only lower the row count, and
 //! keep their meaning: truncate). Going over a limit fails the step as
 //! [`PluginError::InvalidInput`]: nothing is truncated, so nothing is silently lost.
 
-use meili_ingest_plugin_sdk::PluginError;
 use serde_json::Value;
+
+use crate::memory::MemoryLease;
+use crate::{Document, PluginError};
 
 /// Default of `PARSER_MAX_ROWS`.
 pub const DEFAULT_MAX_ROWS: u64 = 1_000_000;
@@ -63,13 +65,55 @@ pub fn decoded_size(value: &Value) -> u64 {
     }
 }
 
-/// The running tally of one decode against its [`DecodeLimits`].
+/// Estimated memory a [`Document`] takes: the struct, its texts, its fields and its
+/// metadata.
+pub fn document_size(doc: &Document) -> u64 {
+    let meta = &doc.meta;
+    let texts = [
+        &doc.title,
+        &meta.source,
+        &meta.filename,
+        &meta.mime,
+        &meta.section,
+        &meta.parent_id,
+        &meta.language,
+    ];
+    let pair = |(k, v): (&String, &Value)| {
+        std::mem::size_of::<String>() as u64 + k.len() as u64 + decoded_size(v)
+    };
+    DOCUMENT_BYTES
+        + (doc.id.len() + doc.content.len()) as u64
+        + texts
+            .into_iter()
+            .flatten()
+            .map(|t| t.len() as u64)
+            .sum::<u64>()
+        + doc.fields.iter().map(pair).sum::<u64>()
+        + meta.extra.iter().map(pair).sum::<u64>()
+}
+
+/// Memory one [`Document`] takes before its heap data.
+pub const DOCUMENT_BYTES: u64 = std::mem::size_of::<Document>() as u64;
+
+/// How much of the worker's memory pool one decoded byte takes: the values, then the
+/// documents and the serialized output built from them (see
+/// [`DEFAULT_MAX_DECODED_BYTES`]).
+const POOL_FACTOR: u64 = 2;
+
+/// The memory lease grows by at least this much at a time, so a decode loop does not
+/// take the pool's lock for every value.
+const LEASE_STEP: u64 = 1024 * 1024;
+
+/// The running tally of one decode against its [`DecodeLimits`] and, inside a worker,
+/// against the memory all its steps share.
 #[derive(Debug)]
 pub struct DecodeBudget {
     limits: DecodeLimits,
     label: &'static str,
     rows: u64,
     bytes: u64,
+    memory: MemoryLease,
+    leased: u64,
 }
 
 impl DecodeBudget {
@@ -80,7 +124,17 @@ impl DecodeBudget {
             label,
             rows: 0,
             bytes: 0,
+            memory: MemoryLease::unlimited(),
+            leased: 0,
         }
+    }
+
+    /// Also draw the decoded bytes from the step's share of the worker's memory
+    /// ([`crate::ActivityContext::memory`]). [`DecodeBudget::add_bytes`] may then block
+    /// while other steps hold it, so decode inside [`crate::run_blocking`].
+    pub fn with_memory(mut self, memory: MemoryLease) -> Self {
+        self.memory = memory;
+        self
     }
 
     /// Fail unless a payload of `rows` rows in total stays within the row limit.
@@ -116,7 +170,24 @@ impl DecodeBudget {
         if self.bytes > self.limits.max_decoded_bytes {
             return Err(self.too_large());
         }
+        let wanted = self.bytes.saturating_mul(POOL_FACTOR);
+        if wanted > self.leased {
+            let more = (wanted - self.leased).max(LEASE_STEP);
+            self.memory.grow_blocking(more)?;
+            self.leased = self.leased.saturating_add(more);
+        }
         Ok(())
+    }
+
+    /// Count one more document: a row, and the memory it takes ([`document_size`]).
+    pub fn add_document(&mut self, doc: &Document) -> Result<(), PluginError> {
+        self.add_rows(1)?;
+        self.add_bytes(document_size(doc))
+    }
+
+    /// Bytes counted so far.
+    pub fn bytes(&self) -> u64 {
+        self.bytes
     }
 
     /// Rows counted so far.
@@ -159,6 +230,41 @@ mod tests {
             decoded_size(&json!({"ab": "c"})),
             NODE_BYTES + string + 2 + NODE_BYTES + 1
         );
+    }
+
+    #[test]
+    fn a_document_counts_its_texts_fields_and_metadata() {
+        let empty = document_size(&Document::default());
+        assert_eq!(empty, DOCUMENT_BYTES);
+        let mut doc = Document {
+            title: Some("abc".into()),
+            content: "x".repeat(100),
+            ..Default::default()
+        };
+        doc.fields.insert("k".into(), json!("vv"));
+        doc.meta.section = Some("four".into());
+        let string = std::mem::size_of::<String>() as u64;
+        assert_eq!(
+            document_size(&doc),
+            DOCUMENT_BYTES + 3 + 100 + 4 + (string + 1 + NODE_BYTES + 2)
+        );
+    }
+
+    #[test]
+    fn a_budget_draws_from_the_shared_pool_and_a_neighbour_is_held_back() {
+        use crate::memory::MemoryPool;
+        use std::sync::Arc;
+        let pool = MemoryPool::with_wait(4 * LEASE_STEP, std::time::Duration::from_millis(5));
+        let lease = || pool.lease(Arc::default());
+        let mut a = DecodeBudget::new(DecodeLimits::default(), "a").with_memory(lease());
+        a.add_bytes(LEASE_STEP * 3 / 2).unwrap();
+        assert_eq!(pool.used(), 3 * LEASE_STEP);
+        let mut b = DecodeBudget::new(DecodeLimits::default(), "b").with_memory(lease());
+        b.add_bytes(10).unwrap();
+        let err = b.add_bytes(LEASE_STEP).unwrap_err();
+        assert!(err.is_retryable(), "{err}");
+        drop(a);
+        b.add_bytes(1).unwrap();
     }
 
     #[test]

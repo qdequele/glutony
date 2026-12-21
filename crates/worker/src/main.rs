@@ -226,7 +226,11 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
+    // Every running step draws its input and decoded values from one budget, so steps
+    // that are each within their limits cannot add up to more than the process has.
+    let memory = meili_ingest_plugin_sdk::MemoryPool::new(config.memory_budget_bytes);
     let activities = StepActivities::new(registry, blob, config.payload_spill_bytes)
+        .with_memory(memory)
         .with_usage(usage)
         .with_lab_events(config.lab_events_enabled)
         .with_lab_ai_gateway(config.lab_ai_gateway)

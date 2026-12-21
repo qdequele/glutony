@@ -44,6 +44,7 @@ use std::io::Cursor;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use meili_ingest_plugin_sdk::DecodeLimits;
 use meili_ingest_plugin_sdk::prelude::*;
 use rubato::audioadapter_buffers::owned::InterleavedOwned;
 use rubato::{Fft, FixedSync, Indexing, Resampler};
@@ -145,12 +146,19 @@ enum DurationLimit {
 
 /// Extracts a video's audio track as WAV.
 #[derive(Debug, Clone, Copy, Default)]
-pub struct VideoAudioExtractorPlugin;
+pub struct VideoAudioExtractorPlugin {
+    limits: DecodeLimits,
+}
 
 impl VideoAudioExtractorPlugin {
     /// Build the plugin.
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    /// Create the plugin with the worker's [`DecodeLimits`].
+    pub fn with_limits(limits: DecodeLimits) -> Self {
+        Self { limits }
     }
 }
 

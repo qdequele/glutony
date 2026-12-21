@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 use meili_ingest_blob::{BlobError, BlobStore};
 use meili_ingest_plugin_sdk::{
-    ActivityContext as PluginContext, JobStatus, PluginError, PluginInput, PluginOutput,
-    StepActivityInput, StepActivityOutput,
+    ActivityContext as PluginContext, JobStatus, MemoryPool, PluginError, PluginInput,
+    PluginOutput, StepActivityInput, StepActivityOutput,
 };
 use meili_ingest_usage::{JobUsageInput, UsageClient, events_for_job};
 use serde::{Deserialize, Serialize};
@@ -157,6 +157,8 @@ pub struct StepActivities {
     pub lab_events: bool,
     /// Run the AI steps of Lab projects on the team's Gateway (`LAB_AI_GATEWAY`).
     pub lab_ai_gateway: bool,
+    /// Memory shared by every step running on this worker (`WORKER_MEMORY_BUDGET_MB`).
+    pub memory: MemoryPool,
 }
 
 impl StepActivities {
@@ -174,7 +176,14 @@ impl StepActivities {
             connections: ConnectionSettings::default(),
             lab_events: false,
             lab_ai_gateway: false,
+            memory: MemoryPool::new(crate::config::DEFAULT_MEMORY_BUDGET_BYTES),
         }
+    }
+
+    /// Share `memory` between the steps, instead of a pool of the default size.
+    pub fn with_memory(mut self, memory: MemoryPool) -> Self {
+        self.memory = memory;
+        self
     }
 
     /// Attach what resolving a Meilisearch connection needs: the key that opens sealed
@@ -694,11 +703,13 @@ fn bridge_context(
     ctx: &ActivityContext,
     job_id: Uuid,
     step_id: &str,
+    memory: &MemoryPool,
 ) -> (PluginContext, tokio::task::JoinHandle<()>) {
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
     let cancelled = Arc::new(AtomicBool::new(false));
     let plugin_ctx = PluginContext::new(job_id, step_id, ctx.info().attempt, tx, cancelled.clone())
-        .with_previous_progress(previous_progress(ctx));
+        .with_previous_progress(previous_progress(ctx))
+        .with_memory(memory.lease(cancelled.clone()));
     // Reads the checkpoint for each heartbeat. It holds a sender too, so the channel
     // never closes on its own: `execute_step` aborts this task once the plugin returns.
     let details = plugin_ctx.clone();
@@ -745,7 +756,8 @@ impl StepActivities {
         ctx: ActivityContext,
         input: StepActivityInput,
     ) -> Result<StepActivityOutput, ActivityError> {
-        let (plugin_ctx, forwarder) = bridge_context(&ctx, input.job_id, &input.step_id);
+        let (plugin_ctx, forwarder) =
+            bridge_context(&ctx, input.job_id, &input.step_id, &self.memory);
         let result = abandon_after_cancel(
             self.run_step(&plugin_ctx, input),
             ctx.cancelled(),
