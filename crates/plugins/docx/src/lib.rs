@@ -9,18 +9,21 @@
 //! style id starts with `Heading` (e.g. `Heading1`, `Heading2`); each section becomes
 //! a document whose `title` and `_meta.section` carry the heading text.
 //!
-//! The document title comes from the core properties when present, falling back to
-//! the first paragraph styled `Title`.
+//! The document title is the first paragraph styled `Title`.
+//!
+//! Only the package's relationships and its main document part are read: headers,
+//! styles, comments and media carry nothing that ends up in the output. The guards in
+//! `package` run before `docx-rs` sees a byte.
 
 use docx_rs::{
-    DocumentChild, Docx, InsertChild, Paragraph, ParagraphChild, RunChild, StructuredDataTagChild,
-    Table, TableCellContent, TableChild, TableRowChild,
+    DocumentChild, FromXML, InsertChild, Paragraph, ParagraphChild, RunChild,
+    StructuredDataTagChild, Table, TableCellContent, TableChild, TableRowChild,
 };
-use meili_ingest_plugin_sdk::DecodeLimits;
+use meili_ingest_plugin_sdk::limits::{DecodeBudget, DecodeLimits};
 use meili_ingest_plugin_sdk::prelude::*;
 use serde::Deserialize;
 
-mod zip_budget;
+mod package;
 
 /// Plugin name, as referenced by `steps[].plugin`.
 pub const NAME: &str = "docx_extractor";
@@ -30,34 +33,6 @@ const DOCX_MIME: &str = "application/vnd.openxmlformats-officedocument.wordproce
 
 /// Number of blocks between two heartbeats.
 const HEARTBEAT_EVERY: usize = 50;
-
-/// Largest decompressed size accepted for one XML part of a `.docx`.
-///
-/// Uploads arrive from untrusted tenants and deflate reaches ratios of ~1000:1, so a
-/// small `.docx` can expand to gigabytes ("zip bomb") and exhaust a worker; `docx-rs`
-/// also builds a document tree several times the size of the XML. Real
-/// `word/document.xml` parts are a few megabytes; 64 MiB is far past any legitimate
-/// document.
-pub const MAX_PART_BYTES: u64 = 64 * 1024 * 1024;
-
-/// Largest total decompressed size accepted for one `.docx`, media included
-/// (`docx-rs` loads images into memory too).
-pub const MAX_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
-
-/// Media and embedded files are copied as-is: only the total bounds them.
-fn classify_part(name: &str) -> zip_budget::Part {
-    if name.starts_with("word/media/") || name.starts_with("word/embeddings/") {
-        zip_budget::Part::Copied
-    } else {
-        zip_budget::Part::Parsed
-    }
-}
-
-const LIMITS: zip_budget::Limits = zip_budget::Limits {
-    part: MAX_PART_BYTES,
-    total: MAX_TOTAL_BYTES,
-    classify: classify_part,
-};
 
 /// The DOCX extractor plugin. Stateless; construct with [`DocxExtractorPlugin::new`].
 #[derive(Debug, Clone, Default)]
@@ -220,9 +195,9 @@ fn table_text(table: &Table) -> String {
 }
 
 /// Flatten the body into blocks.
-fn collect_blocks(docx: &Docx) -> Vec<Block> {
+fn collect_blocks(document: &docx_rs::Document) -> Vec<Block> {
     let mut blocks = Vec::new();
-    for child in &docx.document.children {
+    for child in &document.children {
         match child {
             DocumentChild::Paragraph(p) => {
                 blocks.push(Block::Paragraph {
@@ -243,19 +218,6 @@ fn collect_blocks(docx: &Docx) -> Vec<Block> {
         }
     }
     blocks
-}
-
-/// Title from `docProps/core.xml` when the reader exposes it (best effort: the
-/// struct's fields are private, so we go through its `Serialize` impl).
-fn core_title(docx: &Docx) -> Option<String> {
-    let value = serde_json::to_value(&docx.doc_props.core).ok()?;
-    let title = value
-        .get("config")
-        .and_then(|c| c.get("title"))
-        .or_else(|| value.get("title"))
-        .and_then(serde_json::Value::as_str)?
-        .trim();
-    (!title.is_empty()).then(|| title.to_owned())
 }
 
 fn is_heading(style: Option<&str>) -> bool {
@@ -282,6 +244,91 @@ impl Section {
     fn content(&self) -> String {
         self.parts.join("\n\n")
     }
+}
+
+/// Whole synchronous parse: read the main part, flatten it, build the documents. Runs
+/// inside [`run_blocking`]: inflating and parsing are CPU-bound, and the budget may wait
+/// for the worker's memory.
+fn extract(
+    ctx: &ActivityContext,
+    blob: Blob,
+    cfg: &Config,
+    limits: DecodeLimits,
+) -> Result<Vec<Document>, PluginError> {
+    let base = base_id(&blob);
+    let meta = base_meta(&blob);
+    let mut budget = DecodeBudget::new(limits, NAME).with_memory(ctx.memory().clone());
+
+    let xml = package::document_xml(&blob.data, &mut budget)?;
+    drop(blob);
+    let blocks = {
+        let document = docx_rs::Document::from_xml(&xml[..])
+            .map_err(|e| PluginError::NonRetryable(format!("failed to parse DOCX: {e}")))?;
+        collect_blocks(&document)
+    };
+    drop(xml);
+    let mut title = None;
+
+    let mut sections: Vec<Section> = vec![Section::default()];
+    for (i, block) in blocks.into_iter().enumerate() {
+        ctx.check_cancelled()?;
+        if i > 0 && i.is_multiple_of(HEARTBEAT_EVERY) {
+            ctx.heartbeat(format!("block {i}"));
+        }
+        match block {
+            Block::Paragraph { style, text } => {
+                if text.is_empty() {
+                    continue;
+                }
+                if title.is_none() && is_title(style.as_deref()) {
+                    title = Some(text.clone());
+                    continue;
+                }
+                if cfg.split_on_headings && is_heading(style.as_deref()) {
+                    sections.push(Section {
+                        heading: Some(text),
+                        parts: Vec::new(),
+                    });
+                    continue;
+                }
+                if let Some(current) = sections.last_mut() {
+                    current.push(text);
+                }
+            }
+            Block::Table(text) => {
+                if let Some(current) = sections.last_mut() {
+                    current.push(text);
+                }
+            }
+        }
+    }
+
+    let mut docs = Vec::new();
+    if cfg.split_on_headings {
+        for s in sections.iter().filter(|s| !s.parts.is_empty()) {
+            let mut doc = Document::with_id(format!("{base}_s{}", docs.len() + 1), s.content());
+            doc.title = s.heading.clone().or_else(|| title.clone());
+            doc.meta = meta.clone();
+            doc.meta.section = s.heading.clone();
+            budget.add_document(&doc)?;
+            docs.push(doc);
+        }
+    } else {
+        let content = sections
+            .iter()
+            .map(Section::content)
+            .filter(|c| !c.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        if !content.is_empty() {
+            let mut doc = Document::with_id(base, content);
+            doc.title = title;
+            doc.meta = meta;
+            budget.add_document(&doc)?;
+            docs.push(doc);
+        }
+    }
+    Ok(docs)
 }
 
 #[async_trait]
@@ -316,82 +363,11 @@ impl Plugin for DocxExtractorPlugin {
     ) -> Result<PluginOutput, PluginError> {
         let cfg = parse_config(config)?;
         let blob = input.into_bytes()?;
-        let base = base_id(&blob);
-        let meta = base_meta(&blob);
 
-        let data = blob.data;
-        let docx = run_blocking(move || {
-            zip_budget::check(&data, "docx", &LIMITS)?;
-            docx_rs::read_docx(&data)
-                .map_err(|e| PluginError::NonRetryable(format!("failed to parse DOCX: {e}")))
-        })
-        .await??;
-        let blocks = collect_blocks(&docx);
-        let mut title = core_title(&docx);
+        let ctx = ctx.clone();
+        let limits = self.limits;
+        let docs = run_blocking(move || extract(&ctx, blob, &cfg, limits)).await??;
 
-        let mut sections: Vec<Section> = vec![Section::default()];
-        for (i, block) in blocks.into_iter().enumerate() {
-            ctx.check_cancelled()?;
-            if i > 0 && i.is_multiple_of(HEARTBEAT_EVERY) {
-                ctx.heartbeat(format!("block {i}"));
-            }
-            match block {
-                Block::Paragraph { style, text } => {
-                    if text.is_empty() {
-                        continue;
-                    }
-                    if title.is_none() && is_title(style.as_deref()) {
-                        title = Some(text.clone());
-                        continue;
-                    }
-                    if cfg.split_on_headings && is_heading(style.as_deref()) {
-                        sections.push(Section {
-                            heading: Some(text),
-                            parts: Vec::new(),
-                        });
-                        continue;
-                    }
-                    if let Some(current) = sections.last_mut() {
-                        current.push(text);
-                    }
-                }
-                Block::Table(text) => {
-                    if let Some(current) = sections.last_mut() {
-                        current.push(text);
-                    }
-                }
-            }
-        }
-
-        let docs: Vec<Document> = if cfg.split_on_headings {
-            sections
-                .iter()
-                .filter(|s| !s.parts.is_empty())
-                .enumerate()
-                .map(|(i, s)| {
-                    let mut doc = Document::with_id(format!("{base}_s{}", i + 1), s.content());
-                    doc.title = s.heading.clone().or_else(|| title.clone());
-                    doc.meta = meta.clone();
-                    doc.meta.section = s.heading.clone();
-                    doc
-                })
-                .collect()
-        } else {
-            let content = sections
-                .iter()
-                .map(Section::content)
-                .filter(|c| !c.is_empty())
-                .collect::<Vec<_>>()
-                .join("\n\n");
-            if content.is_empty() {
-                Vec::new()
-            } else {
-                let mut doc = Document::with_id(base, content);
-                doc.title = title.clone();
-                doc.meta = meta.clone();
-                vec![doc]
-            }
-        };
         tracing::debug!(plugin = NAME, documents = docs.len(), "extracted docx");
         Ok(PluginOutput::Documents(docs))
     }
@@ -575,9 +551,12 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_a_zip_bomb_instead_of_decompressing_it() {
-        let bomb = docx_with_part("word/document.xml", (MAX_PART_BYTES + 1024) as usize);
+        let bomb = docx_with_part(
+            "word/document.xml",
+            (package::MAX_PART_BYTES + 1024) as usize,
+        );
         assert!(
-            (bomb.len() as u64) < MAX_PART_BYTES / 10,
+            (bomb.len() as u64) < package::MAX_PART_BYTES / 10,
             "fixture should compress well, got {} bytes",
             bomb.len()
         );

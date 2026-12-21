@@ -12,19 +12,35 @@
 //! Extracted text is whitespace-normalised: runs of blanks collapse into one space,
 //! lines are trimmed and at most one blank line separates blocks.
 //!
+//! `pdf-extract` trusts its input, so it never sees the file: `load` reads it within
+//! limits, and `page` gives `pdf-extract` a copy of one page at a time, once what rendering
+//! it takes is counted.
+//!
 //! Every page whose text is extracted is reported as one `UsageUnits::pages` unit,
 //! blank pages included: extracting a page is the work, whether or not it yields a
 //! document.
 
-use meili_ingest_plugin_sdk::DecodeLimits;
+use std::cell::RefCell;
+
+use meili_ingest_plugin_sdk::limits::{DecodeBudget, DecodeLimits, document_size};
 use meili_ingest_plugin_sdk::prelude::*;
+use pdf_extract::PlainTextOutput;
 use serde::Deserialize;
+
+mod font;
+#[cfg(test)]
+mod hostile;
+mod lex;
+mod load;
+mod page;
+
+use page::{PageBuilder, Text};
 
 /// Plugin name, as referenced by `steps[].plugin`.
 pub const NAME: &str = "pdf_extractor";
 
 /// Number of pages between two heartbeats.
-const HEARTBEAT_EVERY: u32 = 10;
+const HEARTBEAT_EVERY: usize = 10;
 
 /// The PDF extractor plugin. Stateless; construct with [`PdfExtractorPlugin::new`].
 #[derive(Debug, Clone, Default)]
@@ -63,71 +79,113 @@ impl Default for Config {
     }
 }
 
-/// Extract per-page text off the async runtime (`pdf-extract` is synchronous and
-/// CPU-bound; running it inline would block a worker thread and stall heartbeats).
+/// The text of the document, one string per page when `per_page`, else a single one, with
+/// the number of pages read.
 ///
-/// With `max_pages`, pages past the cap are never rendered.
-async fn extract_pages(data: Vec<u8>, max_pages: Option<u32>) -> Result<Vec<String>, PluginError> {
-    run_blocking(move || pages_text(&data, max_pages))
-        .await?
-        .map_err(pdf_error)
-}
+/// Pages past `max_pages` are never rendered. Text the pages of a whole document share is
+/// written by one output, like `pdf_extract::extract_text_from_mem` does; with a page cap
+/// they are rendered apart and joined.
+fn extract_text(
+    ctx: &ActivityContext,
+    data: Vec<u8>,
+    cfg: &Config,
+    limits: DecodeLimits,
+    budget: DecodeBudget,
+) -> Result<(Vec<String>, u64, DecodeBudget), PluginError> {
+    let memory = ctx.memory().clone();
+    let (document, budget) = load::load(data, limits, budget, &memory)?;
+    let budget = RefCell::new(budget);
+    let apart = cfg.per_page || cfg.max_pages.is_some();
+    let ids = document
+        .page_iter()
+        .filter(|id| document.get_dictionary(*id).is_ok())
+        .take(cfg.max_pages.map_or(usize::MAX, |max| max as usize));
 
-/// The text of the first `max_pages` pages (all pages when unset).
-///
-/// This is `pdf_extract::extract_text_from_mem_by_pages` with an early stop: that
-/// function renders every page before returning, so a cap applied afterwards bounds
-/// the output but not the work. Same behaviour otherwise: an encrypted document is
-/// opened with the empty password, and reading stops quietly at the first page that
-/// cannot be rendered, keeping the pages before it.
-fn pages_text(
-    data: &[u8],
-    max_pages: Option<u32>,
-) -> Result<Vec<String>, pdf_extract::OutputError> {
-    let mut doc = pdf_extract::Document::load_mem(data)?;
-    if doc.is_encrypted() {
-        doc.decrypt("")
-            .map_err(pdf_extract::OutputError::PdfError)?;
-    }
-    let mut pages = Vec::new();
-    let mut page_num = 1;
-    while max_pages.is_none_or(|max| page_num <= max) {
-        let mut text = String::new();
-        let rendered = {
-            let mut output = pdf_extract::PlainTextOutput::new(&mut text);
-            pdf_extract::output_doc_page(&doc, &mut output, page_num)
-        };
-        if rendered.is_err() {
-            break;
+    let mut texts = Vec::new();
+    let mut pages_read = 0u64;
+    let mut whole = Text::new(&budget);
+    let mut failed = None;
+    {
+        let mut whole_output = PlainTextOutput::new(&mut whole as &mut dyn std::io::Write);
+        for (index, id) in ids.enumerate() {
+            ctx.check_cancelled()?;
+            let number = index + 1;
+            if number.is_multiple_of(HEARTBEAT_EVERY) {
+                ctx.heartbeat(format!("page {number}"));
+            }
+            budget.borrow_mut().add_rows(1)?;
+            let builder = PageBuilder::new(&document, &budget, limits, &memory);
+            if apart {
+                let mut text = Text::new(&budget);
+                let rendered = {
+                    let mut output = PlainTextOutput::new(&mut text as &mut dyn std::io::Write);
+                    page::render(builder, id, number, &mut output)
+                };
+                // The limit it passed says more than the write that failed.
+                texts.push(text.finish()?);
+                rendered?;
+            } else if let Err(e) = page::render(builder, id, number, &mut whole_output) {
+                failed = Some(e);
+                break;
+            }
+            pages_read += 1;
         }
-        pages.push(text);
-        page_num += 1;
     }
-    Ok(pages)
+    if !apart {
+        // As above, a limit passed comes first.
+        texts.push(whole.finish()?);
+    }
+    if let Some(e) = failed {
+        return Err(e);
+    }
+    Ok((texts, pages_read, budget.into_inner()))
 }
 
-/// Extract the whole document's text off the async runtime, with the number of pages
-/// it came from (see [`whole_text_and_pages`]).
-async fn extract_whole(data: Vec<u8>) -> Result<(String, u64), PluginError> {
-    run_blocking(move || whole_text_and_pages(&data))
-        .await?
-        .map_err(pdf_error)
-}
+/// Whole synchronous extraction. Runs inside [`run_blocking`]: `pdf-extract` is CPU-bound,
+/// and the budget may wait for the worker's memory.
+fn extract(
+    ctx: &ActivityContext,
+    blob: Blob,
+    cfg: &Config,
+    limits: DecodeLimits,
+) -> Result<Vec<Document>, PluginError> {
+    let base = base_id(&blob);
+    let meta = base_meta(&blob);
+    let budget = DecodeBudget::new(limits, NAME).with_memory(ctx.memory().clone());
+    let (texts, pages_read, mut budget) = extract_text(ctx, blob.data, cfg, limits, budget)?;
+    // Blank pages included: rendering a page is the billable work, whether or not it
+    // yields a document.
+    ctx.record_usage(UsageUnits::pages(pages_read));
 
-/// The whole document's text and its number of pages, from one parse.
-///
-/// Does what `pdf_extract::extract_text_from_mem` does (load, decrypt with the empty
-/// password when encrypted, write every page as plain text), keeping the parsed
-/// document to read the page count from its page tree: whole-document text has no
-/// page markers.
-fn whole_text_and_pages(data: &[u8]) -> Result<(String, u64), pdf_extract::OutputError> {
-    let mut doc = pdf_extract::Document::load_mem(data)?;
-    if doc.is_encrypted() {
-        doc.decrypt("")?;
+    let mut docs = Vec::new();
+    if cfg.per_page {
+        for (page, text) in (1u32..).zip(texts) {
+            let text = normalize_whitespace(&text);
+            if text.is_empty() {
+                continue;
+            }
+            let mut doc = Document::with_id(format!("{base}_p{page}"), text);
+            doc.meta = meta.clone();
+            doc.meta.page = Some(page);
+            // Its row was counted with the page.
+            budget.add_bytes(document_size(&doc))?;
+            docs.push(doc);
+        }
+        return Ok(docs);
     }
-    let mut text = String::new();
-    pdf_extract::output_doc(&doc, &mut pdf_extract::PlainTextOutput::new(&mut text))?;
-    Ok((text, doc.get_pages().len() as u64))
+    let text = texts
+        .iter()
+        .map(|text| normalize_whitespace(text))
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    if !text.is_empty() {
+        let mut doc = Document::with_id(base, text);
+        doc.meta = meta;
+        budget.add_bytes(document_size(&doc))?;
+        docs.push(doc);
+    }
+    Ok(docs)
 }
 
 fn parse_config(value: serde_json::Value) -> Result<Config, PluginError> {
@@ -173,10 +231,6 @@ fn normalize_whitespace(text: &str) -> String {
     out
 }
 
-fn pdf_error(e: pdf_extract::OutputError) -> PluginError {
-    PluginError::NonRetryable(format!("failed to parse PDF: {e}"))
-}
-
 #[async_trait]
 impl Plugin for PdfExtractorPlugin {
     fn manifest(&self) -> PluginManifest {
@@ -215,75 +269,11 @@ impl Plugin for PdfExtractorPlugin {
     ) -> Result<PluginOutput, PluginError> {
         let cfg = parse_config(config)?;
         let blob = input.into_bytes()?;
-        let base = base_id(&blob);
-        let meta = base_meta(&blob);
-
-        if cfg.per_page {
-            let pages = extract_pages(blob.data, cfg.max_pages).await?;
-            let mut docs = Vec::with_capacity(pages.len());
-            // Pages whose text was extracted. Counted even when the page turns out to
-            // be blank and produces no document: rendering it is the billable work.
-            let mut pages_read = 0u64;
-            for (idx, text) in pages.into_iter().enumerate() {
-                ctx.check_cancelled()?;
-                let page = u32::try_from(idx).unwrap_or(u32::MAX).saturating_add(1);
-                if cfg.max_pages.is_some_and(|max| page > max) {
-                    break;
-                }
-                pages_read += 1;
-                if page.is_multiple_of(HEARTBEAT_EVERY) {
-                    ctx.heartbeat(format!("page {page}"));
-                }
-                let text = normalize_whitespace(&text);
-                if text.is_empty() {
-                    continue;
-                }
-                let mut doc = Document::with_id(format!("{base}_p{page}"), text);
-                doc.meta = meta.clone();
-                doc.meta.page = Some(page);
-                docs.push(doc);
-            }
-            ctx.record_usage(UsageUnits::pages(pages_read));
-            tracing::debug!(plugin = NAME, pages = docs.len(), "extracted pdf pages");
-            return Ok(PluginOutput::Documents(docs));
-        }
-
-        let text = match cfg.max_pages {
-            // Whole-document mode with a page cap: read page by page and join.
-            Some(max) => {
-                let pages = extract_pages(blob.data, Some(max)).await?;
-                let mut parts = Vec::new();
-                let mut pages_read = 0u64;
-                for (idx, page) in pages.into_iter().enumerate() {
-                    ctx.check_cancelled()?;
-                    if idx >= max as usize {
-                        break;
-                    }
-                    pages_read += 1;
-                    if (idx + 1).is_multiple_of(HEARTBEAT_EVERY as usize) {
-                        ctx.heartbeat(format!("page {}", idx + 1));
-                    }
-                    let page = normalize_whitespace(&page);
-                    if !page.is_empty() {
-                        parts.push(page);
-                    }
-                }
-                ctx.record_usage(UsageUnits::pages(pages_read));
-                parts.join("\n\n")
-            }
-            None => {
-                let (text, pages) = extract_whole(blob.data).await?;
-                ctx.record_usage(UsageUnits::pages(pages));
-                normalize_whitespace(&text)
-            }
-        };
-        ctx.check_cancelled()?;
-        if text.is_empty() {
-            return Ok(PluginOutput::Documents(vec![]));
-        }
-        let mut doc = Document::with_id(base, text);
-        doc.meta = meta;
-        Ok(PluginOutput::Documents(vec![doc]))
+        let ctx = ctx.clone();
+        let limits = self.limits;
+        let docs = run_blocking(move || extract(&ctx, blob, &cfg, limits)).await??;
+        tracing::debug!(plugin = NAME, documents = docs.len(), "extracted pdf");
+        Ok(PluginOutput::Documents(docs))
     }
 }
 
@@ -594,13 +584,25 @@ mod tests {
         assert!(matches!(err, PluginError::NonRetryable(_)), "got {err:?}");
     }
 
+    fn whole_text(pdf: &[u8]) -> Result<(String, u64), PluginError> {
+        let cfg = Config {
+            per_page: false,
+            max_pages: None,
+        };
+        let limits = DecodeLimits::default();
+        let budget = DecodeBudget::new(limits, NAME);
+        let (mut texts, pages, _) =
+            extract_text(&ActivityContext::noop(), pdf.to_vec(), &cfg, limits, budget)?;
+        Ok((texts.remove(0), pages))
+    }
+
     #[test]
-    fn single_parse_matches_pdf_extract() {
+    fn whole_text_matches_pdf_extract() {
         let pdf = make_pdf(&["First page", "Second page", "Third page"]);
-        let (text, pages) = whole_text_and_pages(&pdf).unwrap();
+        let (text, pages) = whole_text(&pdf).unwrap();
         assert_eq!(text, pdf_extract::extract_text_from_mem(&pdf).unwrap());
         assert_eq!(pages, 3);
-        assert!(whole_text_and_pages(b"%PDF-1.4 not a pdf").is_err());
+        assert!(whole_text(b"%PDF-1.4 not a pdf").is_err());
     }
 
     #[test]
