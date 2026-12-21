@@ -419,7 +419,7 @@ impl SourceRepo {
             Err(sqlx::Error::Database(db)) if db.code().as_deref() == Some("23505") => {
                 Err(self.duplicate_uid(new).await)
             }
-            Err(e) => Err(CpError::Db(e)),
+            Err(e) => Err(e.into()),
         }
     }
 
@@ -439,7 +439,7 @@ impl SourceRepo {
         .await
         {
             Ok(h) => h,
-            Err(e) => return CpError::Db(e),
+            Err(e) => return e.into(),
         };
         match holder {
             Some((pipeline_uid, Some(archived_at))) => CpError::Conflict(format!(
@@ -637,7 +637,7 @@ impl SourceRepo {
         .bind(run.outcome.as_str())
         .bind(run.items)
         .bind(&run.job_ids)
-        .bind(run.error.as_deref())
+        .bind(run.error.as_deref().map(crate::db::without_nul))
         .fetch_one(&mut *tx)
         .await
         .map_err(|e| match &e {
@@ -645,7 +645,7 @@ impl SourceRepo {
             sqlx::Error::Database(db) if db.code().as_deref() == Some("23503") => {
                 CpError::NotFound(format!("source {}", run.source_id))
             }
-            _ => CpError::Db(e),
+            _ => e.into(),
         })?;
 
         let source: Option<(String, Option<String>, String)> = sqlx::query_as(
@@ -657,7 +657,7 @@ impl SourceRepo {
         .bind(run.source_id)
         .bind(run.started_at)
         .bind(run.outcome.as_str())
-        .bind(run.error.as_deref())
+        .bind(run.error.as_deref().map(crate::db::without_nul))
         .fetch_optional(&mut *tx)
         .await?;
 

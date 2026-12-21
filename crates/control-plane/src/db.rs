@@ -3,6 +3,7 @@
 //! Queries in this crate are runtime-checked (`sqlx::query`, `sqlx::query_as`) so the
 //! crate builds without a `DATABASE_URL` at compile time.
 
+use std::borrow::Cow;
 use std::time::Duration;
 
 use sqlx::PgPool;
@@ -65,8 +66,49 @@ pub async fn migrate(pool: &PgPool) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `s` without U+0000, which Postgres refuses in `text`. For what an engine reports (an
+/// error, an index name): losing the character beats losing the write. What a user
+/// submits is refused instead ([`crate::CpError`]'s `From<sqlx::Error>`).
+pub fn without_nul(s: &str) -> Cow<'_, str> {
+    if s.contains('\0') {
+        Cow::Owned(s.replace('\0', ""))
+    } else {
+        Cow::Borrowed(s)
+    }
+}
+
+/// [`without_nul`] over every string and key of a value: `jsonb` refuses `\u0000` too.
+pub fn json_without_nul(value: &serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+    match value {
+        Value::String(s) => Value::String(without_nul(s).into_owned()),
+        Value::Array(items) => items.iter().map(json_without_nul).collect(),
+        Value::Object(map) => map
+            .iter()
+            .map(|(k, v)| (without_nul(k).into_owned(), json_without_nul(v)))
+            .collect(),
+        other => other.clone(),
+    }
+}
+
 /// Cheap liveness probe (`SELECT 1`).
 pub async fn ping(pool: &PgPool) -> Result<(), sqlx::Error> {
     sqlx::query("SELECT 1").execute(pool).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn nul_is_removed_from_text_and_json() {
+        assert!(matches!(without_nul("plain"), Cow::Borrowed("plain")));
+        assert_eq!(without_nul("a\0b"), "ab");
+        assert_eq!(
+            json_without_nul(&json!({ "k\0": ["x\0", { "n": 1, "z": null }] })),
+            json!({ "k": ["x", { "n": 1, "z": null }] })
+        );
+    }
 }

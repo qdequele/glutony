@@ -20,9 +20,10 @@ use meili_ingest_plugin_sdk::{
     inject_meili_context,
 };
 use meili_ingest_router::plugin_task_queue;
-use meili_ingest_usage::JobUsageInput;
 use meili_ingest_usage::lab::reason::INVALID_CONFIG;
+use meili_ingest_usage::{JobUsageInput, clean_error};
 use temporalio_common::RetryPolicy;
+use temporalio_common::error::IncomingError;
 use temporalio_common::protos::temporal::api::failure::v1::Failure;
 use temporalio_macros::{workflow, workflow_methods};
 use temporalio_sdk::workflows::join_all;
@@ -32,7 +33,7 @@ use temporalio_sdk::{
     WorkflowResult, WorkflowTermination,
 };
 
-use crate::activity::{FanOutActivityInput, JobStartedInput, StepActivities};
+use crate::activity::{FanOutActivityInput, JobStartedInput, StepActivities, StepFailureDetails};
 use crate::dag::{
     BranchError, FanOut, RoundEnd, StepFailure, StepMetering, StepOutcome, fan_out_branches,
     merge_branches, merge_total, ready_steps, resolve_input, retry_params, settle_round,
@@ -69,7 +70,7 @@ impl PipelineWorkflow {
         let order = match input.pipeline.validate() {
             Ok(o) => o,
             Err(e) => {
-                let msg = format!("invalid pipeline {}: {e}", input.pipeline.uid);
+                let msg = clean_error(&format!("invalid pipeline {}: {e}", input.pipeline.uid));
                 ctx.state_mut(|s| {
                     s.progress.status = JobStatus::Failed;
                     s.progress.error = Some(msg.clone());
@@ -242,13 +243,17 @@ impl PipelineWorkflow {
 /// Temporal's own `Display` is always "Activity task failed"; the message a plugin
 /// produced sits in the failure's cause chain. Walk it and return the deepest
 /// non-empty message so `GET /jobs/{id}` shows something actionable.
+///
+/// This and [`deepest_failure_message`] are where an error enters workflow state, so
+/// both return it cleaned ([`clean_error`]): every payload built from the state then
+/// stays small and storable.
 pub(crate) fn describe_activity_failure(err: &ActivityExecutionError) -> String {
     err.failure()
         .and_then(deepest_failure_message)
-        .unwrap_or_else(|| err.to_string())
+        .unwrap_or_else(|| clean_error(&err.to_string()))
 }
 
-/// Deepest non-generic message in a failure's cause chain.
+/// Deepest non-generic message in a failure's cause chain, cleaned.
 pub(crate) fn deepest_failure_message(failure: &Failure) -> Option<String> {
     {
         fn deepest(failure: &Failure) -> Option<String> {
@@ -266,8 +271,26 @@ pub(crate) fn deepest_failure_message(failure: &Failure) -> Option<String> {
             let s = s.trim();
             (!s.is_empty() && s != "Activity task failed").then(|| s.to_string())
         }
-        deepest(failure)
+        deepest(failure).map(|m| clean_error(&m))
     }
+}
+
+/// Documents a step activity that did not complete had already written, over every
+/// attempt: carried by the failure the activity returned, or by its last heartbeat when
+/// it timed out. 0 when neither says, as in every history recorded before
+/// [`StepFailureDetails`] existed.
+fn documents_written(err: &ActivityExecutionError) -> usize {
+    let details = match err {
+        ActivityExecutionError::Failed(e) => match e.cause() {
+            Some(IncomingError::Application(e)) => e.details::<StepFailureDetails>(),
+            Some(IncomingError::Timeout(e)) => e.last_heartbeat_details(),
+            _ => return 0,
+        },
+        ActivityExecutionError::Cancelled(e) => e.details(),
+        _ => return 0,
+    };
+    let written = details.ok().flatten().map_or(0, |d| d.documents_written);
+    usize::try_from(written).unwrap_or(usize::MAX)
 }
 
 #[cfg(test)]
@@ -442,20 +465,30 @@ impl PipelineWorkflow {
     }
 
     fn branch_error(e: ActivityExecutionError) -> BranchError {
+        let documents = documents_written(&e);
         match e {
-            ActivityExecutionError::Cancelled(_) => BranchError::Cancelled,
-            other => BranchError::Failed(describe_activity_failure(&other)),
+            ActivityExecutionError::Cancelled(_) => BranchError::Cancelled { documents },
+            other => BranchError::Failed {
+                message: describe_activity_failure(&other),
+                documents,
+            },
         }
     }
 
-    /// Failure of a step that is one activity: there is nothing to meter, since a
-    /// failed activity returns no output.
+    /// Failure of a step that is one activity: there is nothing to meter but the
+    /// documents it had written, since a failed activity returns no output.
     fn map_activity_error(e: ActivityExecutionError) -> StepFailure {
+        let metering = |documents| StepMetering {
+            documents,
+            ..StepMetering::none(1)
+        };
         match Self::branch_error(e) {
-            BranchError::Cancelled => StepFailure::Cancelled(None),
-            BranchError::Failed(message) => StepFailure::Failed {
+            BranchError::Cancelled { documents } => {
+                StepFailure::Cancelled((documents > 0).then(|| metering(documents)))
+            }
+            BranchError::Failed { message, documents } => StepFailure::Failed {
                 message,
-                metering: StepMetering::none(1),
+                metering: Box::new(metering(documents)),
             },
         }
     }
@@ -495,12 +528,12 @@ impl PipelineWorkflow {
                 .await
                 .map_err(Self::map_activity_error)?;
             return Ok(StepOutcome {
-                documents: out.documents_out as usize,
                 metering: StepMetering {
                     branches: 1,
                     duration_ms: out.duration_ms,
                     input_bytes: out.input_bytes,
                     usage: out.usage,
+                    documents: out.documents_out as usize,
                 },
                 output: out.output,
             });
@@ -541,7 +574,7 @@ impl PipelineWorkflow {
                         "fan_out {path:?} cannot split the output of step {}: {why}",
                         step.depends_on.first().map_or("?", String::as_str)
                     ),
-                    metering: StepMetering::none(1),
+                    metering: Box::new(StepMetering::none(1)),
                 });
             }
         };
@@ -675,6 +708,19 @@ mod tests {
     fn generic_wrapper_alone_is_not_reported_as_the_reason() {
         let top = failure("Activity task failed", None);
         assert_eq!(super::describe_failure_for_test(&top), "");
+    }
+
+    #[test]
+    fn a_message_enters_workflow_state_small_and_without_nul() {
+        // What `throw doc.content` leaves: Temporal lets about 2 MB through.
+        let huge = failure(&format!("a\0{}", "x".repeat(1_950_000)), None);
+        let message =
+            super::describe_failure_for_test(&failure("Activity task failed", Some(huge)));
+        assert!(message.starts_with("ax"));
+        assert_eq!(
+            message.chars().count(),
+            meili_ingest_usage::MAX_JOB_ERROR_CHARS
+        );
     }
 
     #[test]

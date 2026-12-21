@@ -79,6 +79,34 @@ async fn inserting_twice_keeps_one_row() {
     t.drop_schema().await;
 }
 
+/// `jsonb` refuses `\u0000`, and one such event would hold back the whole batch: the
+/// job's bill with the job's error message.
+#[tokio::test]
+async fn a_nul_in_an_event_is_dropped_not_refused() {
+    let Some(t) = setup().await else { return };
+    let repo = LabEventRepo::new(t.pool.clone());
+    let id = Uuid::new_v4();
+    let mut failed = event(id);
+    failed["data"] = serde_json::json!({"error_message": "a\0b", "index\0": ["x\0"]});
+    assert_eq!(
+        repo.insert_many(&[event(Uuid::new_v4()), failed])
+            .await
+            .unwrap(),
+        2
+    );
+    let data: serde_json::Value =
+        sqlx::query_scalar("SELECT body->'data' FROM lab_events WHERE id = $1")
+            .bind(id)
+            .fetch_one(&t.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        data,
+        serde_json::json!({"error_message": "ab", "index": ["x"]})
+    );
+    t.drop_schema().await;
+}
+
 #[tokio::test]
 async fn an_event_without_a_uuid_id_is_rejected() {
     let Some(t) = setup().await else { return };

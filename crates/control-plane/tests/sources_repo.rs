@@ -414,7 +414,10 @@ async fn a_run_that_flips_the_source_reports_its_status_change_once_per_run() {
         .expect("record");
     assert_eq!(first.status_change, None, "a source that works is no news");
 
-    let failing = run(1, RunOutcome::Failed);
+    // A fetch error can quote what the server sent, U+0000 included, which Postgres
+    // cannot store: the run is recorded without it.
+    let mut failing = run(1, RunOutcome::Failed);
+    failing.error = Some("bo\0om".into());
     let recorded = repo.record_run(&failing).await.expect("record");
     let change = recorded.status_change.expect("ok -> failing");
     assert_eq!(change.status, SourceHealth::Failing);
