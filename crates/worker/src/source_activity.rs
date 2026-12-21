@@ -234,6 +234,7 @@ const CONTROL_PLANE_TIMEOUT: std::time::Duration = std::time::Duration::from_sec
 
 fn from_source_error(e: SourceError) -> PluginError {
     match e {
+        SourceError::Memory(e) => e,
         // The kind stays in the message (`fetch: …`, `dns: …`): the run's error is what
         // tells the Lab the source was unreachable.
         e @ (SourceError::Fetch(_) | SourceError::Dns(_)) => PluginError::Retryable(e.to_string()),
@@ -475,7 +476,9 @@ impl SourceActivities {
         )
         // A tenant's run error reaches the tenant (the source's last_error): it is told
         // only that a host is not allowed, never which hosts are.
-        .listing_allowed_hosts(d.tenant_id.is_none());
+        .listing_allowed_hosts(d.tenant_id.is_none())
+        // Held until the items are staged.
+        .with_memory(self.memory.lease(Arc::default()));
         let connector = match &d.location {
             Location::Url { .. } => UrlConnector,
         };

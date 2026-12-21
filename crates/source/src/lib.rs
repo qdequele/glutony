@@ -73,4 +73,9 @@ pub enum SourceError {
     /// Not transient: fetching the same file again yields the same size.
     #[error("too large: {0}")]
     TooLarge(String),
+    /// The content did not fit in the memory the fetch may use
+    /// ([`ResolveRuntime::with_memory`]). Carries the lease's own error: retryable when
+    /// the memory stayed full.
+    #[error(transparent)]
+    Memory(#[from] meili_ingest_plugin_sdk::PluginError),
 }

@@ -5,6 +5,8 @@ use std::io::Read as _;
 use futures::StreamExt as _;
 
 use crate::SourceError;
+use meili_ingest_plugin_sdk::MemoryLease;
+
 use crate::connector::{Resolution, ResolveRuntime, ResolvedItem, SourceConnector};
 use crate::guard::UrlGuard;
 use crate::host_policy::HostPolicy;
@@ -170,6 +172,17 @@ impl SourceConnector for UrlConnector {
                 )));
             }
             hasher.update(&chunk);
+            let needed = body.len() + chunk.len();
+            if needed > body.capacity() {
+                // Counted before it is allocated, next to the buffer it is copied from.
+                let capacity = grown(body.capacity(), needed, max_bytes);
+                rt.memory.grow(capacity as u64).await?;
+                let old = body.capacity() as u64;
+                let mut bigger = Vec::with_capacity(capacity);
+                bigger.extend_from_slice(&body);
+                body = bigger;
+                rt.memory.shrink(old);
+            }
             body.extend_from_slice(&chunk);
         }
         let hash = hasher.finalize().to_hex().to_string();
@@ -183,8 +196,9 @@ impl SourceConnector for UrlConnector {
         // Inflating and sniffing up to `max_bytes` is seconds of CPU: off the async
         // worker threads, which the worker's other activities share.
         let filename = last_segment(parsed.path());
+        let memory = rt.memory.clone();
         let (bytes, filename, mime) = tokio::task::spawn_blocking(move || {
-            let (bytes, filename) = maybe_gunzip(body, filename, max_bytes)?;
+            let (bytes, filename) = maybe_gunzip(body, filename, max_bytes, &memory)?;
             let mime = header_mime
                 .or_else(|| detect_mime(&bytes, filename.as_deref()))
                 .unwrap_or_else(|| "application/octet-stream".to_string());
@@ -318,27 +332,59 @@ fn last_segment(path: &str) -> Option<String> {
 /// The output is capped at `max_bytes` like the download: gzip compresses repetitive
 /// input by over 1000x, so a small file could otherwise expand to exhaust the worker's
 /// memory.
+///
+/// The output is counted in `memory` as it grows, and the compressed body given back.
 fn maybe_gunzip(
     body: Vec<u8>,
     filename: Option<String>,
     max_bytes: u64,
+    memory: &MemoryLease,
 ) -> Result<(Vec<u8>, Option<String>), SourceError> {
     if body.len() < 2 || body[0] != 0x1f || body[1] != 0x8b {
         return Ok((body, filename));
     }
-    let mut out = Vec::new();
-    flate2::read::GzDecoder::new(&body[..])
-        .take(max_bytes.saturating_add(1))
-        .read_to_end(&mut out)
-        .map_err(|e| SourceError::Fetch(format!("gunzip: {e}")))?;
-    if out.len() as u64 > max_bytes {
-        return Err(SourceError::TooLarge(format!(
-            "decompressed content exceeds the {max_bytes} byte cap"
-        )));
+    let mut out: Vec<u8> = Vec::new();
+    let mut decoder = flate2::read::GzDecoder::new(&body[..]);
+    let mut chunk = [0u8; 16 * 1024];
+    loop {
+        let read = match decoder.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(SourceError::Fetch(format!("gunzip: {e}"))),
+        };
+        let needed = out.len() + read;
+        if needed as u64 > max_bytes {
+            return Err(SourceError::TooLarge(format!(
+                "decompressed content exceeds the {max_bytes} byte cap"
+            )));
+        }
+        if needed > out.capacity() {
+            let capacity = grown(out.capacity(), needed, max_bytes);
+            memory.grow_blocking(capacity as u64)?;
+            let old = out.capacity() as u64;
+            let mut bigger = Vec::with_capacity(capacity);
+            bigger.extend_from_slice(&out);
+            out = bigger;
+            memory.shrink(old);
+        }
+        out.extend_from_slice(&chunk[..read]);
     }
+    memory.shrink(body.capacity() as u64);
+    drop(body);
     // Strip the .gz so MIME detection sees the real extension.
     let stripped = filename.map(|f| f.strip_suffix(".gz").map(str::to_owned).unwrap_or(f));
     Ok((out, stripped))
+}
+
+/// Capacity of a buffer that has to hold `needed` bytes: doubled, from 64 KiB, and not
+/// above the cap.
+fn grown(capacity: usize, needed: usize, max_bytes: u64) -> usize {
+    capacity
+        .saturating_mul(2)
+        .max(64 * 1024)
+        .min(usize::try_from(max_bytes).unwrap_or(usize::MAX))
+        .max(needed)
 }
 
 /// Pick a MIME from the content, falling back to the filename's extension.
@@ -418,7 +464,47 @@ mod tests {
             limits: UrlGuard::default(),
             scheduled_at,
             timezone: "UTC".to_string(),
+            memory: MemoryLease::unlimited(),
         }
+    }
+
+    #[tokio::test]
+    async fn a_fetch_and_its_inflated_content_are_counted_in_memory() {
+        // 1 MiB of zeros behind about 1 KiB of gzip.
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        gz.write_all(&vec![0u8; 1 << 20]).unwrap();
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(gz.finish().unwrap()))
+            .mount(&server)
+            .await;
+        let pool = meili_ingest_plugin_sdk::MemoryPool::with_wait(
+            2 << 20,
+            std::time::Duration::from_millis(50),
+        );
+        let fetch = || async {
+            let lease = pool.lease(Default::default());
+            let rt = rt_without_guard(now()).with_memory(lease.clone());
+            let got = UrlConnector
+                .resolve(
+                    &url_location(format!("{}/a.json.gz", server.uri())),
+                    None,
+                    &IncrementalState::default(),
+                    &rt,
+                )
+                .await;
+            got.map(|_| lease.held())
+        };
+        let other = pool.lease(Default::default());
+        other.grow(1 << 20).await.unwrap();
+        let err = fetch().await.expect_err("no room for the inflated content");
+        assert!(
+            matches!(&err, SourceError::Memory(e) if e.is_retryable()),
+            "{err:?}"
+        );
+        drop(other);
+        assert!(fetch().await.unwrap() >= 1 << 20);
+        assert_eq!(pool.used(), 0);
     }
 
     /// A runtime whose policy allows exactly the given mock servers.
@@ -1066,20 +1152,31 @@ mod tests {
         let bomb = enc.finish().expect("finish");
         assert!(bomb.len() < 8 * 1024, "small on the wire: {}", bomb.len());
 
-        let err = maybe_gunzip(bomb.clone(), Some("x.json.gz".into()), 64 * 1024)
-            .expect_err("inflating past the cap is refused");
+        let unlimited = MemoryLease::unlimited();
+        let err = maybe_gunzip(
+            bomb.clone(),
+            Some("x.json.gz".into()),
+            64 * 1024,
+            &unlimited,
+        )
+        .expect_err("inflating past the cap is refused");
         assert!(matches!(err, SourceError::TooLarge(_)), "{err}");
 
-        let (out, name) =
-            maybe_gunzip(bomb, Some("x.json.gz".into()), 1 << 20).expect("exactly at the cap");
+        let (out, name) = maybe_gunzip(bomb, Some("x.json.gz".into()), 1 << 20, &unlimited)
+            .expect("exactly at the cap");
         assert_eq!(out.len(), 1 << 20);
         assert_eq!(name.as_deref(), Some("x.json"));
     }
 
     #[test]
     fn maybe_gunzip_passes_through_uncompressed_bodies() {
-        let (bytes, name) =
-            maybe_gunzip(b"plain".to_vec(), Some("a.json".into()), 1024).expect("no gzip");
+        let (bytes, name) = maybe_gunzip(
+            b"plain".to_vec(),
+            Some("a.json".into()),
+            1024,
+            &MemoryLease::unlimited(),
+        )
+        .expect("no gzip");
         assert_eq!(bytes, b"plain");
         assert_eq!(name.as_deref(), Some("a.json"));
     }

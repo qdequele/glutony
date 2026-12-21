@@ -18,10 +18,11 @@ use crate::{Document, PluginError};
 /// Default of `PARSER_MAX_ROWS`.
 pub const DEFAULT_MAX_ROWS: u64 = 1_000_000;
 
-/// Default of `PARSER_MAX_DECODED_MB`, in bytes (512 MiB). The documents built
-/// from the values and the step output that carries them roughly double that at
-/// peak, which keeps one step well inside a 2 GiB worker.
-pub const DEFAULT_MAX_DECODED_BYTES: u64 = 512 * 1024 * 1024;
+/// Default of `PARSER_MAX_DECODED_MB`, in bytes (640 MiB): a plain CSV of
+/// [`DEFAULT_MAX_ROWS`] rows and three columns takes about 600. The documents built from
+/// the values and the step output that carries them roughly double that at peak, which
+/// keeps one step inside a 2 GiB worker.
+pub const DEFAULT_MAX_DECODED_BYTES: u64 = 640 * 1024 * 1024;
 
 /// Bounds on one decode. See the [module docs](self).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

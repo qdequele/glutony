@@ -172,11 +172,16 @@ async fn main() -> anyhow::Result<()> {
         .ok()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "documents".to_string());
+    // Every running step, source fetch and archive draws its input and decoded values
+    // from one budget, so work that is each within its limits cannot add up to more
+    // than the process has.
+    let memory = meili_ingest_plugin_sdk::MemoryPool::new(config.memory_budget_bytes);
     let source_activities = SourceActivities::new(config.control_plane_url.clone(), blob.clone())
         .with_control_plane_token(config.control_plane_token.clone())
         .with_security(connection_key.clone(), fetch_policy)
         .with_default_index(default_index.clone())
-        .with_lab_events(config.lab_events_enabled);
+        .with_lab_events(config.lab_events_enabled)
+        .with_memory(memory.clone());
     // Archives route their files through the control plane like the gateway does, and
     // stage them in the same blob store; they need no fetch credential.
     // One archive expands at a time on this worker, holding at most
@@ -184,7 +189,8 @@ async fn main() -> anyhow::Result<()> {
     let archive_activities = ArchiveActivities::new(
         SourceActivities::new(config.control_plane_url.clone(), blob.clone())
             .with_control_plane_token(config.control_plane_token.clone())
-            .with_default_index(default_index),
+            .with_default_index(default_index)
+            .with_memory(memory.clone()),
         config.archive_limits.clone(),
     )
     .with_inflight_bytes(config.archive_inflight_bytes);
@@ -226,9 +232,6 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
-    // Every running step draws its input and decoded values from one budget, so steps
-    // that are each within their limits cannot add up to more than the process has.
-    let memory = meili_ingest_plugin_sdk::MemoryPool::new(config.memory_budget_bytes);
     let activities = StepActivities::new(registry, blob, config.payload_spill_bytes)
         .with_memory(memory)
         .with_usage(usage)

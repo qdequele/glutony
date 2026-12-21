@@ -14,6 +14,7 @@
 //! what lets every connector test run without an object store.
 
 use chrono::{DateTime, Utc};
+use meili_ingest_plugin_sdk::MemoryLease;
 
 use crate::SourceError;
 use crate::guard::UrlGuard;
@@ -72,6 +73,8 @@ pub struct ResolveRuntime {
     pub scheduled_at: DateTime<Utc>,
     /// IANA timezone the templates render in.
     pub timezone: String,
+    /// What is read into memory is counted here, as it arrives. Unlimited by default.
+    pub memory: MemoryLease,
 }
 
 impl ResolveRuntime {
@@ -84,7 +87,15 @@ impl ResolveRuntime {
             limits: UrlGuard::default(),
             scheduled_at,
             timezone,
+            memory: MemoryLease::unlimited(),
         }
+    }
+
+    /// Count what is fetched and inflated against `memory`.
+    #[must_use]
+    pub fn with_memory(mut self, memory: MemoryLease) -> Self {
+        self.memory = memory;
+        self
     }
 
     /// Sets [`ResolveRuntime::list_allowed`]: pass `tenant_id.is_none()`.

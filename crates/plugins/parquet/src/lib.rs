@@ -63,6 +63,7 @@ use meili_ingest_plugin_json::limits::NODE_BYTES;
 use meili_ingest_plugin_json::{
     DecodeBudget, DecodeLimits, FlattenConfig, decoded_size, documents_from_values, id_stem,
 };
+use meili_ingest_plugin_sdk::MemoryLease;
 use meili_ingest_plugin_sdk::prelude::*;
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::{
@@ -501,6 +502,7 @@ fn decode_payload(
     cfg: &Config,
     limits: DecodeLimits,
     cancelled: &Arc<AtomicBool>,
+    memory: MemoryLease,
 ) -> Result<Vec<Value>, PluginError> {
     if data.len() < MAGIC.len() * 2 || !data.starts_with(MAGIC) || !data.ends_with(MAGIC) {
         return Err(PluginError::InvalidInput(format!(
@@ -511,7 +513,7 @@ fn decode_payload(
     let data = Bytes::from(data);
     let mut builder =
         reader_builder(data.clone())?.with_batch_size(effective_batch_size(cfg, limits));
-    let mut budget = DecodeBudget::new(limits, NAME);
+    let mut budget = DecodeBudget::new(limits, NAME).with_memory(memory);
 
     let mask = match &cfg.columns {
         None => None,
@@ -679,7 +681,13 @@ impl Plugin for ParquetParserPlugin {
         let ctx = ctx.clone();
         // Decoding and flattening are CPU-bound: keep them off the async runtime.
         let docs = run_blocking(move || {
-            let rows = decode_payload(data, &cfg, limits, &ctx.cancellation_flag())?;
+            let rows = decode_payload(
+                data,
+                &cfg,
+                limits,
+                &ctx.cancellation_flag(),
+                ctx.memory().clone(),
+            )?;
             ctx.heartbeat(format!("{NAME}: {} rows decoded", rows.len()));
             let items = rows
                 .into_iter()
@@ -1083,7 +1091,9 @@ mod tests {
     fn refused_with_peak(data: Vec<u8>, cfg: Value, limits: DecodeLimits) -> (PluginError, usize) {
         let cfg = Config::parse(cfg).unwrap();
         let cancelled = Arc::new(AtomicBool::new(false));
-        let (out, peak) = meter::peak_during(|| decode_payload(data, &cfg, limits, &cancelled));
+        let (out, peak) = meter::peak_during(|| {
+            decode_payload(data, &cfg, limits, &cancelled, MemoryLease::unlimited())
+        });
         (out.expect_err("over the limit"), peak)
     }
 

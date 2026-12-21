@@ -3758,6 +3758,7 @@ dependencies = [
  "chrono-tz",
  "flate2",
  "futures",
+ "meili-ingest-plugin-sdk",
  "rand",
  "reqwest 0.13.5",
  "serde",
