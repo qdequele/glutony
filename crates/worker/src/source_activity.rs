@@ -17,7 +17,8 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use meili_ingest_blob::BlobStore;
 use meili_ingest_plugin_sdk::{
-    Blob, JobGroup, JobStatus, MeiliContext, PipelineDefinition, PipelineWorkflowInput, PluginError,
+    Blob, JobGroup, JobStatus, MeiliContext, MemoryPool, PipelineDefinition, PipelineWorkflowInput,
+    PluginError,
 };
 use meili_ingest_router::mime_to_default_index;
 use meili_ingest_source::{
@@ -56,6 +57,9 @@ pub struct SourceActivities {
     /// Post `source.status_changed` to the control plane's Lab outbox
     /// (`LAB_EVENTS_ENABLED`).
     pub lab_events: bool,
+    /// The memory budget what is fetched is counted against. Shared with the worker's
+    /// steps through [`SourceActivities::with_memory`].
+    pub memory: MemoryPool,
 }
 
 impl SourceActivities {
@@ -71,7 +75,14 @@ impl SourceActivities {
             default_index: "documents".into(),
             control_plane_timeout: CONTROL_PLANE_TIMEOUT,
             lab_events: false,
+            memory: MemoryPool::new(crate::config::DEFAULT_MEMORY_BUDGET_BYTES),
         }
+    }
+
+    /// Draw from `memory`, the budget the worker's steps share.
+    pub fn with_memory(mut self, memory: MemoryPool) -> Self {
+        self.memory = memory;
+        self
     }
 
     /// Post each Lab source's status changes to the control plane's Lab outbox.

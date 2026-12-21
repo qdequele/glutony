@@ -479,9 +479,12 @@ impl StepActivities {
         let resolved = self
             .blob
             .with_guard_disclosure(input.tenant_id.is_none())
+            .with_memory(plugin_ctx.memory().clone())
             .resolve_input(input.input, &self.http)
             .await
             .map_err(|e| match e {
+                // No room on this worker right now (retryable), or cancelled.
+                BlobError::Memory(e) => e,
                 // A forbidden URL or object ref stays forbidden: retrying would only
                 // re-run the check.
                 BlobError::Blocked(_) => {
@@ -592,12 +595,16 @@ impl StepActivities {
         &self,
         input: FanOutActivityInput,
     ) -> Result<FanOutActivityOutput, PluginError> {
+        // Counted like a step's input, until the branches are written.
+        let memory = self.memory.lease(Arc::default());
         let hydrated = self
             .blob
+            .with_memory(memory.clone())
             .hydrate_output(input.upstream)
             .await
-            .map_err(|e| {
-                PluginError::Retryable(format!("failed to hydrate upstream output: {e}"))
+            .map_err(|e| match e {
+                BlobError::Memory(e) => e,
+                e => PluginError::Retryable(format!("failed to hydrate upstream output: {e}")),
             })?;
         let branches = match crate::dag::fan_out_branches(&input.path, hydrated, input.max_branches)
         {
@@ -2711,5 +2718,80 @@ mod tests {
             other => panic!("{other:?}"),
         }
         let _ = Boom(PluginError::Cancelled); // keep the helper type used
+    }
+
+    /// Records what its step held when it ran.
+    struct ReadsLease(Arc<std::sync::atomic::AtomicU64>);
+
+    #[async_trait::async_trait]
+    impl Plugin for ReadsLease {
+        fn manifest(&self) -> PluginManifest {
+            PluginManifest::new("reads_lease", "0")
+        }
+        async fn execute(
+            &self,
+            ctx: &PluginContext,
+            _input: PluginInput,
+            _config: serde_json::Value,
+        ) -> Result<PluginOutput, PluginError> {
+            self.0
+                .store(ctx.memory().held(), std::sync::atomic::Ordering::SeqCst);
+            Ok(PluginOutput::Empty)
+        }
+    }
+
+    #[tokio::test]
+    async fn what_a_step_loads_is_counted_in_the_worker_memory() {
+        let held = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let pool = MemoryPool::with_wait(10_000, Duration::from_millis(50));
+        let a = acts(vec![Arc::new(ReadsLease(Arc::clone(&held)))]).with_memory(pool.clone());
+        let upload = Blob::new(vec![7; 6000], "text/plain", None);
+        let staged = a
+            .blob
+            .stage_upload(Uuid::new_v4(), upload, 0)
+            .await
+            .unwrap();
+        let run = || async {
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let ctx = PluginContext::new(Uuid::new_v4(), "s", 1, tx, Arc::default())
+                .with_memory(pool.lease(Arc::default()));
+            a.run_step(&ctx, step_input("reads_lease", staged.clone()))
+                .await
+        };
+        // Another step holds half the budget.
+        let other = pool.lease(Arc::default());
+        other.grow(5_000).await.unwrap();
+        let err = run().await.expect_err("no room for the input");
+        assert!(err.is_retryable(), "{err}");
+        drop(other);
+        run().await.unwrap();
+        assert_eq!(held.load(std::sync::atomic::Ordering::SeqCst), 6000);
+        assert_eq!(pool.used(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_fan_out_counts_the_output_it_splits() {
+        let pool = MemoryPool::with_wait(10_000, Duration::from_millis(50));
+        let a = acts(vec![]).with_memory(pool.clone());
+        let docs = PluginOutput::Documents(vec![Document::with_id("a", "x".repeat(6000))]);
+        let upstream = a
+            .blob
+            .spill_output(Uuid::new_v4(), "extract", None, docs, 0)
+            .await
+            .unwrap();
+        let input = FanOutActivityInput {
+            job_id: Uuid::new_v4(),
+            step_id: "enrich".into(),
+            upstream,
+            path: "$.documents".into(),
+            max_branches: 100,
+        };
+        let other = pool.lease(Arc::default());
+        other.grow(5_000).await.unwrap();
+        let err = a.run_fan_out(input.clone()).await.expect_err("no room");
+        assert!(err.is_retryable(), "{err}");
+        drop(other);
+        assert_eq!(a.run_fan_out(input).await.unwrap().branches.len(), 1);
+        assert_eq!(pool.used(), 0);
     }
 }

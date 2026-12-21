@@ -32,6 +32,10 @@
 //! whatever it points at, and the content is read into the worker's memory. A guarded
 //! URL fetch also gives up on a server that stops sending ([`FETCH_READ_TIMEOUT`]).
 //!
+//! Everything read into memory is counted against a [`MemoryLease`]
+//! ([`BlobStore::with_memory`]) as it arrives, so the reads of a worker's concurrent
+//! steps stay within one budget together. Without one nothing is counted.
+//!
 //! Supported store URLs: `file://<dir>` (created when missing), `memory://`,
 //! `s3://bucket/prefix`, `gs://bucket/prefix`, `az://container/prefix`. Cloud stores
 //! are configured from the provider's environment variables (`AWS_*`, `GOOGLE_*`,
@@ -41,17 +45,25 @@
 
 use std::fmt;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use meili_ingest_plugin_sdk::{Blob, ContentRef, Document, PluginInput, PluginOutput};
+use futures::StreamExt as _;
+use futures::stream::BoxStream;
+use meili_ingest_plugin_sdk::limits::NODE_BYTES;
+use meili_ingest_plugin_sdk::{
+    Blob, ContentRef, Document, MemoryLease, PluginError, PluginInput, PluginOutput,
+};
 use object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey};
 use object_store::azure::MicrosoftAzureBuilder;
 use object_store::gcp::GoogleCloudStorageBuilder;
 use object_store::local::LocalFileSystem;
 use object_store::memory::InMemory;
 use object_store::path::Path;
-use object_store::{ObjectStore, ObjectStoreExt, ObjectStoreScheme, PutPayload};
+use object_store::{
+    GetResult, GetResultPayload, MultipartUpload, ObjectStore, ObjectStoreExt, ObjectStoreScheme,
+    PutPayload,
+};
 use url::Url;
 use uuid::Uuid;
 
@@ -116,6 +128,11 @@ pub enum BlobError {
     /// gets the same answer.
     #[error("rejected url: {0}")]
     Rejected(String),
+    /// The content did not fit in the memory the reader may use
+    /// ([`BlobStore::with_memory`]), or the wait for room was cancelled. Carries the
+    /// lease's own error: retryable when the memory stayed full.
+    #[error(transparent)]
+    Memory(#[from] PluginError),
 }
 
 /// Megabytes (MiB) a URL or object ref may weigh; larger ones fail the step.
@@ -526,6 +543,10 @@ pub struct BlobStore {
     object_refs: ObjectRefPolicy,
     /// Largest URL or object ref [`BlobStore::fetch_ref`] reads, in bytes.
     ref_max_bytes: u64,
+    /// What is read into memory is counted here ([`BlobStore::with_memory`]).
+    memory: MemoryLease,
+    /// Slowest download of a URL or object ref that is not given up, if any.
+    pace: Option<FetchPace>,
     /// The bucket this store lives in, refused to tenant object refs.
     own_bucket: Option<Bucket>,
     /// The directory of a `file://` store, whose emptied job folders are removed.
@@ -565,6 +586,8 @@ impl BlobStore {
                 fetch_guard: None,
                 object_refs: ObjectRefPolicy::default(),
                 ref_max_bytes: DEFAULT_REF_MAX_BYTES,
+                memory: MemoryLease::unlimited(),
+                pace: None,
                 own_bucket: None,
                 local_root: None,
             });
@@ -581,6 +604,8 @@ impl BlobStore {
                 fetch_guard: None,
                 object_refs: ObjectRefPolicy::default(),
                 ref_max_bytes: DEFAULT_REF_MAX_BYTES,
+                memory: MemoryLease::unlimited(),
+                pace: None,
                 own_bucket: None,
                 local_root: Some(std::path::PathBuf::from(dir)),
             });
@@ -620,6 +645,8 @@ impl BlobStore {
             fetch_guard: None,
             object_refs: ObjectRefPolicy::default(),
             ref_max_bytes: DEFAULT_REF_MAX_BYTES,
+            memory: MemoryLease::unlimited(),
+            pace: None,
             own_bucket,
             local_root: None,
         })
@@ -658,6 +685,26 @@ impl BlobStore {
     pub fn with_ref_max_bytes(mut self, max_bytes: u64) -> Self {
         self.ref_max_bytes = max_bytes;
         self
+    }
+
+    /// This store, counting everything it reads into memory (refs, staged objects,
+    /// spilled outputs) against `memory`: before each piece is kept, so a slow download
+    /// holds only what it has read. Nothing is given back until the lease is dropped,
+    /// except what a read needed only while it ran. A read that finds no room waits,
+    /// then fails with [`BlobError::Memory`]. Cheap: a clone sharing the same store.
+    pub fn with_memory(&self, memory: MemoryLease) -> Self {
+        Self {
+            memory,
+            ..self.clone()
+        }
+    }
+
+    /// This store, giving up a URL or object ref that downloads slower than `pace`.
+    pub fn with_fetch_pace(&self, pace: FetchPace) -> Self {
+        Self {
+            pace: Some(pace),
+            ..self.clone()
+        }
     }
 
     /// The policy tenant object refs are read under.
@@ -700,6 +747,8 @@ impl BlobStore {
             fetch_guard: None,
             object_refs: ObjectRefPolicy::default(),
             ref_max_bytes: DEFAULT_REF_MAX_BYTES,
+            memory: MemoryLease::unlimited(),
+            pace: None,
             own_bucket: None,
             local_root: None,
         }
@@ -747,7 +796,7 @@ impl BlobStore {
     pub async fn get(&self, key: &str) -> Result<Bytes, BlobError> {
         let path = self.full_path(key);
         let result = self.store.get(&path).await.map_err(BlobError::from_store)?;
-        result.bytes().await.map_err(BlobError::from_store)
+        read_object(result, &self.memory).await.map(Bytes::from)
     }
 
     /// Delete the object at `key`.
@@ -817,6 +866,100 @@ impl BlobStore {
         http: &reqwest::Client,
     ) -> Result<Blob, BlobError> {
         match r {
+            ContentRef::Staged {
+                uri,
+                mime,
+                filename,
+                origin,
+                charset,
+            } => {
+                let data = self.get(uri).await?;
+                let name = filename
+                    .clone()
+                    .or_else(|| last_segment(uri).map(str::to_owned));
+                let mime = mime
+                    .clone()
+                    .or_else(|| name.as_deref().and_then(guess_mime))
+                    .unwrap_or_else(|| OCTET_STREAM.to_owned());
+                // Not capped: the gateway accepted it under its own upload limit.
+                Ok(Blob::new(Vec::from(data), mime, name)
+                    .with_origin(origin.clone())
+                    .with_charset(charset.clone()))
+            }
+            remote => {
+                let mut opened = self.open_remote(remote, http).await?;
+                // Reserved once when the length is known (and within the cap), so the
+                // body is not copied again and again as the buffer grows. Only what
+                // was read is counted: the rest of the buffer is untouched pages.
+                let size = opened.size.unwrap_or(0) as usize;
+                let mut data = LeasedBuf::with_capacity(&self.memory, size);
+                while let Some(chunk) = opened.body.next().await? {
+                    data.extend(&chunk, self.ref_max_bytes).await?;
+                }
+                Ok(Blob::new(data.into_vec(), opened.mime, opened.filename)
+                    .with_origin(Some(opened.origin))
+                    .with_charset(opened.charset))
+            }
+        }
+    }
+
+    /// Copy a URL or object ref to `key` in this store, a part of [`SPOOL_PART`] bytes
+    /// in memory at a time, and return the staged reference to it. Same rules as
+    /// [`BlobStore::fetch_ref`]: guard, object ref policy, size cap, MIME, filename and
+    /// origin. The object appears only once complete; whatever stops the copy (an
+    /// error, the future being dropped) discards what was uploaded.
+    pub async fn spool_ref(
+        &self,
+        r: &ContentRef,
+        http: &reqwest::Client,
+        key: &str,
+    ) -> Result<ContentRef, BlobError> {
+        let mut opened = self.open_remote(r, http).await?;
+        let mut part = LeasedBuf::with_capacity(&self.memory, SPOOL_PART);
+        let mut upload: Option<Upload> = None;
+        while let Some(mut chunk) = opened.body.next().await? {
+            while !chunk.is_empty() {
+                let room = SPOOL_PART - part.data.len();
+                let piece = chunk.split_to(room.min(chunk.len()));
+                part.extend(&piece, SPOOL_PART as u64).await?;
+                if part.data.len() == SPOOL_PART {
+                    let upload = match &mut upload {
+                        Some(upload) => upload,
+                        none => none.insert(Upload::start(self, key).await?),
+                    };
+                    upload.put_part(part.take()).await?;
+                    part.release_taken();
+                }
+            }
+        }
+        match upload {
+            // Smaller than one part: written in one go.
+            None => self.put(key, Bytes::from(part.take())).await?,
+            Some(mut upload) => {
+                if !part.data.is_empty() {
+                    upload.put_part(part.take()).await?;
+                }
+                upload.complete().await?;
+            }
+        }
+        part.release_taken();
+        Ok(ContentRef::Staged {
+            uri: key.to_owned(),
+            mime: Some(opened.mime),
+            filename: opened.filename,
+            origin: Some(opened.origin),
+            charset: opened.charset,
+        })
+    }
+
+    /// Request a URL or object ref and stop before its body: everything the two ways
+    /// of reading one ([`BlobStore::fetch_ref`], [`BlobStore::spool_ref`]) share.
+    async fn open_remote(
+        &self,
+        r: &ContentRef,
+        http: &reqwest::Client,
+    ) -> Result<Remote, BlobError> {
+        match r {
             ContentRef::Url {
                 url,
                 mime,
@@ -862,7 +1005,16 @@ impl BlobStore {
                 let header_mime = content_type.and_then(strip_mime_params);
                 // Kept apart from the MIME, which routing compares as a bare essence.
                 let charset = content_type.and_then(mime_charset);
-                let data = read_capped_response(response, self.ref_max_bytes, url).await?;
+                let what = format!("GET {url}");
+                let size = response.content_length();
+                let reading = what.clone();
+                let stream = response
+                    .bytes_stream()
+                    .map(move |chunk| {
+                        chunk.map_err(|e| BlobError::Http(format!("{reading}: reading body: {e}")))
+                    })
+                    .boxed();
+                let body = Body::new(stream, what, size, self.ref_max_bytes, self.pace)?;
                 let name = filename
                     .clone()
                     .or_else(|| last_segment(parsed.path()).map(str::to_owned));
@@ -871,9 +1023,14 @@ impl BlobStore {
                     .or(header_mime)
                     .or_else(|| name.as_deref().and_then(guess_mime))
                     .unwrap_or_else(|| OCTET_STREAM.to_owned());
-                Ok(Blob::new(data, mime, name)
-                    .with_origin(Some(url_origin(&parsed)))
-                    .with_charset(charset))
+                Ok(Remote {
+                    body,
+                    size,
+                    mime,
+                    filename: name,
+                    origin: url_origin(&parsed),
+                    charset,
+                })
             }
             ContentRef::S3 {
                 uri,
@@ -889,7 +1046,7 @@ impl BlobStore {
                 )
                 .await?;
                 let result = store.get(&path).await.map_err(BlobError::from_store)?;
-                let data = read_capped_object(result, self.ref_max_bytes, uri).await?;
+                let (body, size) = object_body(result, self.ref_max_bytes, self.pace, uri)?;
                 let name = filename
                     .clone()
                     .or_else(|| last_segment(path.as_ref()).map(str::to_owned));
@@ -897,28 +1054,18 @@ impl BlobStore {
                     .clone()
                     .or_else(|| name.as_deref().and_then(guess_mime))
                     .unwrap_or_else(|| OCTET_STREAM.to_owned());
-                Ok(Blob::new(data, mime, name).with_origin(Some(uri.clone())))
+                Ok(Remote {
+                    body,
+                    size: Some(size),
+                    mime,
+                    filename: name,
+                    origin: uri.clone(),
+                    charset: None,
+                })
             }
-            ContentRef::Staged {
-                uri,
-                mime,
-                filename,
-                origin,
-                charset,
-            } => {
-                let data = self.get(uri).await?;
-                let name = filename
-                    .clone()
-                    .or_else(|| last_segment(uri).map(str::to_owned));
-                let mime = mime
-                    .clone()
-                    .or_else(|| name.as_deref().and_then(guess_mime))
-                    .unwrap_or_else(|| OCTET_STREAM.to_owned());
-                // Not capped: the gateway accepted it under its own upload limit.
-                Ok(Blob::new(Vec::from(data), mime, name)
-                    .with_origin(origin.clone())
-                    .with_charset(charset.clone()))
-            }
+            ContentRef::Staged { uri, .. } => Err(BlobError::Unsupported(format!(
+                "{uri:?} is already in the blob store"
+            ))),
         }
     }
 
@@ -1072,7 +1219,18 @@ impl BlobStore {
                 ..
             }) if mime == SPILLED_OUTPUT_MIME && is_spill_key(&uri) => {
                 let bytes = self.get(&uri).await?;
+                let mut raw = bytes.len() as u64;
+                // The values are built next to the JSON they are read from.
+                self.memory.grow(decoded_json_size(&bytes)).await?;
+                if bytes.starts_with(br#"{"type":"bytes""#) {
+                    // Binary content is base64: decoded next to its text.
+                    let decoded = raw / 4 * 3;
+                    self.memory.grow(decoded).await?;
+                    raw += decoded;
+                }
                 let inner: PluginOutput = serde_json::from_slice(&bytes)?;
+                drop(bytes);
+                self.memory.shrink(raw);
                 Box::pin(self.hydrate_output(inner)).await
             }
             PluginOutput::Many(outputs) => {
@@ -1269,48 +1427,278 @@ fn over_cap(what: &str, size: Option<u64>, max_bytes: u64) -> BlobError {
     ))
 }
 
-/// Read the body of a URL fetch, refusing more than `max_bytes`: up front when the
-/// server announces a larger `Content-Length`, and while streaming in any case, since a
-/// chunked response announces nothing and a length can lie.
-async fn read_capped_response(
-    mut response: reqwest::Response,
-    max_bytes: u64,
-    url: &str,
-) -> Result<Vec<u8>, BlobError> {
-    let what = format!("GET {url}");
-    let announced = response.content_length();
-    if announced.is_some_and(|len| len > max_bytes) {
-        return Err(over_cap(&what, announced, max_bytes));
-    }
-    // Reserved once when the length is known (and within the cap), so the body is not
-    // copied again and again as the buffer grows.
-    let mut body = Vec::with_capacity(announced.unwrap_or(0) as usize);
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|e| BlobError::Http(format!("{what}: reading body: {e}")))?
-    {
-        if body.len() as u64 + chunk.len() as u64 > max_bytes {
-            return Err(over_cap(&what, None, max_bytes));
-        }
-        body.extend_from_slice(&chunk);
-    }
-    Ok(body)
+/// Slowest download of a URL or object ref that is not given up: at least `min_bytes`
+/// in every `window` spent waiting for the server. Time spent waiting for memory or
+/// for the store does not count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FetchPace {
+    /// Bytes each window has to bring.
+    pub min_bytes: u64,
+    /// Length of a window.
+    pub window: Duration,
 }
 
-/// Read an object, refusing one larger than `max_bytes` before any of it is read: the
-/// store reports the size with the response headers, ahead of the body.
-async fn read_capped_object(
-    result: object_store::GetResult,
+/// A URL or object ref whose body is about to be read.
+struct Remote {
+    body: Body,
+    /// Size of the body, when the server announced one. Within the cap.
+    size: Option<u64>,
+    mime: String,
+    filename: Option<String>,
+    origin: String,
+    charset: Option<String>,
+}
+
+/// The body of a URL or object ref as it downloads, held to the size cap and to the
+/// [`FetchPace`].
+struct Body {
+    stream: BoxStream<'static, Result<Bytes, BlobError>>,
+    /// What is read, for the errors.
+    what: String,
     max_bytes: u64,
-    uri: &str,
-) -> Result<Vec<u8>, BlobError> {
-    let size = result.meta.size;
-    if size > max_bytes {
-        return Err(over_cap(uri, Some(size), max_bytes));
+    read: u64,
+    pace: Option<FetchPace>,
+    /// Time waited for the server, and bytes it sent, in the current window.
+    waited: Duration,
+    received: u64,
+}
+
+impl Body {
+    /// Refuses more than `max_bytes`: here when the server announces a larger `size`,
+    /// and while streaming in any case, since a chunked response announces nothing and
+    /// a length can lie.
+    fn new(
+        stream: BoxStream<'static, Result<Bytes, BlobError>>,
+        what: String,
+        size: Option<u64>,
+        max_bytes: u64,
+        pace: Option<FetchPace>,
+    ) -> Result<Self, BlobError> {
+        if size.is_some_and(|len| len > max_bytes) {
+            return Err(over_cap(&what, size, max_bytes));
+        }
+        Ok(Self {
+            stream,
+            what,
+            max_bytes,
+            read: 0,
+            pace,
+            waited: Duration::ZERO,
+            received: 0,
+        })
     }
-    let data = result.bytes().await.map_err(BlobError::from_store)?;
-    Ok(Vec::from(data))
+
+    async fn next(&mut self) -> Result<Option<Bytes>, BlobError> {
+        let asked = Instant::now();
+        let Some(chunk) = self.stream.next().await.transpose()? else {
+            return Ok(None);
+        };
+        let len = chunk.len() as u64;
+        self.read += len;
+        if self.read > self.max_bytes {
+            return Err(over_cap(&self.what, None, self.max_bytes));
+        }
+        if let Some(pace) = self.pace {
+            self.waited += asked.elapsed();
+            self.received += len;
+            if self.waited >= pace.window {
+                if self.received < pace.min_bytes {
+                    return Err(BlobError::Http(format!(
+                        "{}: too slow, {} bytes received in {} s (at least {} are needed)",
+                        self.what,
+                        self.received,
+                        self.waited.as_secs(),
+                        pace.min_bytes
+                    )));
+                }
+                self.waited = Duration::ZERO;
+                self.received = 0;
+            }
+        }
+        Ok(Some(chunk))
+    }
+}
+
+/// The body of a tenant's object and its size, refused when larger than `max_bytes`
+/// before any of it is read: the store reports the size with the response headers.
+fn object_body(
+    result: GetResult,
+    max_bytes: u64,
+    pace: Option<FetchPace>,
+    uri: &str,
+) -> Result<(Body, u64), BlobError> {
+    let size = result.meta.size;
+    let stream = result
+        .into_stream()
+        .map(|chunk| chunk.map_err(BlobError::from_store))
+        .boxed();
+    let body = Body::new(stream, uri.to_owned(), Some(size), max_bytes, pace)?;
+    Ok((body, size))
+}
+
+/// Read an object of this store into memory. Not capped: the gateway or a worker wrote
+/// it.
+async fn read_object(result: GetResult, memory: &MemoryLease) -> Result<Vec<u8>, BlobError> {
+    let size = result.range.end - result.range.start;
+    if matches!(result.payload, GetResultPayload::File(..)) {
+        // A local file is read in one go, not the 8 KiB at a time its stream reads.
+        memory.grow(size).await?;
+        let data = result.bytes().await.map_err(BlobError::from_store)?;
+        return Ok(Vec::from(data));
+    }
+    let mut data = LeasedBuf::with_capacity(memory, size as usize);
+    let mut stream = result.into_stream();
+    while let Some(chunk) = stream.next().await {
+        data.extend(&chunk.map_err(BlobError::from_store)?, size)
+            .await?;
+    }
+    Ok(data.into_vec())
+}
+
+/// Smallest buffer [`LeasedBuf`] allocates when it does not know the final size.
+const MIN_BUFFER: usize = 64 * 1024;
+
+/// A growing buffer whose memory is taken from a [`MemoryLease`] before it is used.
+struct LeasedBuf {
+    data: Vec<u8>,
+    memory: MemoryLease,
+    /// Bytes of `memory` this buffer holds: what was written into a buffer reserved up
+    /// front, the whole buffer when it was grown.
+    charged: u64,
+}
+
+impl LeasedBuf {
+    /// `capacity` is reserved but not counted: it costs no memory until written to.
+    fn with_capacity(memory: &MemoryLease, capacity: usize) -> Self {
+        Self {
+            data: Vec::with_capacity(capacity),
+            memory: memory.clone(),
+            charged: 0,
+        }
+    }
+
+    /// Append `chunk`. The buffer doubles when full, up to `expected_max` bytes; while
+    /// its content is copied over, both the old and the new buffer are counted.
+    async fn extend(&mut self, chunk: &[u8], expected_max: u64) -> Result<(), PluginError> {
+        let needed = self.data.len() + chunk.len();
+        if needed > self.data.capacity() {
+            let most = usize::try_from(expected_max).unwrap_or(usize::MAX);
+            let capacity = (self.data.capacity().saturating_mul(2))
+                .max(MIN_BUFFER)
+                .min(most)
+                .max(needed);
+            self.memory.grow(capacity as u64).await?;
+            let mut grown = Vec::with_capacity(capacity);
+            grown.extend_from_slice(&self.data);
+            self.data = grown;
+            self.memory.shrink(self.charged);
+            self.charged = capacity as u64;
+        } else if needed as u64 > self.charged {
+            self.memory.grow(needed as u64 - self.charged).await?;
+            self.charged = needed as u64;
+        }
+        self.data.extend_from_slice(chunk);
+        Ok(())
+    }
+
+    /// The content, still counted by the lease (without the unused end of a buffer
+    /// that was grown).
+    fn into_vec(mut self) -> Vec<u8> {
+        self.data.shrink_to_fit();
+        let kept = self.data.len() as u64;
+        self.memory.shrink(self.charged.saturating_sub(kept));
+        self.data
+    }
+
+    /// Hand the content over and start again empty. It stays counted until
+    /// [`LeasedBuf::release_taken`].
+    fn take(&mut self) -> Vec<u8> {
+        let empty = Vec::with_capacity(self.data.capacity());
+        std::mem::replace(&mut self.data, empty)
+    }
+
+    /// What [`LeasedBuf::take`] returned is gone.
+    fn release_taken(&mut self) {
+        self.memory.shrink(self.charged);
+        self.charged = 0;
+    }
+}
+
+/// Size of the parts [`BlobStore::spool_ref`] uploads: above the 5 MiB minimum of S3,
+/// and all equal but the last, as R2 wants them.
+const SPOOL_PART: usize = 8 * 1024 * 1024;
+
+/// A multipart upload, aborted unless it completes: a store keeps (and bills) the parts
+/// of an abandoned one.
+struct Upload(Option<Box<dyn MultipartUpload>>);
+
+impl Upload {
+    async fn start(store: &BlobStore, key: &str) -> Result<Self, BlobError> {
+        let upload = store
+            .store
+            .put_multipart(&store.full_path(key))
+            .await
+            .map_err(BlobError::from_store)?;
+        Ok(Self(Some(upload)))
+    }
+
+    async fn put_part(&mut self, part: Vec<u8>) -> Result<(), BlobError> {
+        if let Some(upload) = &mut self.0 {
+            upload
+                .put_part(PutPayload::from(part))
+                .await
+                .map_err(BlobError::from_store)?;
+        }
+        Ok(())
+    }
+
+    async fn complete(mut self) -> Result<(), BlobError> {
+        if let Some(upload) = &mut self.0 {
+            upload.complete().await.map_err(BlobError::from_store)?;
+        }
+        self.0 = None;
+        Ok(())
+    }
+}
+
+impl Drop for Upload {
+    fn drop(&mut self) {
+        if let Some(mut upload) = self.0.take()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            runtime.spawn(async move {
+                if let Err(e) = upload.abort().await {
+                    tracing::warn!(error = %e, "could not abort an abandoned upload");
+                }
+            });
+        }
+    }
+}
+
+/// Estimated memory of the values `json` decodes to, without decoding it: its text,
+/// plus a node for every value and a `String` for every key, which a list of small
+/// numbers or empty objects is mostly made of.
+fn decoded_json_size(json: &[u8]) -> u64 {
+    let (mut values, mut keys) = (1u64, 0u64);
+    let (mut in_string, mut escaped) = (false, false);
+    for byte in json {
+        if in_string {
+            match byte {
+                _ if escaped => escaped = false,
+                b'\\' => escaped = true,
+                b'"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b',' | b'[' | b'{' => values += 1,
+            b':' => keys += 1,
+            _ => {}
+        }
+    }
+    json.len() as u64 + values * NODE_BYTES + keys * std::mem::size_of::<String>() as u64
 }
 
 /// Longest filename extension kept in a staged upload's key.
@@ -1375,7 +1763,7 @@ mod tests {
     }
 
     use super::*;
-    use meili_ingest_plugin_sdk::Document;
+    use meili_ingest_plugin_sdk::{Document, MemoryPool};
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -1674,20 +2062,20 @@ mod tests {
             .put(&location, PutPayload::from(vec![7u8; 2000]))
             .await
             .unwrap();
-        let err = read_capped_object(
+        let err = object_body(
             store.get(&location).await.unwrap(),
             1999,
+            None,
             "s3://exports/big.bin",
         )
-        .await
-        .map(|data| data.len())
+        .map(|(_, size)| size)
         .expect_err("over the cap");
         assert!(matches!(err, BlobError::Rejected(_)), "{err:?}");
         assert!(err.to_string().contains("s3://exports/big.bin"), "{err}");
-        let data = read_capped_object(store.get(&location).await.unwrap(), 2000, "s3://x/y")
-            .await
-            .unwrap();
-        assert_eq!(data, vec![7u8; 2000]);
+        let result = store.get(&location).await.unwrap();
+        let (mut body, size) = object_body(result, 2000, None, "s3://x/y").unwrap();
+        assert_eq!(size, 2000);
+        assert_eq!(body.next().await.unwrap().unwrap(), vec![7u8; 2000]);
     }
 
     #[tokio::test]
@@ -1704,6 +2092,243 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resolved, PluginInput::Bytes(blob));
+    }
+
+    /// Wait until `done`, or fail.
+    async fn eventually(what: &str, done: impl Fn() -> bool) {
+        for _ in 0..500 {
+            if done() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("never happened: {what}");
+    }
+
+    fn pool(capacity: u64) -> MemoryPool {
+        MemoryPool::with_wait(capacity, Duration::from_millis(100))
+    }
+
+    #[tokio::test]
+    async fn a_slow_download_holds_only_what_it_has_read() {
+        // 100 MB announced, 1,000 bytes sent, then silence.
+        let mut response = b"HTTP/1.1 200 OK\r\ncontent-length: 100000000\r\n\r\n".to_vec();
+        response.extend_from_slice(&[b'x'; 1000]);
+        let base = raw_server(response).await;
+        let pool = pool(1 << 30);
+        let store = guarded(&base).with_memory(pool.lease(Arc::default()));
+        let fetch = tokio::spawn(async move {
+            let http = reqwest::Client::new();
+            store
+                .fetch_ref(&url_ref(format!("{base}/slow")), &http)
+                .await
+                .map(|b| b.data.len())
+        });
+        eventually("the first bytes are counted", || pool.used() > 0).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(pool.used(), 1000);
+        fetch.abort();
+        let _ = fetch.await;
+        assert_eq!(pool.used(), 0, "given back with the lease");
+    }
+
+    #[tokio::test]
+    async fn reads_that_do_not_fit_in_memory_are_retryable() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![7u8; 6000]))
+            .mount(&server)
+            .await;
+        let http = reqwest::Client::new();
+        let base = BlobStore::memory();
+        base.put("jobs/x/input/upload.bin", Bytes::from(vec![7u8; 6000]))
+            .await
+            .unwrap();
+        let docs = PluginOutput::Documents(docs(100));
+        let spilled = base
+            .spill_output(Uuid::new_v4(), "s", None, docs.clone(), 0)
+            .await
+            .unwrap();
+        let staged = ContentRef::Staged {
+            uri: "jobs/x/input/upload.bin".into(),
+            mime: None,
+            filename: None,
+            origin: None,
+            charset: None,
+        };
+        let inputs = [
+            PluginInput::Ref(url_ref(server.uri())),
+            PluginInput::Ref(staged),
+            PluginInput::from(spilled),
+        ];
+        for input in inputs {
+            let pool = pool(10_000);
+            let neighbour = pool.lease(Arc::default());
+            neighbour.grow(5_000).await.unwrap();
+            let step = pool.lease(Arc::default());
+            let store = base.with_memory(step.clone());
+            let err = store
+                .resolve_input(input.clone(), &http)
+                .await
+                .expect_err("no room");
+            assert!(
+                matches!(&err, BlobError::Memory(e) if e.is_retryable()),
+                "{err:?}"
+            );
+            // With the neighbour gone it is read, and stays counted while it is used.
+            drop(neighbour);
+            drop(store);
+            drop(step);
+            let step = pool.lease(Arc::default());
+            let store = base.with_memory(step.clone());
+            store.resolve_input(input, &http).await.unwrap();
+            assert!(step.held() >= 6000, "{}", step.held());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_file_store_counts_what_it_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BlobStore::from_url(&format!("file://{}", dir.path().display())).unwrap();
+        store.put("a", Bytes::from(vec![1u8; 5000])).await.unwrap();
+        let lease = pool(1 << 20).lease(Arc::default());
+        let read = store.with_memory(lease.clone()).get("a").await.unwrap();
+        assert_eq!((read.len(), lease.held()), (5000, 5000));
+    }
+
+    #[tokio::test]
+    async fn a_growing_buffer_counts_the_copy_it_makes() {
+        let pool = pool(1 << 30);
+        let lease = pool.lease(Arc::default());
+        let mut buf = LeasedBuf::with_capacity(&lease, 0);
+        buf.extend(&[1; MIN_BUFFER], u64::MAX).await.unwrap();
+        assert_eq!(lease.held(), MIN_BUFFER as u64);
+        // Room for the doubled buffer alone is not enough: both exist during the copy.
+        let neighbour = pool.lease(Arc::default());
+        let left = pool.capacity() - pool.used();
+        neighbour
+            .grow(left - 2 * MIN_BUFFER as u64 + 1)
+            .await
+            .unwrap();
+        assert!(buf.extend(&[1], u64::MAX).await.is_err());
+        neighbour.shrink(1);
+        buf.extend(&[1], u64::MAX).await.unwrap();
+        assert_eq!(lease.held(), 2 * MIN_BUFFER as u64);
+        assert_eq!(buf.into_vec().len(), MIN_BUFFER + 1);
+        assert_eq!(lease.held(), MIN_BUFFER as u64 + 1);
+    }
+
+    #[test]
+    fn the_estimate_of_decoded_json_covers_small_values() {
+        use meili_ingest_plugin_sdk::limits::decoded_size;
+        for value in [
+            serde_json::json!(vec![1; 1000]),
+            serde_json::json!(vec![serde_json::json!({"a": {}, "b": [[], "x\"y,z"]}); 100]),
+            serde_json::json!("plain"),
+        ] {
+            let json = serde_json::to_vec(&value).unwrap();
+            let estimate = decoded_json_size(&json);
+            let actual = decoded_size(&value);
+            assert!(estimate >= actual, "{estimate} < {actual}");
+            assert!(estimate <= 3 * actual, "{estimate} vs {actual}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_download_below_the_pace_is_given_up() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let head = b"HTTP/1.1 200 OK\r\ncontent-length: 1000000\r\n\r\n";
+                    let _ = socket.write_all(head).await;
+                    // Never silent for long, so the read timeout does not see it.
+                    while socket.write_all(b"x").await.is_ok() {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                });
+            }
+        });
+        let store = guarded(&base).with_fetch_pace(FetchPace {
+            min_bytes: 10_000,
+            window: Duration::from_millis(300),
+        });
+        let http = reqwest::Client::new();
+        let r = url_ref(format!("{base}/slow"));
+        let fetch = store.fetch_ref(&r, &http);
+        let err = tokio::time::timeout(Duration::from_secs(10), fetch)
+            .await
+            .expect("given up")
+            .expect_err("too slow");
+        assert!(
+            matches!(&err, BlobError::Http(m) if m.contains("too slow")),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn spooling_copies_a_ref_through_one_part_of_memory() {
+        // Three parts, the last one short.
+        let len = 2 * SPOOL_PART + 1234;
+        let content: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(content.clone(), "application/zip"),
+            )
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        for base in [
+            BlobStore::memory(),
+            BlobStore::from_url(&format!("file://{}", dir.path().display())).unwrap(),
+        ] {
+            // Room for one part next to another step, which keeps the pool from
+            // admitting whatever is asked.
+            let pool = pool(SPOOL_PART as u64 + 1);
+            let other = pool.lease(Arc::default());
+            other.grow(1).await.unwrap();
+            let lease = pool.lease(Arc::default());
+            let http = reqwest::Client::new();
+            let staged = base
+                .with_memory(lease.clone())
+                .spool_ref(
+                    &url_ref(format!("{}/a/q3.zip?sig=1", server.uri())),
+                    &http,
+                    "jobs/j/input/archive",
+                )
+                .await
+                .unwrap();
+            assert_eq!(lease.held(), 0);
+            let blob = base.fetch_ref(&staged, &http).await.unwrap();
+            assert!(blob.data == content, "{} bytes", blob.data.len());
+            assert_eq!(blob.mime, "application/zip");
+            assert_eq!(blob.filename.as_deref(), Some("q3.zip"));
+            assert_eq!(
+                blob.origin,
+                Some(format!("{}/a/q3.zip", server.uri())),
+                "without the query string"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn spooling_a_ref_over_the_size_cap_leaves_no_object() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![7u8; 2000]))
+            .mount(&server)
+            .await;
+        let store = BlobStore::memory().with_ref_max_bytes(1999);
+        let http = reqwest::Client::new();
+        let err = store
+            .spool_ref(&url_ref(server.uri()), &http, "k")
+            .await
+            .expect_err("over the cap");
+        assert!(matches!(err, BlobError::Rejected(_)), "{err:?}");
+        assert!(matches!(store.get("k").await, Err(BlobError::NotFound(_))));
     }
 
     #[test]
