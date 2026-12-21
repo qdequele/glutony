@@ -38,6 +38,9 @@
 //!    holds all of them (a pipeline that fans the indexer out with `prune` is rejected);
 //! 6. return [`PluginOutput::Indexed`] with the [`IndexReport`].
 //!
+//! Redirects are never followed: the host was checked against the connection policy, the
+//! address it redirects to was not. A 3xx answer is [`PluginError::NonRetryable`].
+//!
 //! Network failures, timeouts and 5xx responses are [`PluginError::Retryable`];
 //! authentication problems (401/403, `auth` error type) and invalid requests are
 //! [`PluginError::NonRetryable`].
@@ -51,19 +54,29 @@
 //! enqueue time); from the first one it cannot confirm, every batch is sent again, so
 //! the additions keep their order. Checkpoints are best effort: without one, the
 //! retry sends everything, which `addOrReplace` makes harmless.
+//!
+//! [`ActivityContext::set_documents_written`] is kept up to date with the documents
+//! Meilisearch accepted, over every attempt, less those of a batch it is known to have
+//! failed: a step that fails or gives up waiting did write the rest.
 
-use std::collections::{HashMap, HashSet};
+mod http;
+
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
 use meili_ingest_plugin_sdk::IndexerConfig;
 use meili_ingest_plugin_sdk::prelude::*;
-use meilisearch_sdk::client::Client;
 use meilisearch_sdk::documents::DocumentDeletionQuery;
 use meilisearch_sdk::errors::{Error as MeiliError, ErrorCode, ErrorType, MeilisearchError};
 use meilisearch_sdk::task_info::TaskInfo;
 use meilisearch_sdk::tasks::Task;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use crate::http::TenantHttpClient;
+
+type Client = meilisearch_sdk::client::Client<TenantHttpClient>;
+type Index = meilisearch_sdk::indexes::Index<TenantHttpClient>;
 
 /// Plugin name referenced by `steps[].plugin`. Equals [`INDEXER_PLUGIN`].
 pub const NAME: &str = INDEXER_PLUGIN;
@@ -79,6 +92,15 @@ const WAIT_SLICE: Duration = Duration::from_secs(10);
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 #[cfg(test)]
 const WAIT_SLICE: Duration = Duration::from_millis(100);
+/// Once a batch failed, how long to spend learning how the ones after it ended. They
+/// are already queued and usually fail or finish right behind it.
+#[cfg(not(test))]
+const SETTLE_TIMEOUT: Duration = Duration::from_secs(30);
+#[cfg(test)]
+const SETTLE_TIMEOUT: Duration = Duration::from_millis(500);
+/// Most characters of a message from Meilisearch repeated in an error. The host is the
+/// tenant's, and Meilisearch itself quotes a whole filter back.
+const MAX_REMOTE_MESSAGE_CHARS: usize = 1000;
 /// Default time to wait for one task before giving up (retryable), when neither the
 /// step's `task_timeout_secs` nor the worker's [`TASK_TIMEOUT_ENV`] says otherwise.
 const DEFAULT_TASK_TIMEOUT: Duration = Duration::from_secs(120);
@@ -251,13 +273,24 @@ fn is_index_not_found(err: &MeiliError) -> bool {
     }
 }
 
+/// `message`, written by the remote host, cut to [`MAX_REMOTE_MESSAGE_CHARS`].
+fn clip(message: impl std::fmt::Display) -> String {
+    let mut message = message.to_string();
+    if let Some((end, _)) = message.char_indices().nth(MAX_REMOTE_MESSAGE_CHARS) {
+        message.truncate(end);
+        message.push_str("... (cut)");
+    }
+    message
+}
+
 /// Map an SDK error onto the plugin error semantics (retryable vs not).
 fn map_error(err: MeiliError, what: &str) -> PluginError {
     match err {
         MeiliError::Meilisearch(e) => {
             let msg = format!(
                 "{NAME}: {what}: Meilisearch returned [{:?}] {}",
-                e.error_code, e.error_message
+                e.error_code,
+                clip(&e.error_message)
             );
             match e.error_type {
                 ErrorType::Auth => PluginError::NonRetryable(format!(
@@ -266,6 +299,13 @@ fn map_error(err: MeiliError, what: &str) -> PluginError {
                 ErrorType::Internal => PluginError::Retryable(msg),
                 _ => PluginError::NonRetryable(msg),
             }
+        }
+        MeiliError::MeilisearchCommunication(c) if (300..400).contains(&c.status_code) => {
+            PluginError::NonRetryable(format!(
+                "{NAME}: {what}: the Meilisearch host answered with a redirect (HTTP {}), \
+                 which is not followed. Set the host to the address Meilisearch answers on",
+                c.status_code
+            ))
         }
         MeiliError::MeilisearchCommunication(c) => {
             let msg = format!(
@@ -279,6 +319,9 @@ fn map_error(err: MeiliError, what: &str) -> PluginError {
                 _ => PluginError::NonRetryable(msg),
             }
         }
+        MeiliError::HttpError(e) if e.is_timeout() => PluginError::Retryable(format!(
+            "{NAME}: {what}: Meilisearch did not answer in time: {e}"
+        )),
         MeiliError::HttpError(e) => PluginError::Retryable(format!(
             "{NAME}: {what}: network error talking to Meilisearch: {e}"
         )),
@@ -289,9 +332,10 @@ fn map_error(err: MeiliError, what: &str) -> PluginError {
             "{NAME}: {what}: the api_key cannot be sent as an HTTP header (invalid characters)"
         )),
         MeiliError::ParseError(e) => PluginError::NonRetryable(format!(
-            "{NAME}: {what}: unexpected response body from Meilisearch: {e}"
+            "{NAME}: {what}: unexpected response body from Meilisearch: {}",
+            clip(e)
         )),
-        other => PluginError::NonRetryable(format!("{NAME}: {what}: {other}")),
+        other => PluginError::NonRetryable(format!("{NAME}: {what}: {}", clip(other))),
     }
 }
 
@@ -520,7 +564,7 @@ fn with_prune_hint(err: PluginError, primary_key: &str) -> PluginError {
 async fn prune(
     client: &Client,
     ctx: &ActivityContext,
-    index: &meilisearch_sdk::indexes::Index,
+    index: &Index,
     payloads: &[Value],
     primary_key: &str,
     timeout: Duration,
@@ -582,6 +626,10 @@ struct Checkpoint {
     documents: String,
     /// The batches enqueued so far, a prefix of the batch plan.
     batches: Vec<EnqueuedBatch>,
+    /// How many leading documents some attempt had accepted. Unlike `batches`, it is
+    /// kept when a retry sends them again.
+    #[serde(default)]
+    accepted: usize,
 }
 
 /// One enqueued batch: the documents it covers and the task Meilisearch gave it.
@@ -611,18 +659,65 @@ fn unix_ms(nanos: i128) -> i64 {
 }
 
 impl Checkpoint {
-    /// The previous attempt's checkpoint, when it is this plugin's and describes the
-    /// same destination and documents.
-    fn matching(previous: Option<&Value>, destination: &str, documents: &str) -> Option<Self> {
+    /// The previous attempt's checkpoint, when it is this plugin's.
+    fn read(previous: Option<&Value>) -> Option<Self> {
         let cp: Self = serde_json::from_value(previous?.clone()).ok()?;
-        (cp.meili_indexer == CHECKPOINT_VERSION
-            && cp.destination == destination
-            && cp.documents == documents)
-            .then_some(cp)
+        (cp.meili_indexer == CHECKPOINT_VERSION).then_some(cp)
+    }
+
+    /// Whether it describes the same destination and documents.
+    fn matches(&self, destination: &str, documents: &str) -> bool {
+        self.destination == destination && self.documents == documents
+    }
+
+    /// How many leading documents the attempts so far had accepted.
+    fn accepted(&self) -> usize {
+        let sent = self.batches.last().map_or(0, |b| b.end);
+        self.accepted.max(sent)
     }
 
     fn to_value(&self) -> Value {
         serde_json::to_value(self).unwrap_or(Value::Null)
+    }
+}
+
+/// Keeps [`ActivityContext::set_documents_written`] at the documents Meilisearch
+/// accepted, less those of the batches known to have failed. Batches are sent in order,
+/// so what was accepted is always the leading documents, and one sent again by a retry
+/// counts once.
+struct Written<'a> {
+    ctx: &'a ActivityContext,
+    /// How many leading documents were accepted, by this attempt or an earlier one.
+    accepted: usize,
+    /// The document ranges of the failed batches, by start.
+    failed: BTreeMap<usize, usize>,
+}
+
+impl<'a> Written<'a> {
+    fn new(ctx: &'a ActivityContext, accepted: usize) -> Self {
+        let written = Self {
+            ctx,
+            accepted,
+            failed: BTreeMap::new(),
+        };
+        written.publish();
+        written
+    }
+
+    fn accept(&mut self, end: usize) {
+        self.accepted = self.accepted.max(end);
+        self.publish();
+    }
+
+    fn fail(&mut self, batch: &EnqueuedBatch) {
+        self.failed.insert(batch.start, batch.end);
+        self.publish();
+    }
+
+    fn publish(&self) {
+        let failed: usize = self.failed.iter().map(|(start, end)| end - start).sum();
+        self.ctx
+            .set_documents_written(self.accepted.saturating_sub(failed) as u64);
     }
 }
 
@@ -635,6 +730,7 @@ async fn confirmed_batches(
     index_uid: &str,
     plan: &[std::ops::Range<usize>],
     checkpoint: Checkpoint,
+    written: &mut Written<'_>,
 ) -> Result<Vec<EnqueuedBatch>, PluginError> {
     let mut confirmed = Vec::new();
     for (range, batch) in plan.iter().zip(checkpoint.batches) {
@@ -659,6 +755,9 @@ async fn confirmed_batches(
         {
             break;
         }
+        if matches!(task, Task::Failed { .. }) {
+            written.fail(&batch);
+        }
         confirmed.push(batch);
     }
     Ok(confirmed)
@@ -677,7 +776,8 @@ fn is_task_not_found(err: &MeiliError) -> bool {
 fn task_failed(uid: u32, what: &str, err: &MeilisearchError) -> PluginError {
     PluginError::NonRetryable(format!(
         "{NAME}: Meilisearch task {uid} ({what}) failed: [{:?}] {}",
-        err.error_code, err.error_message
+        err.error_code,
+        clip(&err.error_message)
     ))
 }
 
@@ -712,6 +812,33 @@ async fn wait_for_task(
                 timeout.as_secs()
             )));
         }
+    }
+}
+
+/// After a batch failed, learn how the `later` ones ended, for at most `budget`, so that
+/// only the documents that failed are left out of `written`. One whose end stays unknown
+/// counts as written: Meilisearch accepted it.
+async fn settle(
+    client: &Client,
+    ctx: &ActivityContext,
+    later: &[EnqueuedBatch],
+    written: &mut Written<'_>,
+    budget: Duration,
+) {
+    let survey = async {
+        for batch in later {
+            match wait_for_task(client, ctx, batch.task, "document addition", budget).await {
+                Ok(None) => {}
+                Ok(Some(_)) => written.fail(batch),
+                // This task cannot be read (deleted, canceled); the next one may.
+                Err(PluginError::NonRetryable(_)) => {}
+                // Cancelled, unreachable, or still queued, and then so are the rest.
+                Err(_) => return,
+            }
+        }
+    };
+    if tokio::time::timeout(budget, survey).await.is_err() {
+        tracing::debug!(plugin = NAME, "gave up waiting for the remaining batches");
     }
 }
 
@@ -923,6 +1050,10 @@ impl Plugin for MeiliIndexerPlugin {
             api_key,
         } = parse_config(config)?;
         let docs = input.into_documents()?;
+        // Before anything can fail: what earlier attempts wrote stays written.
+        let previous = Checkpoint::read(ctx.previous_progress());
+        let accepted = previous.as_ref().map_or(0, Checkpoint::accepted);
+        let mut written = Written::new(ctx, accepted.min(docs.len()));
         tracing::info!(
             plugin = NAME,
             job_id = %ctx.job_id(),
@@ -934,8 +1065,9 @@ impl Plugin for MeiliIndexerPlugin {
         );
 
         let host = host.trim_end_matches('/').to_owned();
-        let client = Client::new(host, Some(api_key.as_str()))
+        let http = TenantHttpClient::new(&api_key)
             .map_err(|e| map_error(e, "building the Meilisearch client"))?;
+        let client = Client::new_with_client(host, Some(api_key.as_str()), http);
 
         let timeout = task_timeout(cfg.task_timeout_secs);
         let state =
@@ -990,13 +1122,13 @@ impl Plugin for MeiliIndexerPlugin {
             destination,
             documents,
             batches: Vec::with_capacity(batch_total),
+            accepted: written.accepted,
         };
-        if let Some(previous) = Checkpoint::matching(
-            ctx.previous_progress(),
-            &checkpoint.destination,
-            &checkpoint.documents,
-        ) {
-            checkpoint.batches = confirmed_batches(&client, &index_uid, &batches, previous).await?;
+        if let Some(previous) =
+            previous.filter(|p| p.matches(&checkpoint.destination, &checkpoint.documents))
+        {
+            checkpoint.batches =
+                confirmed_batches(&client, &index_uid, &batches, previous, &mut written).await?;
             tracing::info!(
                 plugin = NAME,
                 index = %index_uid,
@@ -1033,17 +1165,23 @@ impl Plugin for MeiliIndexerPlugin {
                 documents = payload.len(),
                 "batch enqueued"
             );
+            written.accept(range.end);
+            checkpoint.accepted = written.accepted;
             checkpoint.batches.push(EnqueuedBatch::new(&range, &info));
             ctx.record_progress(checkpoint.to_value());
         }
         let task_uids: Vec<u32> = checkpoint.batches.iter().map(|b| b.task).collect();
 
         if cfg.wait_for_completion {
-            for &uid in &task_uids {
+            for (batch_no, batch) in checkpoint.batches.iter().enumerate() {
                 if let Some(err) =
-                    wait_for_task(&client, ctx, uid, "document addition", timeout).await?
+                    wait_for_task(&client, ctx, batch.task, "document addition", timeout).await?
                 {
-                    return Err(task_failed(uid, "document addition", &err));
+                    written.fail(batch);
+                    let later = &checkpoint.batches[batch_no + 1..];
+                    let budget = timeout.min(SETTLE_TIMEOUT);
+                    settle(&client, ctx, later, &mut written, budget).await;
+                    return Err(task_failed(batch.task, "document addition", &err));
                 }
             }
             // Enqueued before the additions, so it finished before them: no extra wait.
@@ -2143,6 +2281,231 @@ mod tests {
             }
             other => panic!("expected NonRetryable, got {other:?}"),
         }
+    }
+
+    /// Run one attempt of the three documents, one per batch, and return its result, its
+    /// checkpoint and the documents it reports as written.
+    async fn run_counted(
+        server: &MockServer,
+        previous: Option<Value>,
+    ) -> (Result<PluginOutput, PluginError>, Option<Value>, u64) {
+        let mut cfg = config(&server.uri());
+        cfg["batch_size"] = json!(1);
+        cfg["task_timeout_secs"] = json!(1);
+        let ctx = ActivityContext::noop().with_previous_progress(previous);
+        let out = MeiliIndexerPlugin::new()
+            .execute(&ctx, PluginInput::Documents(three_docs()), cfg)
+            .await;
+        (out, ctx.progress(), ctx.documents_written())
+    }
+
+    fn invalid_id() -> Option<Value> {
+        Some(meili_error(
+            "invalid_document_id",
+            "invalid_request",
+            "Document identifier is invalid.",
+        ))
+    }
+
+    #[tokio::test]
+    async fn a_step_that_fails_reports_the_documents_of_the_batches_that_did_not() {
+        // The last batch failed: the two before it are indexed.
+        let server = MockServer::start().await;
+        mount_existing_index(&server).await;
+        mount_numbered_additions(&server, 10, 3).await;
+        mount_task(&server, 10, "succeeded", None).await;
+        mount_task(&server, 11, "succeeded", None).await;
+        mount_task(&server, 12, "failed", invalid_id()).await;
+        let (out, _, written) = run_counted(&server, None).await;
+        assert!(matches!(out, Err(PluginError::NonRetryable(_))), "{out:?}");
+        assert_eq!(written, 2);
+
+        // The first two failed: the state of the second is learnt before returning, and
+        // the error still names the first.
+        let server = MockServer::start().await;
+        mount_existing_index(&server).await;
+        mount_numbered_additions(&server, 10, 3).await;
+        mount_task(&server, 10, "failed", invalid_id()).await;
+        mount_task(&server, 11, "failed", invalid_id()).await;
+        mount_task(&server, 12, "succeeded", None).await;
+        let (out, _, written) = run_counted(&server, None).await;
+        let err = out.unwrap_err().to_string();
+        assert!(err.contains("task 10 "), "{err}");
+        assert_eq!(written, 1);
+    }
+
+    #[tokio::test]
+    async fn learning_the_other_tasks_is_bounded_and_unknown_ones_count() {
+        let server = MockServer::start().await;
+        mount_existing_index(&server).await;
+        mount_numbered_additions(&server, 10, 3).await;
+        mount_task(&server, 10, "failed", invalid_id()).await;
+        // Never answers within the budget.
+        Mock::given(method("GET"))
+            .and(path("/tasks/11"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(60)))
+            .mount(&server)
+            .await;
+        let started = std::time::Instant::now();
+        let (out, _, written) = run_counted(&server, None).await;
+        assert!(matches!(out, Err(PluginError::NonRetryable(_))), "{out:?}");
+        assert!(started.elapsed() < Duration::from_secs(20));
+        assert_eq!(written, 2);
+    }
+
+    #[tokio::test]
+    async fn a_wait_that_times_out_still_reports_the_accepted_documents() {
+        let server = MockServer::start().await;
+        mount_existing_index(&server).await;
+        mount_numbered_additions(&server, 10, 3).await;
+        for uid in [10, 11, 12] {
+            mount_task(&server, uid, "enqueued", None).await;
+        }
+        let (out, _, written) = run_counted(&server, None).await;
+        assert!(matches!(out, Err(PluginError::Retryable(_))), "{out:?}");
+        assert_eq!(written, 3);
+    }
+
+    #[tokio::test]
+    async fn a_retry_continues_the_count_and_counts_a_resent_batch_once() {
+        // Attempt 1: two batches accepted, the third refused with a 5xx.
+        let server = MockServer::start().await;
+        mount_existing_index(&server).await;
+        mount_numbered_additions(&server, 10, 2).await;
+        let unavailable = || {
+            Mock::given(method("POST"))
+                .and(path(format!("/indexes/{INDEX}/documents")))
+                .respond_with(ResponseTemplate::new(503))
+        };
+        unavailable().mount(&server).await;
+        let (out, progress, written) = run_counted(&server, None).await;
+        assert!(matches!(out, Err(PluginError::Retryable(_))), "{out:?}");
+        assert_eq!(written, 2);
+
+        // Attempt 2 fails on its very first call.
+        server.reset().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
+        let (out, progress, written) = run_counted(&server, progress).await;
+        assert!(matches!(out, Err(PluginError::Retryable(_))), "{out:?}");
+        assert_eq!(written, 2);
+
+        // Attempt 3 cannot confirm the tasks, so it sends everything again, and fails
+        // before the first batch is accepted. They were still written.
+        server.reset().await;
+        mount_existing_index(&server).await;
+        Mock::given(method("GET"))
+            .and(path("/tasks/10"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        unavailable().mount(&server).await;
+        let (out, progress, written) = run_counted(&server, progress).await;
+        assert!(matches!(out, Err(PluginError::Retryable(_))), "{out:?}");
+        assert_eq!(written, 2);
+
+        // Attempt 4 sends all three: each document counts once.
+        server.reset().await;
+        mount_existing_index(&server).await;
+        mount_numbered_additions(&server, 20, 3).await;
+        for uid in [20, 21, 22] {
+            mount_task(&server, uid, "succeeded", None).await;
+        }
+        let (out, _, written) = run_counted(&server, progress).await;
+        assert_eq!(out.unwrap().document_count(), 3);
+        assert_eq!(written, 3);
+    }
+
+    #[test]
+    fn a_checkpoint_from_before_the_count_was_kept_still_counts_its_batches() {
+        let old = json!({
+            "meili_indexer": 1, "destination": "d", "documents": "h",
+            "batches": [{"start": 0, "end": 4, "task": 1, "enqueued_at_ms": 0}]
+        });
+        assert_eq!(Checkpoint::read(Some(&old)).unwrap().accepted(), 4);
+    }
+
+    /// `redirected` answers with a 307 to a second server, which must never be called.
+    async fn assert_redirect_refused(redirected: &str, verb: &str) {
+        let internal = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(400).set_body_json(meili_error(
+                "internal",
+                "internal",
+                "INTERNAL-SECRET",
+            )))
+            .expect(0)
+            .mount(&internal)
+            .await;
+        let server = MockServer::start().await;
+        Mock::given(method(verb))
+            .and(path(redirected))
+            .respond_with(
+                ResponseTemplate::new(307)
+                    .insert_header("location", format!("{}/secret", internal.uri()))
+                    .set_body_json(meili_error("internal", "internal", "REDIRECT-BODY")),
+            )
+            .expect(1..)
+            .mount(&server)
+            .await;
+        mount_existing_index(&server).await;
+        mount_documents_add_any(&server).await;
+        let err = run(
+            &server,
+            PluginInput::Documents(docs()),
+            config(&server.uri()),
+        )
+        .await
+        .unwrap_err();
+        let PluginError::NonRetryable(msg) = err else {
+            panic!("expected NonRetryable, got {err:?}");
+        };
+        assert!(msg.contains("redirect (HTTP 307)"), "{msg}");
+        for leaked in ["INTERNAL-SECRET", "REDIRECT-BODY", "/secret"] {
+            assert!(!msg.contains(leaked), "{msg}");
+        }
+    }
+
+    async fn mount_documents_add_any(server: &MockServer) {
+        Mock::given(method("POST"))
+            .and(path(format!("/indexes/{INDEX}/documents")))
+            .respond_with(
+                ResponseTemplate::new(202).set_body_json(task_info(7, "documentAdditionOrUpdate")),
+            )
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn redirects_are_never_followed() {
+        assert_redirect_refused(&format!("/indexes/{INDEX}"), "GET").await;
+        assert_redirect_refused(&format!("/indexes/{INDEX}/documents"), "POST").await;
+        assert_redirect_refused("/tasks/7", "GET").await;
+    }
+
+    #[tokio::test]
+    async fn a_long_message_from_the_host_is_cut() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(meili_error(
+                "invalid_index_uid",
+                "invalid_request",
+                &"\u{e9}".repeat(100_000),
+            )))
+            .mount(&server)
+            .await;
+        let err = run(
+            &server,
+            PluginInput::Documents(docs()),
+            config(&server.uri()),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("(cut)"), "{err}");
+        assert!(err.chars().count() < MAX_REMOTE_MESSAGE_CHARS + 300);
     }
 
     #[tokio::test]

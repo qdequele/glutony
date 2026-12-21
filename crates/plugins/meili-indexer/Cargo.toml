@@ -13,6 +13,11 @@ async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 meilisearch-sdk.workspace = true
+# The major version the SDK uses, not the workspace's: its errors are the SDK's
+# `Error::HttpError`, and TLS and HTTP/2 stay as the SDK sets them up.
+reqwest = { version = "0.12.22", default-features = false }
+futures.workspace = true
+tokio = { workspace = true, features = ["time"] }
 tracing.workspace = true
 
 [dev-dependencies]
