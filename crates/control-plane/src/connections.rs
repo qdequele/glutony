@@ -182,7 +182,7 @@ impl ConnectionRepo {
                     new.uid
                 ))
             } else {
-                CpError::Db(e)
+                e.into()
             }
         })
     }

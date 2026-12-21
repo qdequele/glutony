@@ -15,7 +15,7 @@ use meili_ingest_plugin_sdk::{
     ActivityContext as PluginContext, JobStatus, MemoryPool, PluginError, PluginInput,
     PluginOutput, StepActivityInput, StepActivityOutput,
 };
-use meili_ingest_usage::{JobUsageInput, UsageClient, events_for_job};
+use meili_ingest_usage::{JobUsageInput, UsageClient, clean_error, events_for_job};
 use serde::{Deserialize, Serialize};
 use temporalio_macros::activities;
 use temporalio_sdk::ApplicationFailure;
@@ -107,6 +107,18 @@ pub struct FanOutActivityOutput {
     /// whole list to fit the spill threshold.
     pub branches: Vec<PluginInput>,
 }
+
+/// What an `execute_step` failure or cancellation carries in its Temporal details. A
+/// heartbeat repeats it ([`heartbeat_payload`]), for an attempt that times out.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepFailureDetails {
+    /// Documents of the step the destination had accepted, over every attempt.
+    #[serde(default)]
+    pub documents_written: u64,
+}
+
+/// Key of [`StepFailureDetails::documents_written`] in heartbeat details.
+const DOCUMENTS_WRITTEN_KEY: &str = "documents_written";
 
 /// Why reporting a job's usage failed.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -304,22 +316,37 @@ impl StepActivities {
     }
 
     /// Record a finished job: status write-back, then the Lab events, then
-    /// analytics. The bill goes first so an analytics outage cannot hold it back;
-    /// every step is idempotent, so a retry repeats them harmlessly.
+    /// analytics. The bill goes before analytics so an outage there cannot hold it
+    /// back, and a status write that fails holds back neither: they go out, then its
+    /// error is returned so that the retry fixes the row. Every step is idempotent, so
+    /// a retry repeats them harmlessly.
     pub async fn report_usage(&self, input: &JobUsageInput) -> Result<(), UsageReportError> {
+        // The workflow cleans errors too, but an input scheduled by an older worker is
+        // already in history with the raw text.
+        let input = &input.clone().with_clean_errors();
         let job_id = input.job_id;
 
         // Write the outcome back to the cached job row first. Without this the job
         // list shows "queued" for finished work until someone opens that job, because
         // the gateway only refreshes a row when it serves that job's detail.
-        self.patch_job(job_id, input.status, None, input.error.clone())
+        let status = self
+            .patch_job(job_id, input.status, None, input.error.clone())
             .await
-            .map_err(|e| UsageReportError::Retryable(e.to_string()))?;
+            .map_err(|e| UsageReportError::Retryable(e.to_string()));
 
         if self.lab_events {
             self.post_lab_events(input).await?;
         }
+        let analytics = self.send_analytics(input).await;
+        if let (Err(_), Err(e)) = (&status, &analytics) {
+            tracing::warn!(job_id = %job_id, error = %e, "usage not recorded either");
+        }
+        // The status error first: it is retryable, and an analytics error may not be.
+        status.and(analytics)
+    }
 
+    async fn send_analytics(&self, input: &JobUsageInput) -> Result<(), UsageReportError> {
+        let job_id = input.job_id;
         let Some(client) = &self.usage else {
             // Usage reporting is off; the writes above still happened.
             return Ok(());
@@ -403,8 +430,7 @@ impl StepActivities {
         }
         if let Some(err) = error {
             // The column is a summary for operators, not a full stack trace.
-            let truncated: String = err.chars().take(1000).collect();
-            body.insert("error".into(), serde_json::json!(truncated));
+            body.insert("error".into(), serde_json::json!(clean_error(&err)));
         }
         let body = serde_json::Value::Object(body);
         let mut missing_retries = JOB_ROW_MISSING_BACKOFF.iter();
@@ -666,12 +692,56 @@ fn input_size_bytes(input: &PluginInput) -> u64 {
 
 /// Map a plugin error onto Temporal's retry semantics.
 pub fn to_activity_error(err: PluginError) -> ActivityError {
-    match err {
-        PluginError::Cancelled => ActivityError::cancelled(),
-        e if e.is_retryable() => {
-            ActivityError::application(ApplicationFailure::new(anyhow::anyhow!("{e}")))
+    step_activity_error(err, 0)
+}
+
+/// [`to_activity_error`] for a step whose destination had accepted `documents_written`
+/// documents: they are billed even though the step did not complete.
+///
+/// The message is cleaned here as well as in the workflow: 500 branches failing with
+/// 500 KB each would otherwise fill the workflow's history.
+fn step_activity_error(err: PluginError, documents_written: u64) -> ActivityError {
+    let details = (documents_written > 0).then_some(StepFailureDetails { documents_written });
+    if matches!(err, PluginError::Cancelled) {
+        return match details {
+            Some(d) => ActivityError::cancelled_with_details(d),
+            None => ActivityError::cancelled(),
+        };
+    }
+    let message = clean_error(&err.to_string());
+    ActivityError::application(
+        ApplicationFailure::builder(anyhow::anyhow!(message))
+            .non_retryable(!err.is_retryable())
+            .maybe_details(details)
+            .build(),
+    )
+}
+
+/// The details of one heartbeat: the plugin's checkpoint and message
+/// ([`PluginContext::heartbeat_details`]), plus the documents written so far when there
+/// are any, for a retry or a timeout to read back.
+fn heartbeat_payload(
+    details: &PluginContext,
+    message: impl Into<String>,
+    documents_written: u64,
+) -> serde_json::Value {
+    let mut payload = details.heartbeat_details(message);
+    if documents_written > 0 {
+        if !payload.is_object() {
+            payload = serde_json::json!({ "message": payload });
         }
-        e => ActivityError::application(ApplicationFailure::non_retryable(anyhow::anyhow!("{e}"))),
+        payload[DOCUMENTS_WRITTEN_KEY] = documents_written.into();
+    }
+    payload
+}
+
+/// Documents the previous attempts of this activity had written, from the heartbeat
+/// details Temporal hands a retry. An attempt that fails before it counts anything (its
+/// connection did not resolve, say) must not lose them.
+fn previously_written(ctx: &ActivityContext) -> u64 {
+    match ctx.heartbeat_details().deserialize::<serde_json::Value>() {
+        Ok(Some(details)) => details[DOCUMENTS_WRITTEN_KEY].as_u64().unwrap_or(0),
+        _ => 0,
     }
 }
 
@@ -710,27 +780,29 @@ fn bridge_context(
     let plugin_ctx = PluginContext::new(job_id, step_id, ctx.info().attempt, tx, cancelled.clone())
         .with_previous_progress(previous_progress(ctx))
         .with_memory(memory.lease(cancelled.clone()));
+    let before = previously_written(ctx);
     // Reads the checkpoint for each heartbeat. It holds a sender too, so the channel
     // never closes on its own: `execute_step` aborts this task once the plugin returns.
     let details = plugin_ctx.clone();
     let sdk_ctx = ctx.clone();
     let handle = tokio::spawn(async move {
+        let payload = |message: String| {
+            heartbeat_payload(&details, message, before.max(details.documents_written()))
+        };
         let mut tick = tokio::time::interval(KEEPALIVE_HEARTBEAT);
         tick.tick().await; // first tick fires immediately; skip it
         loop {
             tokio::select! {
                 msg = rx.recv() => match msg {
                     Some(message) => {
-                        let payload = details.heartbeat_details(message);
-                        if let Err(e) = sdk_ctx.record_heartbeat(payload).await {
+                        if let Err(e) = sdk_ctx.record_heartbeat(payload(message)).await {
                             tracing::debug!(error = %e, "heartbeat failed");
                         }
                     }
                     None => break,
                 },
                 _ = tick.tick() => {
-                    let payload = details.heartbeat_details("keepalive");
-                    if let Err(e) = sdk_ctx.record_heartbeat(payload).await {
+                    if let Err(e) = sdk_ctx.record_heartbeat(payload("keepalive".into())).await {
                         tracing::debug!(error = %e, "keepalive heartbeat failed");
                     }
                 }
@@ -765,20 +837,26 @@ impl StepActivities {
         )
         .await;
         forwarder.abort();
+        // A total over every attempt, so the largest one seen: never their sum.
+        let written = plugin_ctx.documents_written().max(previously_written(&ctx));
         // A plugin that checkpoints right before failing (an enricher whose last
         // document spent its retry budget) may return before the forwarder sent that
         // heartbeat. The failure carries the last heartbeat details to the retry, so
         // send the final checkpoint now.
         if let Err(e) = &result
             && e.is_retryable()
-            && plugin_ctx.progress().is_some()
+            && (plugin_ctx.progress().is_some() || written > 0)
             && let Err(hb) = ctx
-                .record_heartbeat(plugin_ctx.heartbeat_details("checkpoint before failing"))
+                .record_heartbeat(heartbeat_payload(
+                    &plugin_ctx,
+                    "checkpoint before failing",
+                    written,
+                ))
                 .await
         {
             tracing::debug!(error = %hb, "final checkpoint heartbeat failed");
         }
-        result.map_err(to_activity_error)
+        result.map_err(|e| step_activity_error(e, written))
     }
 
     /// Split a spilled upstream output into fan-out branches.
@@ -2106,6 +2184,55 @@ mod tests {
         assert!(matches!(err, UsageReportError::Retryable(_)), "{err:?}");
     }
 
+    /// A status write that keeps failing (the database refuses the row, say) must not
+    /// hold the bill back, and must still be retried.
+    #[tokio::test]
+    async fn a_failing_status_write_does_not_hold_the_bill_back() {
+        let cp = MockServer::start().await;
+        Mock::given(method("PATCH"))
+            .and(path_regex(r"^/internal/jobs/.+$"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&cp)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/internal/lab-events"))
+            .respond_with(
+                ResponseTemplate::new(202).set_body_json(serde_json::json!({"inserted": 1})),
+            )
+            .expect(1)
+            .mount(&cp)
+            .await;
+        // Analytics refuses the rows for good: that must not turn the status error into
+        // one nobody retries.
+        let tinybird = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(400))
+            .expect(1)
+            .mount(&tinybird)
+            .await;
+        let usage = meili_ingest_usage::UsageClient::new(
+            tinybird.uri(),
+            "token",
+            "meili_ingest_usage",
+            reqwest::Client::new(),
+        );
+        let mut input = lab_usage_input("0192f3c1-7c2e-7b1a-9f00-3c9d2e4a5b61");
+        input.status = JobStatus::Failed;
+        input.error = Some(format!("a\0b{}", "x".repeat(50_000)));
+        let err = acts_with(&cp, true)
+            .with_usage(Some(usage))
+            .report_usage(&input)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, UsageReportError::Retryable(_)), "{err:?}");
+        // An input scheduled by an older worker carries the raw error: it leaves clean.
+        for request in cp.received_requests().await.unwrap() {
+            let body = String::from_utf8(request.body).unwrap();
+            assert!(body.len() < 10_000, "{} bytes", body.len());
+            assert!(!body.contains("\\u0000"), "{body}");
+        }
+    }
+
     /// A control plane that accepts the request and then stays silent for `delay`.
     async fn silent_control_plane(delay: Duration) -> MockServer {
         let cp = MockServer::start().await;
@@ -2435,6 +2562,127 @@ mod tests {
             Some(serde_json::json!({ "done": [0, 1] })),
             "{sent:?}"
         );
+    }
+
+    /// Counts `written` documents as accepted, then stops with `error`.
+    struct StopsAfterWriting {
+        written: u64,
+        error: fn() -> PluginError,
+    }
+    #[async_trait]
+    impl Plugin for StopsAfterWriting {
+        fn manifest(&self) -> PluginManifest {
+            PluginManifest::new("stops_after_writing", "0")
+        }
+        async fn execute(
+            &self,
+            ctx: &PluginContext,
+            _input: PluginInput,
+            _config: serde_json::Value,
+        ) -> Result<PluginOutput, PluginError> {
+            if self.written > 0 {
+                ctx.set_documents_written(self.written);
+            }
+            Err((self.error)())
+        }
+    }
+
+    /// Run `execute_step` on `plugin` after an attempt that left `details`. Returns the
+    /// last heartbeat.
+    async fn run_stopping(
+        plugin: StopsAfterWriting,
+        details: Option<serde_json::Value>,
+    ) -> Option<serde_json::Value> {
+        use temporalio_sdk::testing::{ActivityEnvironment, TestActivityInfoOptions};
+
+        let last = Arc::new(std::sync::Mutex::new(None));
+        let sink = last.clone();
+        let mut env = ActivityEnvironment::builder_with_default();
+        if let Some(details) = details {
+            env = env.heartbeat_details(details).expect("encode details");
+        }
+        let env = env
+            .info(TestActivityInfoOptions::builder().deadline(None).build())
+            .on_heartbeat(move |d| {
+                *sink.lock().expect("lock") = Some(
+                    *d.downcast::<serde_json::Value>()
+                        .expect("heartbeat details are JSON"),
+                );
+            })
+            .register_activities(acts(vec![Arc::new(plugin)]))
+            .build();
+        env.run(
+            StepActivities::execute_step,
+            step_input("stops_after_writing", PluginInput::Empty),
+        )
+        .await
+        .expect_err("the step stops");
+        last.lock().expect("lock").clone()
+    }
+
+    #[tokio::test]
+    async fn a_retry_never_loses_or_doubles_the_documents_written() {
+        let retryable: fn() -> PluginError = || PluginError::retryable("busy");
+        // Attempt 1 writes 40, then fails.
+        let first = run_stopping(
+            StopsAfterWriting {
+                written: 40,
+                error: retryable,
+            },
+            None,
+        )
+        .await;
+        let first = first.expect("a heartbeat carries the count to the retry");
+        assert_eq!(first["documents_written"], 40, "{first}");
+        assert_eq!(PluginContext::progress_from_heartbeat_details(&first), None);
+
+        // Attempt 2 fails before it counted anything.
+        let second = run_stopping(
+            StopsAfterWriting {
+                written: 0,
+                error: retryable,
+            },
+            Some(first),
+        )
+        .await;
+        let second = second.expect("a heartbeat");
+        assert_eq!(second["documents_written"], 40, "{second}");
+
+        // Attempt 3 counts from the start again and gets further: 60, not 100.
+        let third = run_stopping(
+            StopsAfterWriting {
+                written: 60,
+                error: retryable,
+            },
+            Some(second),
+        )
+        .await;
+        assert_eq!(third.expect("a heartbeat")["documents_written"], 60);
+
+        // Nothing written: nothing said.
+        let none = run_stopping(
+            StopsAfterWriting {
+                written: 0,
+                error: retryable,
+            },
+            None,
+        )
+        .await;
+        assert_eq!(none, None);
+    }
+
+    #[test]
+    fn a_step_error_leaves_the_worker_small_and_without_nul() {
+        let raw = format!("a\0{}", "x".repeat(1_900_000));
+        match step_activity_error(PluginError::NonRetryable(raw), 7) {
+            ActivityError::Application(f) => {
+                assert!(f.is_non_retryable());
+                let message = f.to_string();
+                assert!(!message.contains('\0'));
+                assert!(message.len() < 2_000, "{} bytes", message.len());
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[tokio::test]

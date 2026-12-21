@@ -49,7 +49,7 @@ pub enum CpError {
     TokenRequired(String),
     /// Database failure (500, `db`).
     #[error("database error: {0}")]
-    Db(#[from] sqlx::Error),
+    Db(#[source] sqlx::Error),
     /// Anything else (500, `internal`).
     #[error("{0}")]
     Internal(String),
@@ -107,6 +107,21 @@ impl CpError {
         ErrorBody {
             error: self.to_string(),
             code: self.code().to_string(),
+        }
+    }
+}
+
+/// Text Postgres cannot store (U+0000 in `text`, `\u0000` in `jsonb`) is the caller's
+/// mistake, not an outage: 422, so nobody retries it as one.
+impl From<sqlx::Error> for CpError {
+    fn from(e: sqlx::Error) -> Self {
+        match &e {
+            sqlx::Error::Database(db)
+                if matches!(db.code().as_deref(), Some("22021" | "22P05")) =>
+            {
+                CpError::Validation("text cannot contain the NUL character (U+0000)".into())
+            }
+            _ => CpError::Db(e),
         }
     }
 }

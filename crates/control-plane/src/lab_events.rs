@@ -76,7 +76,7 @@ impl LabEventRepo {
     }
 
     /// Insert events, ignoring ids already present, and convert pre-v2 usage events to
-    /// the v2 shape. Every event needs a UUID `id`; otherwise nothing is inserted and
+    /// the v2 shape. U+0000 is removed from their texts. Every event needs a UUID `id`; otherwise nothing is inserted and
     /// the call fails.
     pub async fn insert_many(&self, events: &[serde_json::Value]) -> Result<u64, CpError> {
         let mut ids = Vec::with_capacity(events.len());
@@ -95,7 +95,7 @@ impl LabEventRepo {
                 "INSERT INTO lab_events (id, body) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING",
             )
             .bind(id)
-            .bind(sqlx::types::Json(body))
+            .bind(sqlx::types::Json(crate::db::json_without_nul(body)))
             .execute(&mut *tx)
             .await?
             .rows_affected();

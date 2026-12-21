@@ -522,6 +522,79 @@ async fn jobs_insert_patch_get() {
     t.drop_schema().await;
 }
 
+/// Postgres refuses U+0000 in `text`. A step's error can hold one (a script's `throw`),
+/// and refusing the write would leave the job "running" for good.
+#[tokio::test]
+async fn a_nul_in_a_job_row_is_dropped_not_refused() {
+    let Some(t) = setup().await else { return };
+    let state = AppState::new(t.pool.clone());
+    let id = Uuid::new_v4();
+    let now = Utc::now();
+    let job = JobRecord {
+        job_id: id,
+        workflow_id: format!("ingest-{id}"),
+        pipeline_uid: "p\0".into(),
+        tenant_id: Some("t1".into()),
+        index_name: Some("doc\0s".into()),
+        status: JobStatus::Queued,
+        current_step: Some("s\0".into()),
+        error: Some("e\0".into()),
+        started_at: now,
+        updated_at: now,
+        source_id: None,
+        parent_job_id: None,
+    };
+    let (status, body) = call(app(state.clone()), req_json("POST", "/internal/jobs", &job)).await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    let stored: JobRecord = json(&body);
+    assert_eq!(stored.index_name.as_deref(), Some("docs"));
+
+    let upd = JobUpdate {
+        status: Some(JobStatus::Failed),
+        error: Some("script threw: a\0b".into()),
+        current_step: Some("ind\0ex".into()),
+        index_name: Some("mov\0ies".into()),
+    };
+    let (status, body) = call(
+        app(state.clone()),
+        req_json("PATCH", &format!("/internal/jobs/{id}"), &upd),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let patched: JobRecord = json(&body);
+    assert_eq!(patched.status, JobStatus::Failed);
+    assert_eq!(patched.error.as_deref(), Some("script threw: ab"));
+    assert_eq!(patched.index_name.as_deref(), Some("movies"));
+
+    t.drop_schema().await;
+}
+
+/// What a user submits is refused by name, not answered with a 500 the gateway and the
+/// workers would retry.
+#[tokio::test]
+async fn a_nul_in_a_pipeline_is_a_validation_error() {
+    let Some(t) = setup().await else { return };
+    let state = AppState::new(t.pool.clone());
+    let mut p = pdf_pipeline("nul-pipeline", None);
+    p.description = Some("a\0b".into());
+    let (status, body) = call(app(state.clone()), req_json("POST", "/pipelines", &p)).await;
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    let err: ErrorBody = json(&body);
+    assert_eq!(err.code, "validation");
+    assert!(err.error.contains("U+0000"), "{}", err.error);
+    t.drop_schema().await;
+}
+
 #[tokio::test]
 async fn archive_file_jobs_are_listed_under_their_archive() {
     let Some(t) = setup().await else { return };
