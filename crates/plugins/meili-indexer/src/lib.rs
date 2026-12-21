@@ -38,6 +38,9 @@
 //!    holds all of them (a pipeline that fans the indexer out with `prune` is rejected);
 //! 6. return [`PluginOutput::Indexed`] with the [`IndexReport`].
 //!
+//! Redirects are never followed: the host was checked against the connection policy, the
+//! address it redirects to was not. A 3xx answer is [`PluginError::NonRetryable`].
+//!
 //! Network failures, timeouts and 5xx responses are [`PluginError::Retryable`];
 //! authentication problems (401/403, `auth` error type) and invalid requests are
 //! [`PluginError::NonRetryable`].
@@ -52,18 +55,24 @@
 //! the additions keep their order. Checkpoints are best effort: without one, the
 //! retry sends everything, which `addOrReplace` makes harmless.
 
+mod http;
+
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use meili_ingest_plugin_sdk::IndexerConfig;
 use meili_ingest_plugin_sdk::prelude::*;
-use meilisearch_sdk::client::Client;
 use meilisearch_sdk::documents::DocumentDeletionQuery;
 use meilisearch_sdk::errors::{Error as MeiliError, ErrorCode, ErrorType, MeilisearchError};
 use meilisearch_sdk::task_info::TaskInfo;
 use meilisearch_sdk::tasks::Task;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use crate::http::TenantHttpClient;
+
+type Client = meilisearch_sdk::client::Client<TenantHttpClient>;
+type Index = meilisearch_sdk::indexes::Index<TenantHttpClient>;
 
 /// Plugin name referenced by `steps[].plugin`. Equals [`INDEXER_PLUGIN`].
 pub const NAME: &str = INDEXER_PLUGIN;
@@ -267,6 +276,13 @@ fn map_error(err: MeiliError, what: &str) -> PluginError {
                 _ => PluginError::NonRetryable(msg),
             }
         }
+        MeiliError::MeilisearchCommunication(c) if (300..400).contains(&c.status_code) => {
+            PluginError::NonRetryable(format!(
+                "{NAME}: {what}: the Meilisearch host answered with a redirect (HTTP {}), \
+                 which is not followed. Set the host to the address Meilisearch answers on",
+                c.status_code
+            ))
+        }
         MeiliError::MeilisearchCommunication(c) => {
             let msg = format!(
                 "{NAME}: {what}: unexpected HTTP {} from Meilisearch ({})",
@@ -279,6 +295,9 @@ fn map_error(err: MeiliError, what: &str) -> PluginError {
                 _ => PluginError::NonRetryable(msg),
             }
         }
+        MeiliError::HttpError(e) if e.is_timeout() => PluginError::Retryable(format!(
+            "{NAME}: {what}: Meilisearch did not answer in time: {e}"
+        )),
         MeiliError::HttpError(e) => PluginError::Retryable(format!(
             "{NAME}: {what}: network error talking to Meilisearch: {e}"
         )),
@@ -520,7 +539,7 @@ fn with_prune_hint(err: PluginError, primary_key: &str) -> PluginError {
 async fn prune(
     client: &Client,
     ctx: &ActivityContext,
-    index: &meilisearch_sdk::indexes::Index,
+    index: &Index,
     payloads: &[Value],
     primary_key: &str,
     timeout: Duration,
@@ -934,8 +953,9 @@ impl Plugin for MeiliIndexerPlugin {
         );
 
         let host = host.trim_end_matches('/').to_owned();
-        let client = Client::new(host, Some(api_key.as_str()))
+        let http = TenantHttpClient::new(&api_key)
             .map_err(|e| map_error(e, "building the Meilisearch client"))?;
+        let client = Client::new_with_client(host, Some(api_key.as_str()), http);
 
         let timeout = task_timeout(cfg.task_timeout_secs);
         let state =
@@ -2143,6 +2163,64 @@ mod tests {
             }
             other => panic!("expected NonRetryable, got {other:?}"),
         }
+    }
+
+    /// `redirected` answers with a 307 to a second server, which must never be called.
+    async fn assert_redirect_refused(redirected: &str, verb: &str) {
+        let internal = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(400).set_body_json(meili_error(
+                "internal",
+                "internal",
+                "INTERNAL-SECRET",
+            )))
+            .expect(0)
+            .mount(&internal)
+            .await;
+        let server = MockServer::start().await;
+        Mock::given(method(verb))
+            .and(path(redirected))
+            .respond_with(
+                ResponseTemplate::new(307)
+                    .insert_header("location", format!("{}/secret", internal.uri()))
+                    .set_body_json(meili_error("internal", "internal", "REDIRECT-BODY")),
+            )
+            .expect(1..)
+            .mount(&server)
+            .await;
+        mount_existing_index(&server).await;
+        mount_documents_add_any(&server).await;
+        let err = run(
+            &server,
+            PluginInput::Documents(docs()),
+            config(&server.uri()),
+        )
+        .await
+        .unwrap_err();
+        let PluginError::NonRetryable(msg) = err else {
+            panic!("expected NonRetryable, got {err:?}");
+        };
+        assert!(msg.contains("redirect (HTTP 307)"), "{msg}");
+        for leaked in ["INTERNAL-SECRET", "REDIRECT-BODY", "/secret"] {
+            assert!(!msg.contains(leaked), "{msg}");
+        }
+    }
+
+    async fn mount_documents_add_any(server: &MockServer) {
+        Mock::given(method("POST"))
+            .and(path(format!("/indexes/{INDEX}/documents")))
+            .respond_with(
+                ResponseTemplate::new(202).set_body_json(task_info(7, "documentAdditionOrUpdate")),
+            )
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn redirects_are_never_followed() {
+        assert_redirect_refused(&format!("/indexes/{INDEX}"), "GET").await;
+        assert_redirect_refused(&format!("/indexes/{INDEX}/documents"), "POST").await;
+        assert_redirect_refused("/tasks/7", "GET").await;
     }
 
     #[tokio::test]
