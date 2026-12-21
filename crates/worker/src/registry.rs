@@ -110,7 +110,7 @@ impl PluginRegistry {
             meili_ingest_plugin_chunker::ChunkerPlugin::with_limits(decode_limits),
         ));
         reg.register(Arc::new(
-            meili_ingest_plugin_script::DocumentScriptPlugin::new(),
+            meili_ingest_plugin_script::DocumentScriptPlugin::new().with_limits(decode_limits),
         ));
         reg.register(Arc::new(
             meili_ingest_plugin_meili_indexer::MeiliIndexerPlugin::new(),

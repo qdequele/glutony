@@ -10,7 +10,9 @@ rust-version.workspace = true
 [dependencies]
 meili-ingest-plugin-sdk.workspace = true
 async-trait.workspace = true
-rhai.workspace = true
+# `no_closure`: values captured by a closure are reference-counted, so a script could
+# leak them for good with a cycle.
+rhai = { workspace = true, features = ["no_closure"] }
 serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true

@@ -30,7 +30,15 @@
 //! `max_duration_secs` unset (or `null`), audio longer than
 //! [`DEFAULT_MAX_DURATION_SECS`] (four hours) fails the step with a non-retryable
 //! error instead of being truncated. An explicit `max_duration_secs` keeps the first
-//! that many seconds, and may be larger than the default.
+//! that many seconds, and may be larger than the default. Whatever the duration, the
+//! WAV may take at most the worker's decode limit ([`DecodeLimits::max_decoded_bytes`],
+//! `PARSER_MAX_DECODED_MB`), and its bytes are drawn from the worker's shared memory
+//! before they are written.
+//!
+//! A media header is the uploader's claim, so what it declares is checked before
+//! anything is sized from it: the source rate ([`MIN_SOURCE_RATE`] to
+//! [`MAX_SOURCE_RATE`]), the channel count ([`MAX_CHANNELS`]), the resampler's block,
+//! the size of a packet, and the codebooks of a Vorbis stream.
 //!
 //! # Usage reporting
 //!
@@ -44,18 +52,20 @@ use std::io::Cursor;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use meili_ingest_plugin_sdk::DecodeLimits;
+use meili_ingest_plugin_sdk::limits::DecodeBudget;
 use meili_ingest_plugin_sdk::prelude::*;
+use meili_ingest_plugin_sdk::{DecodeLimits, MemoryLease};
 use rubato::audioadapter_buffers::owned::InterleavedOwned;
 use rubato::{Fft, FixedSync, Indexing, Resampler};
 use serde::{Deserialize, Serialize};
 use symphonia::core::audio::GenericAudioBufferRef;
 use symphonia::core::codecs::CodecParameters;
-use symphonia::core::codecs::audio::AudioDecoderOptions;
+use symphonia::core::codecs::audio::well_known::CODEC_ID_VORBIS;
+use symphonia::core::codecs::audio::{AudioCodecParameters, AudioDecoderOptions};
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, TrackType};
-use symphonia::core::io::MediaSourceStream;
+use symphonia::core::io::{BitReaderRtl, MediaSourceStream, ReadBitsRtl};
 use symphonia::core::meta::MetadataOptions;
 
 /// Plugin name referenced by `steps[].plugin`.
@@ -78,6 +88,52 @@ const CANCEL_CHECK_EVERY: usize = 64;
 
 /// Resampler chunk size. 1024 frames balances FFT cost against latency.
 const RESAMPLE_CHUNK: usize = 1024;
+
+/// Lowest source rate decoded. Telephony starts at 8 kHz; nothing with speech in it is
+/// sampled below this.
+pub const MIN_SOURCE_RATE: u32 = 1_000;
+
+/// Highest source rate decoded: 768 kHz, the top rate of any audio interface. The
+/// resampler's block can span a full second of source audio, so its size follows this
+/// header value.
+pub const MAX_SOURCE_RATE: u32 = 768_000;
+
+/// Most source channels decoded: a seventh-order ambisonic recording, the widest
+/// layout in use, has 64. Containers can declare 65,535.
+pub const MAX_CHANNELS: usize = 64;
+
+/// Most samples (input plus output frames, times channels) in one resampler block.
+/// The usual rates need a few thousand; a rate sharing no factor with the output rate
+/// needs a second of audio, which still fits at 192 kHz in 8 channels.
+const MAX_RESAMPLER_SAMPLES: u64 = 2_000_000;
+
+/// Memory the resampler takes per sample of a block: the FFT tables, its scratch
+/// buffers and [`StreamResampler`]'s own, all in f64.
+const RESAMPLER_BYTES_PER_SAMPLE: u64 = 128;
+
+/// Largest audio packet decoded. Compressed packets are a few KB and a raw PCM packet
+/// holds a fraction of a second; a container can declare the whole file to be one, and
+/// decoding expands a packet several times.
+const MAX_PACKET_BYTES: usize = 4 * 1024 * 1024;
+
+/// Memory one byte of a packet takes while it is decoded: 8-bit PCM becomes an f32 per
+/// sample next to the decoder's own buffer.
+const DECODED_BYTES_PER_PACKET_BYTE: u64 = 8;
+
+/// Samples handed to the [`Sink`] at a time, so its f64 copies stay small however
+/// large the packet is.
+const PUSH_SAMPLES: usize = 64 * 1024;
+
+/// Highest `max_frames_per_packet` passed on to a decoder, which allocates that much up
+/// front and grows when a packet needs more.
+const MAX_FRAMES_HINT: u64 = 65_536;
+
+/// Most memory the codebooks of a Vorbis stream may take. libvorbis writes some forty
+/// of them, under 2 MiB in all; a few KB of header can declare 256 of 16 MiB.
+const MAX_VORBIS_CODEBOOK_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Memory a Vorbis codebook entry takes next to its vector: lookup table and builder.
+const VORBIS_ENTRY_BYTES: u64 = 64;
 
 /// Configuration accepted in a pipeline step's `config:` block.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -160,6 +216,15 @@ impl VideoAudioExtractorPlugin {
     pub fn with_limits(limits: DecodeLimits) -> Self {
         Self { limits }
     }
+}
+
+/// What one extraction may use.
+#[derive(Debug, Clone, Default)]
+struct Bounds {
+    /// The worker's per-step limits; the output WAV counts as decoded bytes.
+    decode: DecodeLimits,
+    /// The step's share of the worker's memory.
+    memory: MemoryLease,
 }
 
 /// What the blocking extraction returns to the async side.
@@ -269,6 +334,10 @@ impl Plugin for VideoAudioExtractorPlugin {
         let mime_for_hint = mime.clone();
         let cfg_for_decode = cfg.clone();
         let limit = cfg.duration_limit();
+        let bounds = Bounds {
+            decode: self.limits,
+            memory: ctx.memory().clone(),
+        };
         let extracted = run_blocking(move || {
             extract(
                 data,
@@ -276,6 +345,7 @@ impl Plugin for VideoAudioExtractorPlugin {
                 extension.as_deref(),
                 &cfg_for_decode,
                 limit,
+                &bounds,
                 &cancelled,
             )
         })
@@ -329,6 +399,7 @@ fn extract(
     extension: Option<&str>,
     cfg: &VideoAudioConfig,
     limit: DurationLimit,
+    bounds: &Bounds,
     cancelled: &Arc<AtomicBool>,
 ) -> Result<Extracted, PluginError> {
     let mss = MediaSourceStream::new(Box::new(Cursor::new(data)), Default::default());
@@ -360,7 +431,7 @@ fn extract(
             .ok_or_else(|| PluginError::non_retryable("this file has no audio track"))?,
     };
     let track_id = track.id;
-    let audio_params = match &track.codec_params {
+    let mut audio_params = match &track.codec_params {
         Some(CodecParameters::Audio(p)) => p.clone(),
         _ => {
             return Err(PluginError::non_retryable(
@@ -368,6 +439,8 @@ fn extract(
             ));
         }
     };
+
+    check_codec_params(&mut audio_params)?;
 
     let mut decoder = symphonia::default::get_codecs()
         .make_audio_decoder(&audio_params, &AudioDecoderOptions::default())
@@ -387,6 +460,8 @@ fn extract(
     let mut rate = 0u32;
     let mut skipped = 0usize;
     let mut packets = 0usize;
+    // Size of the largest packet decoded so far, whose buffers are leased and reused.
+    let mut largest_packet = 0usize;
     // Every sample decoded, and the ones kept once `max_duration_secs` applies.
     let mut decoded_samples = 0usize;
     let mut kept_samples = 0usize;
@@ -420,15 +495,23 @@ fn extract(
         if packet.track_id != track_id {
             continue;
         }
+        let packet_len = packet.data.len();
+        check_packet(packet_len)?;
+        if packet_len > largest_packet {
+            let more = (packet_len - largest_packet) as u64 * DECODED_BYTES_PER_PACKET_BYTE;
+            bounds.memory.grow_blocking(more)?;
+            largest_packet = packet_len;
+        }
 
         match decoder.decode(&packet) {
             Ok(buf) => {
-                append_interleaved(&buf, &mut interleaved);
                 let spec = buf.spec();
                 if channels == 0 {
                     channels = spec.channels().count();
                     rate = spec.rate();
+                    check_source(rate, channels)?;
                 }
+                append_interleaved(&buf, &mut interleaved);
                 decoded_samples += interleaved.len();
                 if let DurationLimit::Reject(secs) = limit
                     && channels > 0
@@ -450,11 +533,13 @@ fn extract(
                         keep_limit =
                             (max.saturating_mul(u64::from(rate)) as usize).saturating_mul(channels);
                     }
-                    sink = Some(Sink::new(out, channels, rate, cfg)?);
+                    sink = Some(Sink::new(out, channels, rate, cfg, bounds)?);
                 }
                 if let Some(sink) = sink.as_mut() {
                     let take = interleaved.len().min(keep_limit - kept_samples);
-                    sink.push(&interleaved[..take])?;
+                    for part in interleaved[..take].chunks(PUSH_SAMPLES) {
+                        sink.push(part)?;
+                    }
                     kept_samples += take;
                 }
             }
@@ -496,6 +581,165 @@ fn extract(
     })
 }
 
+/// Refuse a source layout no real recording has. Both values are the uploader's, and
+/// the resampler and the output are sized from them.
+fn check_source(rate: u32, channels: usize) -> Result<(), PluginError> {
+    check_channels(channels)?;
+    if !(MIN_SOURCE_RATE..=MAX_SOURCE_RATE).contains(&rate) {
+        return Err(PluginError::non_retryable(format!(
+            "the file declares a sample rate of {rate} Hz; {NAME} decodes {MIN_SOURCE_RATE} to \
+             {MAX_SOURCE_RATE} Hz. Check that the file is not corrupt, or re-encode it"
+        )));
+    }
+    Ok(())
+}
+
+fn check_channels(channels: usize) -> Result<(), PluginError> {
+    if channels > MAX_CHANNELS {
+        return Err(PluginError::non_retryable(format!(
+            "the file declares {channels} audio channels; {NAME} decodes at most \
+             {MAX_CHANNELS}. Check that the file is not corrupt, or re-encode it with fewer"
+        )));
+    }
+    Ok(())
+}
+
+/// Refuse a packet too large to be one.
+fn check_packet(len: usize) -> Result<(), PluginError> {
+    if len > MAX_PACKET_BYTES {
+        return Err(PluginError::non_retryable(format!(
+            "this file holds an audio packet of {len} bytes; the most decoded at once is \
+             {MAX_PACKET_BYTES}. Re-encode the file with ordinary packets"
+        )));
+    }
+    Ok(())
+}
+
+/// Check the container's claims about the track before a decoder allocates from them.
+fn check_codec_params(params: &mut AudioCodecParameters) -> Result<(), PluginError> {
+    // The rate is only checked on the first packet: an MP4 entry cannot hold one above
+    // 65,535 Hz, so its codec carries the real one.
+    if let Some(channels) = &params.channels {
+        check_channels(channels.count())?;
+    }
+    params.max_frames_per_packet = params
+        .max_frames_per_packet
+        .map(|frames| frames.min(MAX_FRAMES_HINT));
+    if params.codec == CODEC_ID_VORBIS
+        && let Some(headers) = &params.extra_data
+    {
+        check_vorbis_codebooks(headers)?;
+    }
+    Ok(())
+}
+
+/// Bound the memory the codebooks of a Vorbis setup header unpack to.
+///
+/// The decoder caps one codebook at 16 MiB but not their sum, and a codebook costs a
+/// few bytes to declare. The setup header follows the identification header, with or
+/// without lacing around them, so it is looked up by its signature; every match is
+/// measured, since only the decoder knows which one it reads.
+fn check_vorbis_codebooks(headers: &[u8]) -> Result<(), PluginError> {
+    const SETUP: &[u8] = b"\x05vorbis";
+    for at in 0..headers.len().saturating_sub(SETUP.len()) {
+        if !headers[at..].starts_with(SETUP) {
+            continue;
+        }
+        let mut bits = BitReaderRtl::new(&headers[at + SETUP.len()..]);
+        // A header that ends early or breaks the format fails the same way in the
+        // decoder, having allocated no more than what was counted here.
+        let count = bits.read_bits_leq32(8).map_or(0, |n| n + 1);
+        let mut total = 0u64;
+        for _ in 0..count {
+            let (bytes, complete) = vorbis_codebook_size(&mut bits);
+            total += bytes;
+            if total > MAX_VORBIS_CODEBOOK_BYTES {
+                return Err(PluginError::non_retryable(format!(
+                    "the Vorbis setup header declares codebooks of more than {} MiB, far \
+                     beyond what an encoder writes; the file is corrupt or hostile. Re-encode it",
+                    MAX_VORBIS_CODEBOOK_BYTES / (1024 * 1024)
+                )));
+            }
+            if !complete {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Read past one Vorbis codebook (Vorbis I, section 3.2.1). Returns the memory it
+/// unpacks to and whether another one can follow.
+fn vorbis_codebook_size(bits: &mut BitReaderRtl<'_>) -> (u64, bool) {
+    let mut bytes = 0;
+    let complete = skip_vorbis_codebook(bits, &mut bytes).unwrap_or(false);
+    (bytes, complete)
+}
+
+fn skip_vorbis_codebook(bits: &mut BitReaderRtl<'_>, bytes: &mut u64) -> std::io::Result<bool> {
+    if bits.read_bits_leq32(24)? != 0x56_43_42 {
+        return Ok(false);
+    }
+    let dimensions = bits.read_bits_leq32(16)?;
+    let entries = bits.read_bits_leq32(24)?;
+    // The decoder refuses these before it allocates.
+    if dimensions == 0 || dimensions > 32 || entries > 128 * 1024 {
+        return Ok(false);
+    }
+    *bytes += u64::from(entries) * VORBIS_ENTRY_BYTES;
+
+    if bits.read_bool()? {
+        // Lengths in ascending order: how many entries have each one.
+        bits.read_bits_leq32(5)?;
+        let mut current = 0;
+        loop {
+            current += bits.read_bits_leq32(u32::BITS - (entries - current).leading_zeros())?;
+            if current > entries {
+                return Ok(false);
+            }
+            if current == entries {
+                break;
+            }
+        }
+    } else {
+        let sparse = bits.read_bool()?;
+        for _ in 0..entries {
+            if !sparse || bits.read_bool()? {
+                bits.read_bits_leq32(5)?;
+            }
+        }
+    }
+
+    let lookup = bits.read_bits_leq32(4)?;
+    if lookup == 0 {
+        return Ok(true);
+    }
+    if lookup > 2 {
+        return Ok(false);
+    }
+    bits.read_bits_leq32(32)?;
+    bits.read_bits_leq32(32)?;
+    let value_bits = bits.read_bits_leq32(4)? + 1;
+    bits.read_bool()?;
+    let values = if lookup == 1 {
+        // The largest n with n^dimensions <= entries.
+        (1..=entries)
+            .take_while(|n| {
+                n.checked_pow(dimensions)
+                    .is_some_and(|power| power <= entries)
+            })
+            .last()
+            .unwrap_or(0)
+    } else {
+        entries * dimensions
+    };
+    for _ in 0..values {
+        bits.read_bits_leq32(value_bits)?;
+    }
+    *bytes += u64::from(entries * dimensions) * std::mem::size_of::<f32>() as u64;
+    Ok(true)
+}
+
 /// Copy any sample format out of a decoded buffer as interleaved f32.
 fn append_interleaved(buf: &GenericAudioBufferRef<'_>, out: &mut Vec<f32>) {
     out.clear();
@@ -514,7 +758,7 @@ struct Sink<'w> {
     /// Scratch for one packet's worth of downmixed or converted samples.
     frames: Vec<f32>,
     scratch: Vec<f64>,
-    writer: hound::WavWriter<&'w mut Cursor<Vec<u8>>>,
+    writer: Output<'w>,
 }
 
 impl<'w> Sink<'w> {
@@ -523,6 +767,7 @@ impl<'w> Sink<'w> {
         source_channels: usize,
         source_rate: u32,
         cfg: &VideoAudioConfig,
+        bounds: &Bounds,
     ) -> Result<Self, PluginError> {
         let out_channels = if cfg.mono { 1 } else { source_channels };
         let resampler = if source_rate == cfg.sample_rate {
@@ -532,6 +777,7 @@ impl<'w> Sink<'w> {
                 out_channels,
                 source_rate,
                 cfg.sample_rate,
+                &bounds.memory,
             )?)
         };
         let spec = hound::WavSpec {
@@ -549,7 +795,10 @@ impl<'w> Sink<'w> {
             carry: Vec::new(),
             frames: Vec::new(),
             scratch: Vec::new(),
-            writer,
+            writer: Output {
+                wav: writer,
+                budget: DecodeBudget::new(bounds.decode, NAME).with_memory(bounds.memory.clone()),
+            },
         })
     }
 
@@ -562,7 +811,7 @@ impl<'w> Sink<'w> {
         let downmix = self.mono && channels > 1;
         if !downmix && self.resampler.is_none() {
             // Nothing to do per frame: encode the samples as they are.
-            return write_samples(&mut self.writer, samples.iter().copied());
+            return self.writer.write(samples.iter().copied());
         }
 
         // Downmixing and resampling work on whole frames, and a packet need not end
@@ -586,13 +835,13 @@ impl<'w> Sink<'w> {
         }
 
         let result = match self.resampler.as_mut() {
-            None => write_samples(&mut self.writer, frames.iter().copied()),
+            None => self.writer.write(frames.iter().copied()),
             Some(resampler) => {
                 self.scratch.clear();
                 self.scratch.extend(frames.iter().map(|&s| f64::from(s)));
                 let writer = &mut self.writer;
                 resampler.push(&self.scratch, &mut |out| {
-                    write_samples(writer, out.iter().map(|&v| v as f32))
+                    writer.write(out.iter().map(|&v| v as f32))
                 })
             }
         };
@@ -604,26 +853,54 @@ impl<'w> Sink<'w> {
     fn finish(mut self) -> Result<(), PluginError> {
         if let Some(resampler) = self.resampler.take() {
             let writer = &mut self.writer;
-            resampler.finish(&mut |out| write_samples(writer, out.iter().map(|&v| v as f32)))?;
+            resampler.finish(&mut |out| writer.write(out.iter().map(|&v| v as f32)))?;
         }
         self.writer
+            .wav
             .finalize()
             .map_err(|e| PluginError::non_retryable(format!("cannot finalize wav: {e}")))
     }
 }
 
-/// Encode f32 samples in [-1, 1] as 16-bit PCM.
-fn write_samples<W: std::io::Write + std::io::Seek>(
-    writer: &mut hound::WavWriter<W>,
-    samples: impl Iterator<Item = f32>,
-) -> Result<(), PluginError> {
-    for s in samples {
-        let clamped = (s.clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16;
-        writer
-            .write_sample(clamped)
-            .map_err(|e| PluginError::non_retryable(format!("cannot write wav samples: {e}")))?;
+/// The WAV being written, and the budget its bytes are charged to.
+struct Output<'w> {
+    wav: hound::WavWriter<&'w mut Cursor<Vec<u8>>>,
+    budget: DecodeBudget,
+}
+
+impl Output<'_> {
+    /// Encode f32 samples in [-1, 1] as 16-bit PCM, once their bytes are paid for.
+    fn write(&mut self, samples: impl ExactSizeIterator<Item = f32>) -> Result<(), PluginError> {
+        let bytes = (samples.len() * std::mem::size_of::<i16>()) as u64;
+        self.budget.add_bytes(bytes).map_err(|e| match e {
+            PluginError::InvalidInput(m) => PluginError::InvalidInput(format!(
+                "{m}. For audio, a lower `sample_rate`, `mono: true` or a shorter \
+                 `max_duration_secs` makes the output smaller"
+            )),
+            other => other,
+        })?;
+        for s in samples {
+            let clamped = (s.clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16;
+            self.wav.write_sample(clamped).map_err(|e| {
+                PluginError::non_retryable(format!("cannot write wav samples: {e}"))
+            })?;
+        }
+        Ok(())
     }
-    Ok(())
+}
+
+/// Samples in one block of the FFT resampler, input and output together, over every
+/// channel: rubato works on whole multiples of the two rates divided by their greatest
+/// common divisor.
+fn resampler_block_samples(channels: usize, from_rate: u32, to_rate: u32) -> u64 {
+    let (mut gcd, mut rest) = (u64::from(from_rate), u64::from(to_rate));
+    while rest != 0 {
+        (gcd, rest) = (rest, gcd % rest);
+    }
+    let gcd = gcd.max(1);
+    let (input, output) = (u64::from(from_rate) / gcd, u64::from(to_rate) / gcd);
+    let blocks = (RESAMPLE_CHUNK as u64).div_ceil(input.max(1));
+    blocks * (input + output) * channels as u64
 }
 
 /// Band-limited resampling with rubato's FFT resampler, fed a packet at a time.
@@ -653,7 +930,21 @@ struct StreamResampler {
 }
 
 impl StreamResampler {
-    fn new(channels: usize, from_rate: u32, to_rate: u32) -> Result<Self, PluginError> {
+    fn new(
+        channels: usize,
+        from_rate: u32,
+        to_rate: u32,
+        memory: &MemoryLease,
+    ) -> Result<Self, PluginError> {
+        let block = resampler_block_samples(channels, from_rate, to_rate);
+        if block > MAX_RESAMPLER_SAMPLES {
+            return Err(PluginError::non_retryable(format!(
+                "cannot resample {channels} channels from {from_rate} Hz to {to_rate} Hz: it \
+                 takes blocks of {block} samples, over the {MAX_RESAMPLER_SAMPLES} allowed. \
+                 Set `mono: true`, or re-encode the file at a standard rate such as 48000 Hz"
+            )));
+        }
+        memory.grow_blocking(block * RESAMPLER_BYTES_PER_SAMPLE)?;
         let resampler = Fft::<f64>::new(
             from_rate as usize,
             to_rate as usize,
@@ -1085,6 +1376,7 @@ mod tests {
             Some("wav"),
             &cfg,
             DurationLimit::Reject(2),
+            &Bounds::default(),
             &cancelled,
         )
         .expect_err("one frame past the ceiling");
@@ -1098,6 +1390,7 @@ mod tests {
             Some("wav"),
             &cfg,
             DurationLimit::Reject(2),
+            &Bounds::default(),
             &cancelled,
         )
         .expect("at the ceiling");
@@ -1412,10 +1705,293 @@ mod tests {
             Some("wav"),
             cfg,
             cfg.duration_limit(),
+            &Bounds::default(),
             &Arc::new(AtomicBool::new(false)),
         )
         .expect("extraction succeeds")
         .wav
+    }
+
+    /// A small WAV whose header claims `rate` and `channels`, whatever the data is.
+    fn forged_wav(rate: u32, channels: u16, frames: usize) -> Vec<u8> {
+        let data_len = frames * usize::from(channels);
+        let mut out = Vec::new();
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36 + data_len as u32).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        out.extend_from_slice(&channels.to_le_bytes());
+        out.extend_from_slice(&rate.to_le_bytes());
+        out.extend_from_slice(&rate.wrapping_mul(u32::from(channels)).to_le_bytes());
+        out.extend_from_slice(&channels.to_le_bytes()); // block align, 8-bit samples
+        out.extend_from_slice(&8u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&(data_len as u32).to_le_bytes());
+        out.resize(44 + data_len, 128);
+        out
+    }
+
+    fn try_extract(
+        data: Vec<u8>,
+        cfg: serde_json::Value,
+        bounds: &Bounds,
+    ) -> Result<Extracted, PluginError> {
+        let cfg = VideoAudioConfig::parse(cfg).expect("config");
+        extract(
+            data,
+            "audio/wav",
+            Some("wav"),
+            &cfg,
+            cfg.duration_limit(),
+            bounds,
+            &Arc::new(AtomicBool::new(false)),
+        )
+    }
+
+    /// The resampler's block can span a second of source audio, so a 4 KB file with a
+    /// forged rate used to take gigabytes.
+    #[test]
+    fn a_forged_sample_rate_is_refused_before_the_resampler_is_sized() {
+        for rate in [999, 768_001, 20_000_003, u32::MAX] {
+            let err = try_extract(
+                forged_wav(rate, 1, 4_000),
+                serde_json::json!({}),
+                &Bounds::default(),
+            )
+            .expect_err("forged rate");
+            assert!(
+                matches!(&err, PluginError::NonRetryable(m) if m.contains("sample rate of")),
+                "{rate}: {err:?}"
+            );
+        }
+        for rate in [1_000, 11_025, 22_254, 192_000, 767_999, 768_000] {
+            try_extract(
+                forged_wav(rate, 1, 4_000),
+                serde_json::json!({}),
+                &Bounds::default(),
+            )
+            .unwrap_or_else(|e| panic!("{rate} Hz is a usable rate: {e}"));
+        }
+    }
+
+    /// The WAV reader refuses such a file itself; an MP4 or CAF track gets here.
+    #[test]
+    fn a_forged_channel_count_is_refused() {
+        let declared = |channels| {
+            let mut params = AudioCodecParameters::new();
+            params.with_channels(symphonia::core::audio::Channels::Discrete(channels));
+            check_codec_params(&mut params)
+        };
+        let err = declared(65_000).expect_err("65,000 channels");
+        assert!(
+            matches!(&err, PluginError::NonRetryable(m) if m.contains("65000 audio channels")),
+            "{err:?}"
+        );
+        declared(64).expect("the widest real layout");
+        // What the decoder reports is held to the same limit.
+        assert!(check_source(48_000, MAX_CHANNELS + 1).is_err());
+    }
+
+    /// Within the accepted rates, many channels at a rate sharing no factor with the
+    /// output rate still multiply the block.
+    #[test]
+    fn a_resampler_block_past_the_ceiling_is_refused() {
+        // What rubato really allocates per block is what the ceiling is checked on.
+        for (from, to) in [(44_100, 16_000), (48_000, 44_100), (22_254, 16_000)] {
+            let fft = Fft::<f64>::new(
+                from as usize,
+                to as usize,
+                RESAMPLE_CHUNK,
+                2,
+                FixedSync::Both,
+            )
+            .expect("resampler");
+            let real = 2 * (fft.input_frames_max() + fft.output_frames_max());
+            assert_eq!(resampler_block_samples(2, from, to), real as u64);
+        }
+
+        let unlimited = MemoryLease::unlimited();
+        assert!(matches!(
+            StreamResampler::new(64, 767_999, 16_000, &unlimited).err(),
+            Some(PluginError::NonRetryable(m)) if m.contains("blocks of")
+        ));
+        for (channels, from) in [(64, 48_000), (64, 44_100), (8, 192_001), (2, 767_999)] {
+            StreamResampler::new(channels, from, 16_000, &unlimited)
+                .unwrap_or_else(|e| panic!("{channels} channels at {from} Hz: {e}"));
+        }
+    }
+
+    /// A tenant's `sample_rate` multiplied a small upload into gigabytes of WAV.
+    #[test]
+    fn the_output_is_bounded_by_the_worker_s_decode_limit() {
+        let limit = |max_decoded_bytes| Bounds {
+            decode: DecodeLimits {
+                max_decoded_bytes,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // 4 s at 1 kHz become 4 s at 384 kHz: 3 MB out of 4 KB.
+        let cfg = serde_json::json!({"sample_rate": 384_000});
+        let err = try_extract(forged_wav(1_000, 1, 4_000), cfg.clone(), &limit(1_000_000))
+            .expect_err("3 MB of output");
+        assert!(
+            matches!(&err, PluginError::InvalidInput(m)
+                if m.contains("PARSER_MAX_DECODED_MB") && m.contains("sample_rate")),
+            "{err:?}"
+        );
+        let out = try_extract(forged_wav(1_000, 1, 4_000), cfg, &limit(4 * 384_000 * 2))
+            .expect("exactly at the limit");
+        assert_eq!(out.wav.len(), 44 + 4 * 384_000 * 2);
+        // The pass-through path counts too.
+        assert!(
+            try_extract(
+                forged_wav(16_000, 1, 4_000),
+                serde_json::json!({}),
+                &limit(7_999)
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn the_output_is_drawn_from_the_worker_s_memory() {
+        let pool = meili_ingest_plugin_sdk::MemoryPool::with_wait(
+            64 << 20,
+            std::time::Duration::from_millis(5),
+        );
+        let bounds = Bounds {
+            memory: pool.lease(Arc::default()),
+            ..Default::default()
+        };
+        let run = || {
+            try_extract(
+                forged_wav(1_000, 1, 4_000),
+                serde_json::json!({"sample_rate": 384_000}),
+                &bounds,
+            )
+        };
+        let out = run().expect("room in the pool");
+        assert!(
+            pool.used() >= out.wav.len() as u64,
+            "{} leased",
+            pool.used()
+        );
+        bounds.memory.shrink(u64::MAX);
+        let neighbour = pool.lease(Arc::default());
+        neighbour.grow_blocking(63 << 20).expect("empty pool");
+        let err = run().expect_err("the pool is full");
+        assert!(err.is_retryable(), "{err:?}");
+    }
+
+    /// A QuickTime LPCM track declares its frames per packet as a u32, and the PCM
+    /// decoder allocates that many per channel up front.
+    #[test]
+    fn declared_codec_parameters_do_not_size_buffers() {
+        let mut params = AudioCodecParameters::new();
+        params.with_max_frames_per_packet(u64::from(u32::MAX));
+        check_codec_params(&mut params).expect("only a hint");
+        assert_eq!(params.max_frames_per_packet, Some(MAX_FRAMES_HINT));
+    }
+
+    /// Bits in the order Vorbis packs them: least significant first.
+    #[derive(Default)]
+    struct BitWriter {
+        bytes: Vec<u8>,
+        used: usize,
+    }
+
+    impl BitWriter {
+        fn put(&mut self, value: u32, width: u32) {
+            for i in 0..width {
+                if self.used.is_multiple_of(8) {
+                    self.bytes.push(0);
+                }
+                let bit = ((value >> i) & 1) as u8;
+                *self.bytes.last_mut().expect("a byte") |= bit << (self.used % 8);
+                self.used += 1;
+            }
+        }
+    }
+
+    /// Identification and setup headers with `count` codebooks of 2^`entries_exp`
+    /// entries, all of the same length, and a type 1 lookup of `dimensions`.
+    fn vorbis_headers(count: u32, entries_exp: u32, dimensions: u32) -> Vec<u8> {
+        let entries = 1u32 << entries_exp;
+        let mut out = b"\x01vorbis".to_vec();
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.push(1);
+        out.extend_from_slice(&44_100u32.to_le_bytes());
+        out.extend_from_slice(&[0; 12]);
+        out.extend_from_slice(&[0xb8, 1]);
+        out.extend_from_slice(b"\x05vorbis");
+        let mut bits = BitWriter::default();
+        bits.put(count - 1, 8);
+        for _ in 0..count {
+            bits.put(0x56_43_42, 24);
+            bits.put(dimensions, 16);
+            bits.put(entries, 24);
+            bits.put(1, 1); // ordered
+            bits.put(entries_exp - 1, 5);
+            bits.put(entries, entries_exp + 1);
+            bits.put(1, 4); // lookup type 1
+            bits.put(0, 32);
+            bits.put(0, 32);
+            bits.put(0, 4);
+            bits.put(0, 1);
+            let values = (1..=entries)
+                .take_while(|n| n.checked_pow(dimensions).is_some_and(|p| p <= entries))
+                .count();
+            bits.put(0, values as u32);
+        }
+        out.extend(bits.bytes);
+        out
+    }
+
+    /// The decoder caps one codebook at 16 MiB but reads up to 256 of them, each
+    /// costing some 30 bytes of header.
+    #[test]
+    fn a_vorbis_header_declaring_gigabytes_of_codebooks_is_refused() {
+        let params = |headers: Vec<u8>| {
+            let mut params = AudioCodecParameters::new();
+            params
+                .for_codec(CODEC_ID_VORBIS)
+                .with_extra_data(headers.into_boxed_slice());
+            params
+        };
+        let hostile = vorbis_headers(256, 17, 32);
+        assert!(hostile.len() < 16 * 1024, "{} bytes", hostile.len());
+        let err = check_codec_params(&mut params(hostile)).expect_err("4 GiB of codebooks");
+        assert!(
+            matches!(&err, PluginError::NonRetryable(m) if m.contains("codebooks")),
+            "{err:?}"
+        );
+        // Every codebook is read, not only the first: the size adds up over them.
+        check_codec_params(&mut params(vorbis_headers(2, 13, 8))).expect("ordinary codebooks");
+        assert!(check_codec_params(&mut params(vorbis_headers(200, 13, 8))).is_err());
+        // The decoder agrees on where codebooks end: it gets past them, to the missing
+        // rest of the header.
+        let mut ordinary = params(vorbis_headers(2, 13, 8));
+        ordinary.with_sample_rate(44_100);
+        let err = symphonia::default::get_codecs()
+            .make_audio_decoder(&ordinary, &AudioDecoderOptions::default())
+            .err()
+            .expect("the setup header stops after its codebooks");
+        assert!(
+            matches!(&err, SymphoniaError::IoError(_)),
+            "the decoder stopped inside a codebook: {err}"
+        );
+    }
+
+    #[test]
+    fn a_packet_holding_the_whole_file_is_refused() {
+        let err = check_packet(MAX_PACKET_BYTES + 1).expect_err("a giant packet");
+        assert!(
+            matches!(&err, PluginError::NonRetryable(m) if m.contains("audio packet of")),
+            "{err:?}"
+        );
+        check_packet(48_000 * 8 * 3).expect("a second of 8-channel 24-bit audio");
     }
 
     #[test]
@@ -1468,7 +2044,8 @@ mod tests {
 
             let mut out = Cursor::new(Vec::new());
             {
-                let mut sink = Sink::new(&mut out, channels, rate, &cfg).expect("sink");
+                let mut sink =
+                    Sink::new(&mut out, channels, rate, &cfg, &Bounds::default()).expect("sink");
                 // Odd-sized pieces split frames across pushes.
                 for piece in samples.chunks(777) {
                     sink.push(piece).expect("push");
