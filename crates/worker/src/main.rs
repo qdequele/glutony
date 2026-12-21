@@ -17,8 +17,36 @@ use temporalio_sdk::runtime::worker_tuner::{FixedSizeSlotSupplier, TunerHolder};
 use temporalio_sdk::{Runtime, Worker, WorkerOptions};
 use tracing_subscriber::EnvFilter;
 
+fn main() -> anyhow::Result<()> {
+    // Before the runtime starts its threads.
+    limit_malloc_arenas();
+    run()
+}
+
+/// Let malloc use two arenas, unless the operator set `MALLOC_ARENA_MAX`.
+///
+/// glibc gives every thread its own arena, up to eight per core, and what a step frees
+/// stays in the arena of the thread it ran on: a worker that is within its memory budget
+/// can still grow past its limit. Other C libraries have no such arenas.
+fn limit_malloc_arenas() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        use std::ffi::c_int;
+        /// `M_ARENA_MAX` of glibc's `malloc.h`.
+        const M_ARENA_MAX: c_int = -8;
+        unsafe extern "C" {
+            fn mallopt(param: c_int, value: c_int) -> c_int;
+        }
+        if std::env::var_os("MALLOC_ARENA_MAX").is_none() {
+            // SAFETY: the signature is glibc's, both arguments are plain integers, and
+            // no other thread exists yet. A refusal (0) leaves malloc as it was.
+            unsafe { mallopt(M_ARENA_MAX, 2) };
+        }
+    }
+}
+
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn run() -> anyhow::Result<()> {
     let _ = dotenvy::dotenv();
     init_tracing();
     let config = WorkerConfig::from_env()?;
@@ -175,7 +203,8 @@ async fn main() -> anyhow::Result<()> {
     // Every running step, source fetch and archive draws its input and decoded values
     // from one budget, so work that is each within its limits cannot add up to more
     // than the process has.
-    let memory = meili_ingest_plugin_sdk::MemoryPool::new(config.memory_budget_bytes);
+    let memory = meili_ingest_plugin_sdk::MemoryPool::new(config.memory_budget_bytes)
+        .with_concurrency(config.max_concurrent_activities);
     let source_activities = SourceActivities::new(config.control_plane_url.clone(), blob.clone())
         .with_control_plane_token(config.control_plane_token.clone())
         .with_security(connection_key.clone(), fetch_policy)

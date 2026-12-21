@@ -34,6 +34,10 @@ use uuid::Uuid;
 
 use crate::activity::to_activity_error;
 
+/// How long a fetch may wait for memory at a time. After the longest download it still
+/// ends within the attempt (`RESOLVE_START_TO_CLOSE`), which does not heartbeat.
+const MEMORY_WAIT: std::time::Duration = std::time::Duration::from_secs(3 * 60);
+
 /// Shared state of the source-run activities.
 pub struct SourceActivities {
     /// HTTP client for the control plane.
@@ -478,7 +482,7 @@ impl SourceActivities {
         // only that a host is not allowed, never which hosts are.
         .listing_allowed_hosts(d.tenant_id.is_none())
         // Held until the items are staged.
-        .with_memory(self.memory.lease(Arc::default()));
+        .with_memory(self.memory.lease_waiting(Arc::default(), MEMORY_WAIT));
         let connector = match &d.location {
             Location::Url { .. } => UrlConnector,
         };

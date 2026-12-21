@@ -1428,14 +1428,16 @@ fn over_cap(what: &str, size: Option<u64>, max_bytes: u64) -> BlobError {
 }
 
 /// Slowest download of a URL or object ref that is not given up: at least `min_bytes`
-/// in every `window` spent waiting for the server. Time spent waiting for memory or
-/// for the store does not count.
+/// in every `window` spent waiting for the server, and no more than `longest` spent
+/// waiting for it in all. Time spent waiting for memory or for the store does not count.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FetchPace {
     /// Bytes each window has to bring.
     pub min_bytes: u64,
     /// Length of a window.
     pub window: Duration,
+    /// Longest the whole body may take.
+    pub longest: Duration,
 }
 
 /// A URL or object ref whose body is about to be read.
@@ -1458,6 +1460,8 @@ struct Body {
     max_bytes: u64,
     read: u64,
     pace: Option<FetchPace>,
+    /// Time waited for the server since the start.
+    waited_in_all: Duration,
     /// Time waited for the server, and bytes it sent, in the current window.
     waited: Duration,
     received: u64,
@@ -1483,6 +1487,7 @@ impl Body {
             max_bytes,
             read: 0,
             pace,
+            waited_in_all: Duration::ZERO,
             waited: Duration::ZERO,
             received: 0,
         })
@@ -1499,7 +1504,16 @@ impl Body {
             return Err(over_cap(&self.what, None, self.max_bytes));
         }
         if let Some(pace) = self.pace {
-            self.waited += asked.elapsed();
+            let waited = asked.elapsed();
+            self.waited_in_all += waited;
+            if self.waited_in_all >= pace.longest {
+                return Err(BlobError::Http(format!(
+                    "{}: too slow, not finished after {} s",
+                    self.what,
+                    pace.longest.as_secs()
+                )));
+            }
+            self.waited += waited;
             self.received += len;
             if self.waited >= pace.window {
                 if self.received < pace.min_bytes {
@@ -2198,20 +2212,17 @@ mod tests {
 
     #[tokio::test]
     async fn a_growing_buffer_counts_the_copy_it_makes() {
-        let pool = pool(1 << 30);
+        let pool = pool(8 * MIN_BUFFER as u64);
         let lease = pool.lease(Arc::default());
         let mut buf = LeasedBuf::with_capacity(&lease, 0);
         buf.extend(&[1; MIN_BUFFER], u64::MAX).await.unwrap();
         assert_eq!(lease.held(), MIN_BUFFER as u64);
-        // Room for the doubled buffer alone is not enough: both exist during the copy.
+        // Next to a large step there is room for the doubled buffer alone, which is not
+        // enough: both exist during the copy.
         let neighbour = pool.lease(Arc::default());
-        let left = pool.capacity() - pool.used();
-        neighbour
-            .grow(left - 2 * MIN_BUFFER as u64 + 1)
-            .await
-            .unwrap();
+        neighbour.grow(5 * MIN_BUFFER as u64).await.unwrap();
         assert!(buf.extend(&[1], u64::MAX).await.is_err());
-        neighbour.shrink(1);
+        drop(neighbour);
         buf.extend(&[1], u64::MAX).await.unwrap();
         assert_eq!(lease.held(), 2 * MIN_BUFFER as u64);
         assert_eq!(buf.into_vec().len(), MIN_BUFFER + 1);
@@ -2235,7 +2246,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_download_below_the_pace_is_given_up() {
+    async fn a_download_too_slow_or_too_long_is_given_up() {
         use tokio::io::AsyncWriteExt;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -2251,21 +2262,30 @@ mod tests {
                 });
             }
         });
-        let store = guarded(&base).with_fetch_pace(FetchPace {
-            min_bytes: 10_000,
-            window: Duration::from_millis(300),
-        });
         let http = reqwest::Client::new();
         let r = url_ref(format!("{base}/slow"));
-        let fetch = store.fetch_ref(&r, &http);
-        let err = tokio::time::timeout(Duration::from_secs(10), fetch)
-            .await
-            .expect("given up")
-            .expect_err("too slow");
-        assert!(
-            matches!(&err, BlobError::Http(m) if m.contains("too slow")),
-            "{err:?}"
-        );
+        let hour = Duration::from_secs(3600);
+        let window = Duration::from_millis(300);
+        for (min_bytes, longest, why) in [
+            (10_000, hour, "are needed"),
+            // Fast enough for each window, but it never ends.
+            (1, 3 * window, "not finished after"),
+        ] {
+            let store = guarded(&base).with_fetch_pace(FetchPace {
+                min_bytes,
+                window,
+                longest,
+            });
+            let fetch = store.fetch_ref(&r, &http);
+            let err = tokio::time::timeout(Duration::from_secs(10), fetch)
+                .await
+                .expect("given up")
+                .expect_err("too slow");
+            assert!(
+                matches!(&err, BlobError::Http(m) if m.contains(why)),
+                "{err:?}"
+            );
+        }
     }
 
     #[tokio::test]

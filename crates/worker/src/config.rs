@@ -157,8 +157,9 @@ pub fn archive_inflight_bytes(env: impl Fn(&str) -> Option<String>) -> anyhow::R
 pub const DEFAULT_MEMORY_BUDGET_BYTES: u64 = 1024 * MIB;
 
 /// `WORKER_MEMORY_BUDGET_MB`, in bytes: what the inputs and decoded values of all
-/// running steps may take together (default [`DEFAULT_MEMORY_BUDGET_BYTES`]). A step
-/// that finds it full waits, then is retried.
+/// running steps may take together (default [`DEFAULT_MEMORY_BUDGET_BYTES`]). A large
+/// step that finds it full waits for its turn; a small one never does
+/// ([`meili_ingest_plugin_sdk::memory`]).
 pub fn memory_budget_bytes(env: impl Fn(&str) -> Option<String>) -> anyhow::Result<u64> {
     Ok(positive_var(&env, "WORKER_MEMORY_BUDGET_MB")?
         .map_or(DEFAULT_MEMORY_BUDGET_BYTES, |n| n.saturating_mul(MIB)))
