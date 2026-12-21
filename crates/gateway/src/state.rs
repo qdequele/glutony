@@ -116,6 +116,15 @@ pub struct GatewayConfig {
     /// (`MAX_INFLIGHT_UPLOAD_MB`). `None` is twice `max_upload_mb`, `Some(0)` turns the
     /// budget off. See [`UploadBudget`].
     pub max_inflight_upload_mb: Option<usize>,
+    /// Memory the values and documents parsed from one JSON body may take, in MiB
+    /// (`MAX_JSON_DECODED_MB`, default 768). See [`crate::json_body`].
+    pub max_json_decoded_mb: usize,
+    /// Longest an ingest body may go without a new byte, in seconds
+    /// (`UPLOAD_IDLE_TIMEOUT_SECS`, default 30, `0` = off). See [`crate::body`].
+    pub upload_idle_timeout_secs: u64,
+    /// Lowest average rate an ingest body may arrive at, in KiB/s
+    /// (`UPLOAD_MIN_RATE_KB`, default 16, `0` = off). See [`crate::body`].
+    pub upload_min_rate_kb: u64,
     /// Shared secret that must be carried in `X-Meili-Envoy-Secret` for the `X-Meili-*`
     /// headers to be honoured (`ENVOY_TRUSTED_HEADER`). `None` = trust everyone (dev mode).
     pub envoy_trusted_header: Option<String>,
@@ -163,6 +172,9 @@ impl std::fmt::Debug for GatewayConfig {
             .field("default_index", &self.default_index)
             .field("max_upload_mb", &self.max_upload_mb)
             .field("max_inflight_upload_mb", &self.max_inflight_upload_mb)
+            .field("max_json_decoded_mb", &self.max_json_decoded_mb)
+            .field("upload_idle_timeout_secs", &self.upload_idle_timeout_secs)
+            .field("upload_min_rate_kb", &self.upload_min_rate_kb)
             .field(
                 "envoy_trusted_header",
                 &self.envoy_trusted_header.as_ref().map(|_| "<redacted>"),
@@ -197,6 +209,9 @@ impl Default for GatewayConfig {
             default_index: "documents".into(),
             max_upload_mb: 500,
             max_inflight_upload_mb: None,
+            max_json_decoded_mb: 768,
+            upload_idle_timeout_secs: 30,
+            upload_min_rate_kb: 16,
             envoy_trusted_header: None,
             blob_store_url: "file://./blobs".into(),
             inline_max_bytes: 1_048_576,
@@ -229,6 +244,12 @@ impl GatewayConfig {
                         .map_err(|e| anyhow::anyhow!("invalid MAX_INFLIGHT_UPLOAD_MB={v:?}: {e}"))
                 })
                 .transpose()?,
+            max_json_decoded_mb: env_parse("MAX_JSON_DECODED_MB", d.max_json_decoded_mb)?,
+            upload_idle_timeout_secs: env_parse(
+                "UPLOAD_IDLE_TIMEOUT_SECS",
+                d.upload_idle_timeout_secs,
+            )?,
+            upload_min_rate_kb: env_parse("UPLOAD_MIN_RATE_KB", d.upload_min_rate_kb)?,
             envoy_trusted_header: env_opt("ENVOY_TRUSTED_HEADER"),
             blob_store_url: env_or("BLOB_STORE_URL", &d.blob_store_url),
             inline_max_bytes: env_parse("INLINE_MAX_BYTES", d.inline_max_bytes)?,
@@ -285,6 +306,11 @@ impl GatewayConfig {
         Ok(())
     }
 
+    /// [`GatewayConfig::max_json_decoded_mb`] in bytes.
+    pub fn max_json_decoded_bytes(&self) -> u64 {
+        (self.max_json_decoded_mb as u64).saturating_mul(1024 * 1024)
+    }
+
     /// Maximum request body size in bytes.
     pub fn max_upload_bytes(&self) -> usize {
         self.max_upload_mb.saturating_mul(1024 * 1024)
@@ -319,13 +345,16 @@ const BUDGET_UNIT: usize = 1024;
 
 /// A byte-weighted bound on the request bodies the ingest routes hold at once.
 ///
-/// The ingest routes buffer the whole body before anything else, so without a bound a
-/// few concurrent maximum-size uploads exhaust the gateway's memory. Each request is
+/// The ingest routes buffer the whole body, so without a bound a few concurrent
+/// maximum-size uploads exhaust the gateway's memory. Each request is
 /// charged its declared `Content-Length`, or the whole upload limit when it declares
 /// none, before its body is read, and holds that charge until its response is built.
 /// One that does not fit waits up to [`UPLOAD_BUDGET_WAIT`] (in arrival order), then
 /// is refused with a 503. The budget is never smaller than the upload limit, so an
 /// idle gateway always admits one request.
+///
+/// A JSON body takes more once parsed than on the wire: its [`UploadReservation`] grows
+/// with what the parser holds.
 #[derive(Clone)]
 pub struct UploadBudget {
     permits: Option<Arc<tokio::sync::Semaphore>>,
@@ -390,17 +419,26 @@ impl UploadBudget {
 
     /// Reserve room for a body that declares `declared` bytes (`None`: unknown, charged
     /// the whole upload limit). The reservation is released when the guard drops.
-    pub async fn admit(
-        &self,
-        declared: Option<u64>,
-    ) -> Result<Option<tokio::sync::OwnedSemaphorePermit>, GatewayError> {
-        let Some(permits) = &self.permits else {
-            return Ok(None);
-        };
+    pub async fn admit(&self, declared: Option<u64>) -> Result<UploadReservation, GatewayError> {
         let bytes = declared.map_or(self.max_charge, |d| {
             usize::try_from(d).map_or(self.max_charge, |d| d.min(self.max_charge))
         });
         let units = budget_units(bytes).min(self.total_units);
+        Ok(UploadReservation {
+            permit: self.acquire(units).await?,
+            units,
+            budget: self.clone(),
+        })
+    }
+
+    /// Take `units` more, waiting up to the budget's wait. `None`: the budget is off.
+    async fn acquire(
+        &self,
+        units: u32,
+    ) -> Result<Option<tokio::sync::OwnedSemaphorePermit>, GatewayError> {
+        let Some(permits) = &self.permits else {
+            return Ok(None);
+        };
         match tokio::time::timeout(self.wait, permits.clone().acquire_many_owned(units)).await {
             Ok(Ok(permit)) => Ok(Some(permit)),
             // The semaphore is never closed.
@@ -409,6 +447,55 @@ impl UploadBudget {
                 "the gateway is holding as many uploads as it can; retry later".into(),
             )),
         }
+    }
+}
+
+/// A reservation grows by about this much at a time (1 MiB), so a parser does not take
+/// the semaphore for every value.
+const RESERVATION_STEP_UNITS: u32 = 1024;
+
+/// One request's share of the [`UploadBudget`], given back when it drops.
+#[derive(Debug)]
+pub struct UploadReservation {
+    budget: UploadBudget,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    units: u32,
+}
+
+impl UploadReservation {
+    /// Grow the reservation until it covers `bytes`; it never shrinks. Waits like
+    /// [`UploadBudget::admit`] when other requests hold the room, then fails with a 503.
+    /// What could not fit an idle gateway is a 413 at once. Blocks: call it from the
+    /// blocking pool.
+    pub fn cover_blocking(&mut self, bytes: u64) -> Result<(), GatewayError> {
+        if self.permit.is_none() {
+            return Ok(());
+        }
+        let wanted = budget_units(usize::try_from(bytes).unwrap_or(usize::MAX));
+        if wanted <= self.units {
+            return Ok(());
+        }
+        let total = self.budget.total_units;
+        if wanted > total {
+            return Err(GatewayError::TooLarge(format!(
+                "the JSON body takes more memory once parsed than the {} MiB the gateway \
+                 may hold for uploads (MAX_INFLIGHT_UPLOAD_MB); nothing was ingested. Send \
+                 the documents in several requests, or upload them as a file (multipart \
+                 `file` field)",
+                total / 1024
+            )));
+        }
+        // Ahead of the need, by a share of what is held, so a small body takes little.
+        let ahead = self
+            .units
+            .saturating_add((self.units / 2).min(RESERVATION_STEP_UNITS));
+        let more = wanted.max(ahead).min(total) - self.units;
+        let extra = tokio::runtime::Handle::current().block_on(self.budget.acquire(more))?;
+        if let (Some(held), Some(extra)) = (self.permit.as_mut(), extra) {
+            held.merge(extra);
+        }
+        self.units += more;
+        Ok(())
     }
 }
 
@@ -1356,13 +1443,10 @@ mod tests {
         // Off: everything is admitted.
         let off = UploadBudget::new(None, MIB, wait);
         let held: Vec<_> = admit_unbounded(&off, 8).await;
-        assert!(held.iter().all(Option::is_none));
+        assert!(held.iter().all(|r| r.permit.is_none()));
     }
 
-    async fn admit_unbounded(
-        budget: &UploadBudget,
-        n: usize,
-    ) -> Vec<Option<tokio::sync::OwnedSemaphorePermit>> {
+    async fn admit_unbounded(budget: &UploadBudget, n: usize) -> Vec<UploadReservation> {
         let mut held = Vec::new();
         for _ in 0..n {
             held.push(budget.admit(None).await.expect("unbounded"));

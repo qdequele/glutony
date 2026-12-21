@@ -14,13 +14,16 @@ use std::collections::HashMap;
 
 use axum::body::Bytes;
 use axum::extract::{FromRequest, FromRequestParts, Multipart, Request};
-use axum::http::header::{CONTENT_DISPOSITION, CONTENT_TYPE};
+use axum::http::header::{CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode};
 use serde::de::DeserializeOwned;
 
+use crate::body::{BodyPace, BodyWatch, read_body};
 use crate::error::GatewayError;
-use crate::extract::{Extracted, extract_payload, is_multipart};
+use crate::extract::{Extracted, extract_payload, is_multipart, payload_from_form, read_form};
+use crate::json_body::JsonBudget;
+use crate::state::{AppState, UploadReservation};
 
 /// The query string, deserialized like [`axum::extract::Query`], but refused with the
 /// gateway's JSON `400 bad_request` rather than axum's plain-text rejection, so every
@@ -87,21 +90,34 @@ pub fn content_disposition_filename(headers: &HeaderMap) -> Option<String> {
     })
 }
 
-/// Read the request body (multipart or bytes, honouring the body limit) and extract the
-/// ingest payload. `filename_hint` comes from `?filename=` or `Content-Disposition`.
-pub async fn read_payload(
+/// Take the request's share of the in-flight upload budget, then read its body
+/// (multipart or bytes, honouring the body limit and the pace of [`crate::body`]) and
+/// extract the ingest payload. `filename_hint` comes from `?filename=` or
+/// `Content-Disposition`.
+///
+/// Call it once the request is known to be allowed to ingest at all. The reservation
+/// covers the payload: hold it until the response is built.
+pub async fn receive_payload(
+    state: &AppState,
     headers: &HeaderMap,
     query: &QueryParams,
     req: Request,
-) -> Result<Extracted, GatewayError> {
-    let content_type = headers
-        .get(CONTENT_TYPE)
+) -> Result<(Extracted, Option<UploadReservation>), GatewayError> {
+    let declared = headers
+        .get(CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
-    let filename_hint = query_param(query, "filename")
-        .map(str::to_string)
-        .or_else(|| content_disposition_filename(headers));
-    if is_multipart(content_type.as_deref()) {
+        .and_then(|v| v.parse::<u64>().ok());
+    let room = state.upload_budget.admit(declared).await?;
+    let budget = JsonBudget::new(state.config.max_json_decoded_bytes(), Some(room));
+
+    let content_type = headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok());
+    let watch = BodyWatch::new(BodyPace::from_config(&state.config));
+    let req = req.map(|body| watch.follow(body));
+    let limit = state.config.max_upload_bytes();
+    let (extracted, budget) = if is_multipart(content_type) {
+        let most = declared
+            .and_then(|len| usize::try_from(len).ok())
+            .map_or(limit, |len| len.min(limit));
         let mp = Multipart::from_request(req, &()).await.map_err(|e| {
             if e.status() == StatusCode::PAYLOAD_TOO_LARGE {
                 GatewayError::TooLarge("upload exceeds the configured size limit".into())
@@ -109,28 +125,24 @@ pub async fn read_payload(
                 GatewayError::BadRequest(format!("invalid multipart request: {}", e.body_text()))
             }
         })?;
-        return extract_payload(
-            content_type.as_deref(),
-            Bytes::new(),
-            Some(mp),
+        let form = watch.run(read_form(mp, most)).await?;
+        payload_from_form(form, budget).await?
+    } else {
+        let body = watch
+            .run(read_body(req.into_body(), declared, limit))
+            .await?;
+        let filename_hint = query_param(query, "filename")
+            .map(str::to_string)
+            .or_else(|| content_disposition_filename(headers));
+        extract_payload(
+            content_type,
+            Bytes::from(body),
             filename_hint.as_deref(),
+            budget,
         )
-        .await;
-    }
-    let body = Bytes::from_request(req, &()).await.map_err(|e| {
-        if e.status() == StatusCode::PAYLOAD_TOO_LARGE {
-            GatewayError::TooLarge("request body exceeds the configured size limit".into())
-        } else {
-            GatewayError::BadRequest(format!("cannot read request body: {}", e.body_text()))
-        }
-    })?;
-    extract_payload(
-        content_type.as_deref(),
-        body,
-        None,
-        filename_hint.as_deref(),
-    )
-    .await
+        .await?
+    };
+    Ok((extracted, budget.into_room()))
 }
 
 #[cfg(test)]

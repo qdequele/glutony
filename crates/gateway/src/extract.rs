@@ -5,13 +5,16 @@
 //! (magic bytes win over headers, SPEC §10).
 
 use axum::extract::Multipart;
+use axum::extract::multipart::Field;
 use bytes::Bytes;
 use meili_ingest_plugin_sdk::{Blob, Document};
 use meili_ingest_router::detect_mime;
 use serde_json::Value;
 use uuid::Uuid;
 
+use crate::body::BodyBuffer;
 use crate::error::GatewayError;
+use crate::json_body::{JsonBudget, serialized_len};
 
 /// What the caller wants ingested.
 #[derive(Debug, Clone, PartialEq)]
@@ -151,30 +154,32 @@ pub fn is_json(content_type: Option<&str>) -> bool {
     essence == "application/json" || essence.ends_with("+json")
 }
 
-/// Extract the ingest payload from a request body.
+/// Extract the ingest payload from a request body that is not a multipart form (see
+/// [`payload_from_form`] for those).
 ///
-/// * `multipart` set → the multipart form is parsed (`file`, `url`, `s3`, `documents`,
-///   `index`, `pipeline`, `filename` fields);
-/// * else JSON content type → [`payload_from_json`];
+/// * JSON content type → [`payload_from_json`], parsed within `budget`;
 /// * else → raw body becomes a [`IngestPayload::File`] with `filename_hint` (from a
 ///   `Content-Disposition` header or `?filename=`) used for MIME detection.
+///
+/// `budget` comes back with the payload: it holds the memory the payload takes. Work on
+/// the blocking pool outlives a request whose client leaves, so the budget goes along.
 pub async fn extract_payload(
     content_type: Option<&str>,
     body: Bytes,
-    multipart: Option<Multipart>,
     filename_hint: Option<&str>,
-) -> Result<Extracted, GatewayError> {
-    if let Some(mp) = multipart {
-        return extract_multipart(mp).await;
-    }
+    budget: JsonBudget,
+) -> Result<(Extracted, JsonBudget), GatewayError> {
     if is_json(content_type) {
         if body.is_empty() {
             return Err(GatewayError::BadRequest("empty JSON body".into()));
         }
-        let value: Value = serde_json::from_slice(&body)?;
-        // The raw bytes are no longer needed: free them before the tree is converted.
-        drop(body);
-        return payload_from_json(value);
+        return parse_blocking(budget, move |budget| {
+            let value = budget.parse(&body)?;
+            // The raw bytes are no longer needed: free them before the tree is converted.
+            drop(body);
+            payload_from_json(value, budget)
+        })
+        .await;
     }
     if body.is_empty() {
         return Err(GatewayError::BadRequest(
@@ -182,13 +187,28 @@ pub async fn extract_payload(
                 .into(),
         ));
     }
-    Ok(Extracted {
-        // `Vec::from` takes over the buffer of a uniquely owned `Bytes` instead of
-        // copying it, so an upload is held once, not twice.
-        payload: detect_file_payload(Vec::from(body), filename_hint, content_type).await?,
-        index: None,
-        pipeline: None,
-    })
+    // `Vec::from` takes over the buffer of a uniquely owned `Bytes` instead of
+    // copying it, so an upload is held once, not twice.
+    let (payload, budget) =
+        detect_file_payload(Vec::from(body), filename_hint, content_type, budget).await?;
+    Ok((
+        Extracted {
+            payload,
+            index: None,
+            pipeline: None,
+        },
+        budget,
+    ))
+}
+
+/// Run `parse` on the blocking pool: it burns CPU and may wait for the budget.
+async fn parse_blocking<T: Send + 'static>(
+    mut budget: JsonBudget,
+    parse: impl FnOnce(&mut JsonBudget) -> Result<T, GatewayError> + Send + 'static,
+) -> Result<(T, JsonBudget), GatewayError> {
+    tokio::task::spawn_blocking(move || parse(&mut budget).map(|parsed| (parsed, budget)))
+        .await
+        .map_err(|e| GatewayError::Internal(format!("reading the payload failed: {e}")))?
 }
 
 /// [`file_payload`] for a request handler: above
@@ -199,15 +219,17 @@ async fn detect_file_payload(
     data: Vec<u8>,
     filename: Option<&str>,
     content_type_hint: Option<&str>,
-) -> Result<IngestPayload, GatewayError> {
+    budget: JsonBudget,
+) -> Result<(IngestPayload, JsonBudget), GatewayError> {
     if data.len() <= meili_ingest_router::DETECT_BLOCKING_THRESHOLD_BYTES {
-        return Ok(file_payload(data, filename, content_type_hint));
+        return Ok((file_payload(data, filename, content_type_hint), budget));
     }
     let filename = filename.map(str::to_owned);
     let hint = content_type_hint.map(str::to_owned);
-    tokio::task::spawn_blocking(move || file_payload(data, filename.as_deref(), hint.as_deref()))
-        .await
-        .map_err(|e| GatewayError::Internal(format!("MIME detection failed: {e}")))
+    parse_blocking(budget, move |_| {
+        Ok(file_payload(data, filename.as_deref(), hint.as_deref()))
+    })
+    .await
 }
 
 /// Build a [`IngestPayload::File`] running MIME detection.
@@ -227,79 +249,177 @@ pub fn file_payload(
     IngestPayload::File(Blob::new(data, mime, filename))
 }
 
-async fn extract_multipart(mut mp: Multipart) -> Result<Extracted, GatewayError> {
-    let mut file: Option<(Vec<u8>, Option<String>, Option<String>)> = None;
-    let mut url = None;
-    let mut s3 = None;
-    let mut documents: Option<String> = None;
-    let mut index = None;
-    let mut pipeline = None;
-    let mut filename_override = None;
-    let mut content_type = None;
+/// The fields of a multipart ingest form, as read off the wire.
+#[derive(Debug, Default)]
+pub struct UploadForm {
+    /// `file`: its bytes, filename and content type.
+    file: Option<(Vec<u8>, Option<String>, Option<String>)>,
+    url: Option<String>,
+    s3: Option<String>,
+    documents: Option<String>,
+    index: Option<String>,
+    pipeline: Option<String>,
+    filename: Option<String>,
+    content_type: Option<String>,
+}
 
-    while let Some(field) = mp.next_field().await? {
+/// Longest value of a form field other than `file` and `documents`: far above any URL,
+/// name or index uid.
+const MAX_TEXT_FIELD_BYTES: usize = 1024 * 1024;
+
+/// Largest form whose text fields may be in another charset than UTF-8: such a field is
+/// held twice, or more, while it is converted.
+const MAX_CONVERTED_FORM_BYTES: usize = 16 * 1024 * 1024;
+
+/// Read a multipart form of at most `most` bytes to its end (`file`, `url`, `s3`,
+/// `documents`, `index`, `pipeline`, `filename` and `content_type` fields).
+pub async fn read_form(mut mp: Multipart, most: usize) -> Result<UploadForm, GatewayError> {
+    let mut form = UploadForm::default();
+    while let Some(mut field) = mp.next_field().await? {
         let name = field.name().unwrap_or("").to_string();
         match name.as_str() {
             "file" => {
                 let filename = field.file_name().map(str::to_string);
                 let ct = field.content_type().map(str::to_string);
-                let data = field.bytes().await?;
-                file = Some((Vec::from(data), filename, ct));
+                // A repeated field replaces the first: never hold both.
+                form.file = None;
+                let mut data = BodyBuffer::new(most);
+                while let Some(chunk) = field.chunk().await? {
+                    data.push(&chunk)?;
+                }
+                form.file = Some((data.into_vec(), filename, ct));
             }
-            "url" => url = non_empty(field.text().await?),
-            "s3" => s3 = non_empty(field.text().await?),
-            "documents" => documents = non_empty(field.text().await?),
-            "index" => index = non_empty(field.text().await?),
-            "pipeline" => pipeline = non_empty(field.text().await?),
-            "filename" => filename_override = non_empty(field.text().await?),
-            "content_type" => content_type = non_empty(field.text().await?),
+            "url" => form.url = form_text(field, MAX_TEXT_FIELD_BYTES, most).await?,
+            "s3" => form.s3 = form_text(field, MAX_TEXT_FIELD_BYTES, most).await?,
+            "documents" => {
+                form.documents = None;
+                form.documents = form_text(field, most, most).await?;
+            }
+            "index" => form.index = form_text(field, MAX_TEXT_FIELD_BYTES, most).await?,
+            "pipeline" => form.pipeline = form_text(field, MAX_TEXT_FIELD_BYTES, most).await?,
+            "filename" => form.filename = form_text(field, MAX_TEXT_FIELD_BYTES, most).await?,
+            "content_type" => {
+                form.content_type = form_text(field, MAX_TEXT_FIELD_BYTES, most).await?
+            }
             other => {
                 tracing::debug!(field = other, "ignoring unknown multipart field");
                 // Drain the field so the stream stays consistent.
-                let _ = field.bytes().await?;
+                while field.chunk().await?.is_some() {}
             }
         }
     }
+    Ok(form)
+}
 
-    let payload = if let Some((data, filename, ct)) = file {
-        let filename = filename_override.or(filename);
-        detect_file_payload(data, filename.as_deref(), ct.as_deref()).await?
-    } else if let Some(url) = url {
-        IngestPayload::Url {
+/// Turn a form into its payload; `documents` is parsed within `budget`.
+pub async fn payload_from_form(
+    form: UploadForm,
+    budget: JsonBudget,
+) -> Result<(Extracted, JsonBudget), GatewayError> {
+    let UploadForm {
+        filename,
+        content_type,
+        index,
+        pipeline,
+        ..
+    } = form;
+    let (payload, budget) = if let Some((data, part_name, ct)) = form.file {
+        let filename = filename.or(part_name);
+        detect_file_payload(data, filename.as_deref(), ct.as_deref(), budget).await?
+    } else if let Some(url) = form.url {
+        let payload = IngestPayload::Url {
             url,
-            filename: filename_override,
+            filename,
             content_type,
-        }
-    } else if let Some(uri) = s3 {
-        IngestPayload::S3 {
+        };
+        (payload, budget)
+    } else if let Some(uri) = form.s3 {
+        let payload = IngestPayload::S3 {
             uri,
-            filename: filename_override,
+            filename,
             content_type,
-        }
-    } else if let Some(text) = documents {
-        let value: Value = serde_json::from_str(&text).map_err(|e| {
-            GatewayError::BadRequest(format!("`documents` field is not valid JSON: {e}"))
-        })?;
-        IngestPayload::Documents(documents_from_json(value)?)
+        };
+        (payload, budget)
+    } else if let Some(text) = form.documents {
+        parse_blocking(budget, move |budget| {
+            let value = budget.parse(text.as_bytes()).map_err(|e| match e {
+                GatewayError::BadRequest(e) => GatewayError::BadRequest(format!(
+                    "`documents` field is not valid JSON: {}",
+                    e.trim_start_matches("invalid JSON: ")
+                )),
+                other => other,
+            })?;
+            drop(text);
+            let documents = documents_from_json(value, budget)?;
+            budget.cover_staging(&documents)?;
+            Ok(IngestPayload::Documents(documents))
+        })
+        .await?
     } else {
         return Err(GatewayError::BadRequest(
             "multipart form must contain a `file`, `url`, `s3` or `documents` field".into(),
         ));
     };
-    Ok(Extracted {
-        payload,
-        index,
-        pipeline,
-    })
+    Ok((
+        Extracted {
+            payload,
+            index,
+            pipeline,
+        },
+        budget,
+    ))
 }
 
-fn non_empty(s: String) -> Option<String> {
-    let t = s.trim();
-    if t.is_empty() {
-        None
-    } else {
-        Some(t.to_string())
+/// The text of a form field of at most `max` bytes, trimmed; `None` when blank. `form`
+/// bounds the whole form.
+async fn form_text(
+    mut field: Field<'_>,
+    max: usize,
+    form: usize,
+) -> Result<Option<String>, GatewayError> {
+    let name = field.name().unwrap_or("").to_string();
+    let converted = field.content_type().is_some_and(|ct| {
+        let ct = ct.to_ascii_lowercase();
+        ct.contains("charset=") && !ct.contains("utf-8") && !ct.contains("utf8")
+    });
+    if converted && form <= MAX_CONVERTED_FORM_BYTES {
+        return Ok(trimmed(field.text().await?));
     }
+    let mut data = BodyBuffer::new(max);
+    while let Some(chunk) = field.chunk().await? {
+        data.push(&chunk).map_err(|e| match e {
+            GatewayError::TooLarge(_) => {
+                GatewayError::TooLarge(format!("form field `{name}` is longer than {max} bytes"))
+            }
+            other => other,
+        })?;
+    }
+    let mut data = data.into_vec();
+    // ASCII reads the same in the charsets a client labels a text field with. A large
+    // field is not repaired either: that can make it three times as long.
+    if (converted && !data.is_ascii())
+        || (data.len() > MAX_CONVERTED_FORM_BYTES && std::str::from_utf8(&data).is_err())
+    {
+        return Err(GatewayError::BadRequest(format!(
+            "form field `{name}` must be valid UTF-8 in a form over {} MiB",
+            MAX_CONVERTED_FORM_BYTES / (1024 * 1024)
+        )));
+    }
+    if data.starts_with(b"\xef\xbb\xbf") {
+        data.drain(..3);
+    }
+    // Taken over, not copied, unless it has to be repaired.
+    let text = String::from_utf8(data)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+    Ok(trimmed(text))
+}
+
+/// `s` trimmed in place, since it can be most of the body; `None` when blank.
+fn trimmed(mut s: String) -> Option<String> {
+    s.truncate(s.trim_end().len());
+    let blank = s.len() - s.trim_start().len();
+    s.drain(..blank);
+    (!s.is_empty()).then_some(s)
 }
 
 /// A caller's `content_type` hint as a routable MIME: parameters dropped, aliases
@@ -310,43 +430,62 @@ fn mime_hint(hint: &str) -> Option<String> {
     (!mime.is_empty() && mime != "application/octet-stream").then_some(mime)
 }
 
-fn str_field(obj: &serde_json::Map<String, Value>, key: &str) -> Option<String> {
-    obj.get(key)
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
+/// Take a string out of `obj`, [`trimmed`].
+fn take_str(obj: &mut serde_json::Map<String, Value>, key: &str) -> Option<String> {
+    match obj.remove(key) {
+        Some(Value::String(s)) => trimmed(s),
+        _ => None,
+    }
 }
 
 /// Parse a JSON body: `{url}`, `{s3}`, `{documents:[...]}`, `{items:[...]}` (batch), a bare
-/// array of documents; `index` and `pipeline` keys are returned alongside.
-pub fn payload_from_json(value: Value) -> Result<Extracted, GatewayError> {
+/// array of documents; `index` and `pipeline` keys are returned alongside. What the
+/// payload takes on top of `value`, staging it included, is counted in `budget`.
+pub fn payload_from_json(value: Value, budget: &mut JsonBudget) -> Result<Extracted, GatewayError> {
+    let extracted = extracted_from_json(value, budget)?;
+    // The items of a batch are staged one at a time.
+    match &extracted.payload {
+        IngestPayload::Documents(documents) => budget.cover_staging(documents)?,
+        IngestPayload::Batch(items) => {
+            for item in items {
+                if let IngestPayload::Documents(documents) = &item.payload {
+                    budget.cover_staging(documents)?;
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(extracted)
+}
+
+fn extracted_from_json(value: Value, budget: &mut JsonBudget) -> Result<Extracted, GatewayError> {
     match value {
         Value::Array(_) => Ok(Extracted {
-            payload: IngestPayload::Documents(documents_from_json(value)?),
+            payload: IngestPayload::Documents(documents_from_json(value, budget)?),
             index: None,
             pipeline: None,
         }),
         Value::Object(mut obj) => {
-            let index = str_field(&obj, "index");
-            let pipeline = str_field(&obj, "pipeline");
+            let index = take_str(&mut obj, "index");
+            let pipeline = take_str(&mut obj, "pipeline");
             // Items and documents are taken out of the parsed tree, never cloned: a
             // body near the upload limit is held once.
             let payload = if let Some(items) = obj.remove("items") {
                 let Value::Array(items) = items else {
                     return Err(GatewayError::BadRequest("`items` must be an array".into()));
                 };
+                budget.charge_vec::<BatchItem>(items.len())?;
                 let mut out = Vec::with_capacity(items.len());
                 for (i, item) in items.into_iter().enumerate() {
-                    let Value::Object(fields) = item else {
+                    let Value::Object(mut fields) = item else {
                         return Err(GatewayError::BadRequest(format!(
                             "items[{i}] must be an object"
                         )));
                     };
-                    let index = str_field(&fields, "index");
-                    let pipeline = str_field(&fields, "pipeline");
-                    let payload = single_from_object(fields)
-                        .map_err(|e| GatewayError::BadRequest(format!("items[{i}]: {e}")))?;
+                    let index = take_str(&mut fields, "index");
+                    let pipeline = take_str(&mut fields, "pipeline");
+                    let payload = single_from_object(fields, budget)
+                        .map_err(|e| named(&format!("items[{i}]"), e))?;
                     out.push(BatchItem {
                         payload,
                         index,
@@ -355,7 +494,7 @@ pub fn payload_from_json(value: Value) -> Result<Extracted, GatewayError> {
                 }
                 IngestPayload::Batch(out)
             } else {
-                single_from_object(obj)?
+                single_from_object(obj, budget)?
             };
             Ok(Extracted {
                 payload,
@@ -369,20 +508,29 @@ pub fn payload_from_json(value: Value) -> Result<Extracted, GatewayError> {
     }
 }
 
+/// Say which element a bad request is about; a refusal for size is about the whole body.
+fn named(element: &str, e: GatewayError) -> GatewayError {
+    match e {
+        GatewayError::BadRequest(e) => GatewayError::BadRequest(format!("{element}: {e}")),
+        other => other,
+    }
+}
+
 /// `{url}` / `{s3}` / `{documents}` object → a single (non-batch) payload.
 fn single_from_object(
     mut obj: serde_json::Map<String, Value>,
+    budget: &mut JsonBudget,
 ) -> Result<IngestPayload, GatewayError> {
-    let filename = str_field(&obj, "filename");
-    let content_type = str_field(&obj, "content_type");
-    if let Some(url) = str_field(&obj, "url") {
+    let filename = take_str(&mut obj, "filename");
+    let content_type = take_str(&mut obj, "content_type");
+    if let Some(url) = take_str(&mut obj, "url") {
         return Ok(IngestPayload::Url {
             url,
             filename,
             content_type,
         });
     }
-    if let Some(uri) = str_field(&obj, "s3") {
+    if let Some(uri) = take_str(&mut obj, "s3") {
         return Ok(IngestPayload::S3 {
             uri,
             filename,
@@ -390,15 +538,19 @@ fn single_from_object(
         });
     }
     if let Some(docs) = obj.remove("documents") {
-        return Ok(IngestPayload::Documents(documents_from_json(docs)?));
+        return Ok(IngestPayload::Documents(documents_from_json(docs, budget)?));
     }
     Err(GatewayError::BadRequest(
         "JSON body must contain `url`, `s3`, `documents` or `items`".into(),
     ))
 }
 
-/// Convert a JSON array (or a single object) into [`Document`]s.
-pub fn documents_from_json(value: Value) -> Result<Vec<Document>, GatewayError> {
+/// Convert a JSON array (or a single object) into [`Document`]s. What they take on top of
+/// `value` is counted in `budget`.
+pub fn documents_from_json(
+    value: Value,
+    budget: &mut JsonBudget,
+) -> Result<Vec<Document>, GatewayError> {
     let items = match value {
         Value::Array(a) => a,
         v @ Value::Object(_) => vec![v],
@@ -413,26 +565,29 @@ pub fn documents_from_json(value: Value) -> Result<Vec<Document>, GatewayError> 
             "`documents` must not be empty".into(),
         ));
     }
-    items
-        .into_iter()
-        .enumerate()
-        .map(|(i, v)| {
-            document_from_json(v)
-                .map_err(|e| GatewayError::BadRequest(format!("documents[{i}]: {e}")))
-        })
-        .collect()
+    budget.charge_vec::<Document>(items.len())?;
+    let mut documents = Vec::with_capacity(items.len());
+    for (i, item) in items.into_iter().enumerate() {
+        let document =
+            document_from_json(item, budget).map_err(|e| named(&format!("documents[{i}]"), e))?;
+        documents.push(document);
+    }
+    Ok(documents)
 }
 
 /// One JSON object → [`Document`]: `id` from `id` (string or number, sanitised to
 /// `[A-Za-z0-9_-]`) or generated when missing, `null` or blank;
 /// `title` from `title`; `content` from `content`/`text`/`body` (string) or all string
 /// values joined by a space; every other key goes into `fields`.
-pub fn document_from_json(value: Value) -> Result<Document, GatewayError> {
+pub fn document_from_json(value: Value, budget: &mut JsonBudget) -> Result<Document, GatewayError> {
     let Value::Object(mut obj) = value else {
         return Err(GatewayError::BadRequest(
             "each document must be a JSON object".into(),
         ));
     };
+    // An id is at most 511 bytes once sanitised, but a longer one is copied first.
+    let id_len = obj.get("id").and_then(Value::as_str).map_or(0, str::len);
+    budget.charge_heap(id_len.max(uuid::fmt::Hyphenated::LENGTH))?;
     let id = match obj.remove("id") {
         Some(Value::String(s)) if !s.trim().is_empty() => {
             meili_ingest_plugin_sdk::sanitize_id(s.trim())
@@ -441,31 +596,46 @@ pub fn document_from_json(value: Value) -> Result<Document, GatewayError> {
         Some(Value::Number(n)) => meili_ingest_plugin_sdk::sanitize_id(&n.to_string()),
         // A blank id is no id, as for an uploaded JSON file.
         Some(Value::Null | Value::String(_)) | None => Uuid::new_v4().to_string(),
+        // Named by its type: the value itself can be most of the body.
         Some(other) => {
+            let kind = match other {
+                Value::Array(_) => "an array",
+                Value::Object(_) => "an object",
+                _ => "a boolean",
+            };
             return Err(GatewayError::BadRequest(format!(
-                "`id` must be a string or number, got {other}"
+                "`id` must be a string or number, got {kind}"
             )));
         }
     };
     let title = match obj.remove("title") {
         Some(Value::String(s)) => Some(s),
         Some(Value::Null) | None => None,
-        Some(other) => Some(other.to_string()),
-    };
-    let mut content = None;
-    for key in ["content", "text", "body"] {
-        if let Some(Value::String(s)) = obj.get(key) {
-            content = Some(s.clone());
-            obj.remove(key);
-            break;
+        Some(other) => {
+            // The text doubles as it is written.
+            budget.charge(serialized_len(&other)?.saturating_mul(2))?;
+            Some(other.to_string())
         }
-    }
-    let content = content.unwrap_or_else(|| {
-        obj.values()
-            .filter_map(Value::as_str)
-            .collect::<Vec<_>>()
-            .join(" ")
-    });
+    };
+    let named = ["content", "text", "body"]
+        .into_iter()
+        .find(|key| obj.get(*key).is_some_and(Value::is_string));
+    let content = match named.and_then(|key| obj.remove(key)) {
+        Some(Value::String(s)) => s,
+        _ => {
+            let texts = || obj.values().filter_map(Value::as_str);
+            let len = texts().map(|t| t.len() + 1).sum();
+            budget.charge_heap(len)?;
+            let mut joined = String::with_capacity(len);
+            for (i, text) in texts().enumerate() {
+                if i > 0 {
+                    joined.push(' ');
+                }
+                joined.push_str(text);
+            }
+            joined
+        }
+    };
     Ok(Document {
         id,
         title,
@@ -482,6 +652,33 @@ mod tests {
     use axum::extract::FromRequest;
     use axum::http::{Request, header};
     use serde_json::json;
+
+    fn budget() -> JsonBudget {
+        JsonBudget::new(u64::MAX, None)
+    }
+
+    // The functions under test, without a memory bound.
+    async fn extract_payload(
+        content_type: Option<&str>,
+        body: Bytes,
+        multipart: Option<Multipart>,
+        filename_hint: Option<&str>,
+    ) -> Result<Extracted, GatewayError> {
+        let done = match multipart {
+            Some(mp) => payload_from_form(read_form(mp, 1 << 24).await?, budget()).await,
+            None => super::extract_payload(content_type, body, filename_hint, budget()).await,
+        };
+        done.map(|(extracted, _)| extracted)
+    }
+    fn payload_from_json(value: Value) -> Result<Extracted, GatewayError> {
+        super::payload_from_json(value, &mut budget())
+    }
+    fn documents_from_json(value: Value) -> Result<Vec<Document>, GatewayError> {
+        super::documents_from_json(value, &mut budget())
+    }
+    fn document_from_json(value: Value) -> Result<Document, GatewayError> {
+        super::document_from_json(value, &mut budget())
+    }
 
     const PDF_MAGIC: &[u8] =
         b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n1 0 obj\n<< /Type /Catalog >>\nendobj\n";
@@ -1172,6 +1369,52 @@ mod tests {
             extract_payload(None, Bytes::new(), Some(mp), None).await,
             Err(GatewayError::BadRequest(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn multipart_text_fields_are_bounded_and_keep_their_charset() {
+        async fn text(
+            charset: &str,
+            value: &[u8],
+            form: usize,
+        ) -> Result<UploadForm, GatewayError> {
+            let mut body = format!(
+                "--B\r\nContent-Disposition: form-data; name=\"index\"\r\n\
+                 Content-Type: text/plain{charset}\r\n\r\n"
+            )
+            .into_bytes();
+            body.extend_from_slice(value);
+            body.extend_from_slice(b"\r\n--B--\r\n");
+            let req = Request::builder()
+                .method("POST")
+                .header(header::CONTENT_TYPE, "multipart/form-data; boundary=B")
+                .body(Body::from(body))
+                .unwrap();
+            read_form(Multipart::from_request(req, &()).await.unwrap(), form).await
+        }
+        let latin1 = "; charset=ISO-8859-1";
+        let small = 1024;
+        let large = MAX_CONVERTED_FORM_BYTES + 1;
+        for (charset, value, form, expected) in [
+            ("", &b" plain "[..], small, "plain"),
+            (
+                "; charset=UTF-8",
+                "\u{feff}\u{e9}t\u{e9}".as_bytes(),
+                large,
+                "\u{e9}t\u{e9}",
+            ),
+            ("", b"a\xffb", small, "a\u{fffd}b"),
+            (latin1, b"\xe9t\xe9", small, "\u{e9}t\u{e9}"),
+            (latin1, b"ascii", large, "ascii"),
+        ] {
+            let form = text(charset, value, form).await.unwrap();
+            assert_eq!(form.index.as_deref(), Some(expected), "{charset}");
+        }
+        let err = text(latin1, b"\xe9", large).await.unwrap_err();
+        assert!(matches!(err, GatewayError::BadRequest(m) if m.contains("UTF-8")));
+        let long = vec![b'a'; MAX_TEXT_FIELD_BYTES + 1];
+        let err = text("", &long, large).await.unwrap_err();
+        assert!(matches!(err, GatewayError::TooLarge(m) if m.contains("`index`")));
     }
 
     #[tokio::test]

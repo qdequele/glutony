@@ -7,11 +7,13 @@
 //! library exposes the router so it can be exercised in tests without a network.
 
 pub mod auth;
+pub mod body;
 pub mod connections;
 pub mod context;
 pub mod error;
 pub mod extract;
 pub mod handlers;
+pub mod json_body;
 pub mod lab;
 pub mod preflight;
 pub mod routes;
@@ -126,26 +128,13 @@ async fn refuse_declared_oversize(limit: usize, req: Request, next: Next) -> Res
     next.run(req).await
 }
 
-/// Hold a share of the in-flight upload budget (`MAX_INFLIGHT_UPLOAD_MB`) from before
-/// an ingest route reads its body until its response is built, or answer 503.
-async fn admit_upload(State(state): State<AppState>, req: Request, next: Next) -> Response {
-    let declared = req
-        .headers()
-        .get(CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<u64>().ok());
-    match state.upload_budget.admit(declared).await {
-        Ok(_reservation) => next.run(req).await,
-        Err(e) => e.into_response(),
-    }
-}
-
 /// Build the axum router with every route of SPEC §4 plus `GET /health`, the body
 /// limits (`MAX_UPLOAD_MB`, `MAX_INFLIGHT_UPLOAD_MB`) and request tracing.
 pub fn router(state: AppState) -> Router {
     let limit = state.config.max_upload_bytes();
     let cors = cors_layer(&state.config.cors_allow_origins);
-    // The routes that buffer a whole upload, behind the in-flight body budget.
+    // The routes that buffer a whole upload. Each checks the request's context, then
+    // takes its share of the in-flight body budget (`handlers::receive_payload`).
     let ingest = Router::new()
         .route("/ingest", post(handlers::ingest::ingest))
         .route("/ingest/batch", post(handlers::ingest::ingest_batch))
@@ -166,11 +155,7 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/indexes/{index_uid}/ingest/pipeline/{name}",
             post(handlers::pipeline::ingest_into_index_with_pipeline),
-        )
-        .route_layer(axum::middleware::from_fn_with_state(
-            state.clone(),
-            admit_upload,
-        ));
+        );
     let router = Router::new()
         .route("/health", get(health))
         .merge(ingest)
@@ -578,6 +563,9 @@ pub mod test_support {
         })
     }
 }
+
+#[cfg(test)]
+mod upload_tests;
 
 #[cfg(test)]
 mod tests {
