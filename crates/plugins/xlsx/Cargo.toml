@@ -18,6 +18,11 @@ calamine = { workspace = true, features = ["dates"] }
 chrono.workspace = true
 # Zip-bomb guard: inflate the workbook once, capped, before calamine reads it.
 zip.workspace = true
+# `.ods` content is read cell by cell here: calamine expands repeated cells and rows
+# into a dense grid while opening the file.
+quick-xml.workspace = true
+# `.xls` streams are measured before calamine opens them. Same version as calamine.
+cfb = "0.16"
 
 [dev-dependencies]
 rust_xlsxwriter = "0.105"

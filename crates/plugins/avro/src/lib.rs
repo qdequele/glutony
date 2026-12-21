@@ -51,7 +51,7 @@ use apache_avro::schema::{
     InnerDecimalSchema, NamesRef, NamespaceRef, ResolvedSchema, Schema, UnionSchema, UuidSchema,
 };
 use apache_avro::types::Value as Av;
-use apache_avro::{Codec, Decimal as AvDecimal, Reader};
+use apache_avro::{Codec, Decimal as AvDecimal, Reader, util};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::{DateTime, NaiveTime};
@@ -59,6 +59,7 @@ use meili_ingest_plugin_json::limits::NODE_BYTES;
 use meili_ingest_plugin_json::{
     DecodeBudget, DecodeLimits, FlattenConfig, documents_from_values, id_stem,
 };
+use meili_ingest_plugin_sdk::MemoryLease;
 use meili_ingest_plugin_sdk::prelude::*;
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -353,7 +354,16 @@ struct Measure<'a> {
     record: usize,
     nodes: u64,
     size: u64,
+    /// Schema nodes entered and not yet left, as apache-avro's decoder counts them.
+    depth: usize,
 }
+
+/// Deepest nesting read in one record, in schema nodes (a union, and a named type
+/// used again, each count for one). It is the depth past which apache-avro refuses a
+/// record. A recursive type nests as deep as the data says, or endlessly when nothing
+/// ends it, so the walk that measures a record stops there too, before the decoder
+/// sees the record.
+const MAX_DEPTH: usize = util::DEFAULT_MAX_DECODE_RECURSION_DEPTH;
 
 /// The error for record `record` (1-based) that cannot be read.
 fn invalid_record(record: usize, why: &dyn std::fmt::Display) -> PluginError {
@@ -428,7 +438,26 @@ impl Measure<'_> {
         }
     }
 
+    /// Charge the value of `schema` at the start of `data`, and consume it.
     fn walk(
+        &mut self,
+        schema: &Schema,
+        namespace: NamespaceRef,
+        data: &mut &[u8],
+    ) -> Result<(), PluginError> {
+        if self.depth >= MAX_DEPTH {
+            return Err(self.invalid(&format!(
+                "it nests more than {MAX_DEPTH} levels deep, the most this worker decodes; \
+                 flatten the nested or recursive type before writing the file"
+            )));
+        }
+        self.depth += 1;
+        let walked = self.walk_node(schema, namespace, data);
+        self.depth -= 1;
+        walked
+    }
+
+    fn walk_node(
         &mut self,
         schema: &Schema,
         namespace: NamespaceRef,
@@ -636,6 +665,7 @@ fn decode_payload(
     data: &[u8],
     max_records: Option<usize>,
     limits: DecodeLimits,
+    memory: MemoryLease,
     cancelled: &Arc<AtomicBool>,
 ) -> Result<Vec<Value>, PluginError> {
     // apache-avro reads and validates the header (magic, schema, codec, marker),
@@ -658,7 +688,7 @@ fn decode_payload(
         PluginError::InvalidInput(format!("{NAME}: invalid Avro writer schema: {e}"))
     })?;
 
-    let mut budget = DecodeBudget::new(limits, NAME);
+    let mut budget = DecodeBudget::new(limits, NAME).with_memory(memory);
     let mut out = Vec::new();
     let bad_block = |why: &dyn std::fmt::Display| {
         PluginError::InvalidInput(format!("{NAME}: invalid Avro block: {why}"))
@@ -706,6 +736,7 @@ fn decode_payload(
                 record,
                 nodes: 0,
                 size: 0,
+                depth: 0,
             };
             measure.walk(&schema, None, &mut walked)?;
             let size = measure.size;
@@ -821,7 +852,13 @@ impl Plugin for AvroParserPlugin {
         let ctx = ctx.clone();
         // Decoding and flattening are CPU-bound: keep them off the async runtime.
         let docs = run_blocking(move || {
-            let roots = decode_payload(&data, max_records, limits, &ctx.cancellation_flag())?;
+            let roots = decode_payload(
+                &data,
+                max_records,
+                limits,
+                ctx.memory().clone(),
+                &ctx.cancellation_flag(),
+            )?;
             drop(data);
             let items = roots
                 .into_iter()
@@ -1369,6 +1406,109 @@ mod tests {
         out
     }
 
+    /// Run `f` on a thread with the stack of a blocking worker thread.
+    fn on_a_worker_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(f)
+            .unwrap()
+            .join()
+            .unwrap()
+    }
+
+    fn decode(data: Vec<u8>) -> Result<Vec<Value>, PluginError> {
+        on_a_worker_stack(move || {
+            let cancelled = Arc::new(AtomicBool::new(false));
+            decode_payload(
+                &data,
+                None,
+                DecodeLimits::default(),
+                MemoryLease::unlimited(),
+                &cancelled,
+            )
+        })
+    }
+
+    #[test]
+    fn a_record_nested_past_the_depth_limit_is_refused() {
+        // Each 0x02 picks the second branch: one more nested record. Without the limit
+        // the walk goes 600 levels deep, which overflows a worker stack; the wording
+        // also tells our refusal from the decoder's.
+        let schema =
+            r#"{"type":"record","name":"N","fields":[{"name":"next","type":["null","N"]}]}"#;
+        let mut record = vec![0x02; 200];
+        record.push(0);
+        let err = decode(raw_ocf(schema, 1, &record)).unwrap_err();
+        assert!(
+            matches!(&err, PluginError::InvalidInput(m) if m.contains("nests more than 32 levels")),
+            "{err}"
+        );
+
+        // A record takes three levels here (record, union, reference): nine nested ones
+        // stay under the limit.
+        let mut record = vec![0x02; 9];
+        record.push(0);
+        assert_eq!(decode(raw_ocf(schema, 1, &record)).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_type_that_contains_itself_is_refused_without_reading_a_byte() {
+        // Nothing ends this record, and no byte is needed to go one level deeper.
+        // Without the limit this overflows the stack, which aborts the test process.
+        let schema = r#"{"type":"record","name":"N","fields":[{"name":"n","type":"N"}]}"#;
+        let data = raw_ocf(schema, 1, &[]);
+        assert!(data.len() < 200, "{} bytes", data.len());
+        let err = decode(data).unwrap_err();
+        assert!(
+            matches!(&err, PluginError::InvalidInput(m) if m.contains("nests more than 32 levels")),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn the_deepest_record_the_decoder_reads_is_still_read() {
+        let nested = |levels: usize| {
+            let mut ty = r#""int""#.to_string();
+            for _ in 0..levels {
+                ty = format!(r#"{{"type":"array","items":{ty}}}"#);
+            }
+            let schema =
+                format!(r#"{{"type":"record","name":"R","fields":[{{"name":"a","type":{ty}}}]}}"#);
+            // One item per array, the int 1, then the zero count that ends each array.
+            let mut record = vec![0x02; levels + 1];
+            record.extend(vec![0; levels]);
+            raw_ocf(&schema, 1, &record)
+        };
+        // The record and the int take a level each.
+        assert_eq!(decode(nested(MAX_DEPTH - 2)).unwrap().len(), 1);
+        let err = decode(nested(MAX_DEPTH - 1)).unwrap_err();
+        assert!(err.to_string().contains("nests more than"), "{err}");
+    }
+
+    #[test]
+    fn a_deeply_nested_schema_does_not_overflow_a_worker_stack() {
+        // serde_json refuses JSON nested past 128 levels, which bounds every walk over
+        // the schema itself: parsing, resolving names, dropping it.
+        for (open, close) in [
+            (r#"{"type":"array","items":"#, "}"),
+            (r#"{"type":"map","values":"#, "}"),
+        ] {
+            for levels in [120, 5_000] {
+                let ty = format!("{}\"int\"{}", open.repeat(levels), close.repeat(levels));
+                let schema = format!(
+                    r#"{{"type":"record","name":"R","fields":[{{"name":"a","type":{ty}}}]}}"#
+                );
+                // An empty outer array or map.
+                let got = decode(raw_ocf(&schema, 1, &[0]));
+                if levels == 120 {
+                    assert_eq!(got.unwrap().len(), 1);
+                } else {
+                    assert!(matches!(got, Err(PluginError::InvalidInput(_))), "{got:?}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn one_record_over_the_byte_limit_is_refused_before_it_is_decoded() {
         // One record of four arrays of a million nulls: a null takes no bytes, so
@@ -1392,7 +1532,9 @@ mod tests {
             ..DecodeLimits::default()
         };
         let cancelled = Arc::new(AtomicBool::new(false));
-        let (out, peak) = meter::peak_during(|| decode_payload(&data, None, limits, &cancelled));
+        let (out, peak) = meter::peak_during(|| {
+            decode_payload(&data, None, limits, MemoryLease::unlimited(), &cancelled)
+        });
         let err = out.expect_err("over the limit");
         assert!(
             matches!(&err, PluginError::InvalidInput(m) if m.contains("PARSER_MAX_DECODED_MB")),
@@ -1543,6 +1685,7 @@ mod tests {
             record: 1,
             nodes: 0,
             size: 0,
+            depth: 0,
         };
         let mut walked = encoded.as_slice();
         measure.walk(&schema, None, &mut walked).unwrap();
@@ -1587,17 +1730,38 @@ mod tests {
                 .map(|r| convert(r.unwrap(), Some(&schema), resolved.get_names(), None))
                 .collect();
             let cancelled = Arc::new(AtomicBool::new(false));
-            let got = decode_payload(&data, None, DecodeLimits::default(), &cancelled).unwrap();
+            let got = decode_payload(
+                &data,
+                None,
+                DecodeLimits::default(),
+                MemoryLease::unlimited(),
+                &cancelled,
+            )
+            .unwrap();
             assert_eq!(got.len(), 3, "{codec:?}");
             assert_eq!(got, expected, "{codec:?}");
-            let two = decode_payload(&data, Some(2), DecodeLimits::default(), &cancelled).unwrap();
+            let two = decode_payload(
+                &data,
+                Some(2),
+                DecodeLimits::default(),
+                MemoryLease::unlimited(),
+                &cancelled,
+            )
+            .unwrap();
             assert_eq!(two.len(), 2, "{codec:?}");
 
             // A block whose sync marker was overwritten is refused.
             let mut bad = data.clone();
             let last = bad.len() - 1;
             bad[last] ^= 0xff;
-            let err = decode_payload(&bad, None, DecodeLimits::default(), &cancelled).unwrap_err();
+            let err = decode_payload(
+                &bad,
+                None,
+                DecodeLimits::default(),
+                MemoryLease::unlimited(),
+                &cancelled,
+            )
+            .unwrap_err();
             assert!(matches!(err, PluginError::InvalidInput(_)), "{err}");
         }
     }

@@ -14,16 +14,28 @@
 //!
 //! `sheets` restricts extraction to the named sheets; `max_rows` caps the rows read
 //! per sheet.
+//!
+//! What a workbook takes once decoded is bounded by the worker's [`DecodeLimits`]
+//! (`PARSER_MAX_ROWS`, `PARSER_MAX_DECODED_MB`): a few KB can repeat a long string or a
+//! wide row into gigabytes, so every cell, field and line is charged before it is copied.
 
-use std::collections::{BTreeMap, HashSet};
+use std::borrow::Cow;
+use std::collections::HashSet;
 use std::io::Cursor;
 
-use calamine::{Data, DataRef, Reader, Sheets};
-use meili_ingest_plugin_sdk::DecodeLimits;
+use calamine::{Data, Reader, Sheets, Xls, Xlsb, Xlsx};
+use meili_ingest_plugin_sdk::limits::NODE_BYTES;
 use meili_ingest_plugin_sdk::prelude::*;
+use meili_ingest_plugin_sdk::{DecodeBudget, DecodeLimits};
 use serde::Deserialize;
 
+mod cells;
+mod ods;
+mod ooxml;
+mod xls;
 mod zip_budget;
+
+use cells::SheetCells;
 
 /// Plugin name, as referenced by `steps[].plugin`.
 pub const NAME: &str = "xlsx_extractor";
@@ -111,6 +123,24 @@ impl Default for Config {
     }
 }
 
+impl Config {
+    /// Whether the sheet named `name` is extracted.
+    fn wants(&self, name: &str) -> bool {
+        self.sheets
+            .as_ref()
+            .is_none_or(|wanted| wanted.iter().any(|w| w == name))
+    }
+
+    /// An empty sheet keeping the rows of the sheet named `name` that are extracted.
+    fn new_sheet(&self, name: &str) -> SheetCells {
+        if !self.wants(name) {
+            return SheetCells::keeping(Some(0));
+        }
+        let header = usize::from(self.has_headers && self.mode == Mode::Row);
+        SheetCells::keeping(self.max_rows.map(|max| max.saturating_add(header)))
+    }
+}
+
 fn parse_config(value: serde_json::Value) -> Result<Config, PluginError> {
     if value.is_null() {
         return Ok(Config::default());
@@ -134,38 +164,43 @@ fn base_meta(blob: &Blob) -> DocumentMeta {
 }
 
 /// Cell → JSON. `None` for empty cells, empty strings and error cells.
-fn cell_value(cell: &Data) -> Option<serde_json::Value> {
+fn cell_value(cell: Data) -> Option<serde_json::Value> {
     use serde_json::Value;
     match cell {
         Data::Empty | Data::Error(_) => None,
-        Data::Int(i) => Some(Value::from(*i)),
+        Data::Int(i) => Some(Value::from(i)),
         Data::Float(f) => {
             // Excel stores every number as a float; keep integers as integers.
             if f.fract() == 0.0 && f.abs() < 9_007_199_254_740_992.0 {
-                Some(Value::from(*f as i64))
+                Some(Value::from(f as i64))
             } else {
-                serde_json::Number::from_f64(*f).map(Value::Number)
+                serde_json::Number::from_f64(f).map(Value::Number)
             }
         }
         Data::String(s) => {
-            let s = s.trim();
-            (!s.is_empty()).then(|| Value::String(s.to_owned()))
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else if trimmed.len() == s.len() {
+                Some(Value::String(s))
+            } else {
+                Some(Value::String(trimmed.to_owned()))
+            }
         }
-        Data::Bool(b) => Some(Value::Bool(*b)),
+        Data::Bool(b) => Some(Value::Bool(b)),
         Data::DateTime(dt) => Some(Value::String(match dt.as_datetime() {
             Some(naive) => naive.format("%Y-%m-%dT%H:%M:%S").to_string(),
             None => dt.to_string(),
         })),
-        Data::DateTimeIso(s) | Data::DurationIso(s) => Some(Value::String(s.clone())),
+        Data::DateTimeIso(s) | Data::DurationIso(s) => Some(Value::String(s)),
     }
 }
 
-/// Cell → display text (empty for empty/error cells).
-fn cell_text(cell: &Data) -> String {
-    match cell_value(cell) {
-        Some(serde_json::Value::String(s)) => s,
-        Some(other) => other.to_string(),
-        None => String::new(),
+/// Display text of a cell value.
+fn value_text(value: serde_json::Value) -> String {
+    match value {
+        serde_json::Value::String(s) => s,
+        other => other.to_string(),
     }
 }
 
@@ -213,77 +248,60 @@ fn sheet_error(name: &str, e: impl std::fmt::Display) -> PluginError {
     PluginError::NonRetryable(format!("failed to read sheet {name:?}: {e}"))
 }
 
-/// The non-empty cells of one sheet, keyed by absolute (0-based) row, then column.
-///
-/// calamine's `worksheet_range` builds a dense grid spanning the outermost cells, so
-/// a few-KB file with a value in `A1` and another in `XFD1048576` asks for ~1.7e10
-/// cells (hundreds of GB), and a single stray value on the last row of a 30-column
-/// sheet for ~1 GB. Keeping only the cells that exist makes memory proportional to
-/// the sheet's content. Rows and column indices keep the dense range's conventions:
-/// the first row is the first row holding a cell, and columns are counted from the
-/// leftmost column holding a cell.
-#[derive(Debug, Default)]
-struct SheetCells {
-    rows: BTreeMap<u32, BTreeMap<u32, Data>>,
-    /// Leftmost column holding a cell.
-    first_col: u32,
-    /// Rightmost column holding a cell.
-    last_col: u32,
+/// Why a workbook cannot be opened.
+fn unreadable(e: impl std::fmt::Display) -> PluginError {
+    PluginError::NonRetryable(format!("failed to open spreadsheet: {e}"))
 }
 
-impl SheetCells {
-    fn insert(&mut self, (row, col): (u32, u32), value: Data) {
-        if self.rows.is_empty() || col < self.first_col {
-            self.first_col = col;
-        }
-        if self.rows.is_empty() || col > self.last_col {
-            self.last_col = col;
-        }
-        self.rows.entry(row).or_default().insert(col, value);
-    }
+/// Memory of one field besides its value: its key.
+const KEY_BYTES: u64 = size_of::<String>() as u64;
 
-    /// Number of columns between the leftmost and rightmost cells, both included.
-    fn width(&self) -> usize {
-        if self.rows.is_empty() {
-            0
-        } else {
-            (self.last_col - self.first_col) as usize + 1
-        }
-    }
+/// A workbook ready to be read sheet by sheet.
+enum Workbook<'a> {
+    Calamine(Box<Sheets<Cursor<Cow<'a, [u8]>>>>),
+    /// `.ods`: read whole by [`ods`], in sheet order.
+    Ods(Vec<(String, SheetCells)>),
+}
 
-    /// Absolute index of the first row holding a cell.
-    fn first_row(&self) -> u32 {
-        self.rows.keys().next().copied().unwrap_or(0)
+/// Open the workbook in `data`, whatever its name or MIME type says it is. Returns the
+/// memory calamine takes to hold it too, when it reads all of it up front.
+fn open<'a>(
+    data: &'a [u8],
+    cfg: &Config,
+    budget: &mut DecodeBudget,
+) -> Result<(Workbook<'a>, u64), PluginError> {
+    if data.starts_with(xls::MAGIC) {
+        let prepared = xls::prepare(data, budget)?;
+        let workbook = Xls::new(Cursor::new(prepared.file.into())).map_err(unreadable)?;
+        return Ok((
+            Workbook::Calamine(Box::new(Sheets::Xls(workbook))),
+            prepared.grid_bytes,
+        ));
     }
-
-    /// The cells of one row as text, indexed from [`Self::first_col`], with gaps as
-    /// empty strings and no trailing empty cells.
-    fn row_texts(&self, row: &BTreeMap<u32, Data>) -> Vec<String> {
-        let width = row
-            .keys()
-            .next_back()
-            .map_or(0, |last| (last - self.first_col) as usize + 1);
-        let mut texts = vec![String::new(); width];
-        for (col, cell) in row {
-            texts[(col - self.first_col) as usize] = cell_text(cell);
-        }
-        while texts.last().is_some_and(String::is_empty) {
-            texts.pop();
-        }
-        texts
+    // The formats in the order `open_workbook_auto` tries them.
+    ooxml::check_styles(data, budget)?;
+    if let Ok(workbook) = Xlsx::new(Cursor::new(data.into())) {
+        return Ok((Workbook::Calamine(Box::new(Sheets::Xlsx(workbook))), 0));
     }
+    let xlsb = ooxml::without_names(data)?.map_or(Cow::Borrowed(data), Cow::Owned);
+    if let Ok(workbook) = Xlsb::new(Cursor::new(xlsb)) {
+        return Ok((Workbook::Calamine(Box::new(Sheets::Xlsb(workbook))), 0));
+    }
+    let sheets = ods::read(data, budget, |name| cfg.new_sheet(name))?;
+    Ok((Workbook::Ods(sheets), 0))
 }
 
 /// Read the non-empty cells of `sheet`.
 ///
 /// `.xlsx`/`.xlsm` and `.xlsb` sheets are streamed cell by cell, so no dense grid is
-/// ever built for them. calamine has no such reader for `.xls` and `.ods`: it builds
-/// their grids while opening the workbook, so they are read from that range.
+/// ever built for them. calamine has no such reader for `.xls`: it builds its grids
+/// while opening the workbook (see [`xls`]), so they are read from that range.
 fn read_sheet<RS: std::io::Read + std::io::Seek>(
     workbook: &mut Sheets<RS>,
     sheet: &str,
+    mut cells: SheetCells,
+    budget: &mut DecodeBudget,
 ) -> Result<SheetCells, PluginError> {
-    let mut cells = SheetCells::default();
     match workbook {
         Sheets::Xlsx(xlsx) => {
             let mut reader = match xlsx.worksheet_cells_reader(sheet) {
@@ -294,7 +312,7 @@ fn read_sheet<RS: std::io::Read + std::io::Seek>(
                 Err(e) => return Err(sheet_error(sheet, e)),
             };
             while let Some(cell) = reader.next_cell().map_err(|e| sheet_error(sheet, e))? {
-                push_cell(&mut cells, cell.get_position(), cell.get_value());
+                cells.push(budget, sheet, cell.get_position(), cell.get_value())?;
             }
         }
         Sheets::Xlsb(xlsb) => {
@@ -302,7 +320,7 @@ fn read_sheet<RS: std::io::Read + std::io::Seek>(
                 .worksheet_cells_reader(sheet)
                 .map_err(|e| sheet_error(sheet, e))?;
             while let Some(cell) = reader.next_cell().map_err(|e| sheet_error(sheet, e))? {
-                push_cell(&mut cells, cell.get_position(), cell.get_value());
+                cells.push(budget, sheet, cell.get_position(), cell.get_value())?;
             }
         }
         Sheets::Xls(_) | Sheets::Ods(_) => {
@@ -311,47 +329,78 @@ fn read_sheet<RS: std::io::Read + std::io::Seek>(
                 .map_err(|e| sheet_error(sheet, e))?;
             let (row0, col0) = range.start().unwrap_or((0, 0));
             for (row, col, cell) in range.used_cells() {
-                cells.insert((row0 + row as u32, col0 + col as u32), cell.clone());
+                let (row, col) = (row0 + row as u32, col0 + col as u32);
+                cells.insert_rows(budget, row..row + 1, &[(col..col + 1, cell)])?;
             }
         }
     }
     Ok(cells)
 }
 
-/// Keep a streamed cell unless it is empty (a styled cell with no value): the same
-/// cells `worksheet_range` keeps.
-fn push_cell(cells: &mut SheetCells, pos: (u32, u32), value: &DataRef<'_>) {
-    if !matches!(value, DataRef::Empty) {
-        cells.insert(pos, Data::from(value.clone()));
+/// The names of the columns, from the header row when there is one (taken out of
+/// `cells`). Several copies of the header texts are made to tell them apart.
+fn read_names(
+    cfg: &Config,
+    cells: &mut SheetCells,
+    budget: &mut DecodeBudget,
+) -> Result<Vec<String>, PluginError> {
+    let mut headers = Vec::new();
+    if cfg.has_headers
+        && let Some((_, row)) = cells.rows.pop_first()
+    {
+        for (col, cell) in row {
+            if let Some(value) = cell_value(cell) {
+                let text = value_text(value);
+                budget.add_bytes(3 * text.len() as u64)?;
+                headers.resize((col - cells.first_col()) as usize, String::new());
+                headers.push(text);
+            }
+        }
+    }
+    let width = cells.width();
+    budget.add_bytes(2 * KEY_BYTES * width as u64)?;
+    Ok(column_names(&headers, width))
+}
+
+/// What the documents of one sheet share.
+struct SheetInfo<'a> {
+    /// Id of the workbook.
+    base: &'a str,
+    name: &'a str,
+    /// Metadata of the workbook, and the sheet's name and number.
+    meta: DocumentMeta,
+}
+
+impl SheetInfo<'_> {
+    /// Bytes of the id and metadata each document of the sheet copies.
+    fn document_bytes(&self) -> u64 {
+        // The id adds the row number, and separators, to these two names.
+        let id = self.base.len() + name_id_part(self.name).len() + 24;
+        let meta = &self.meta;
+        let texts = [&meta.source, &meta.filename, &meta.mime, &meta.section];
+        let texts: usize = texts.into_iter().flatten().map(String::len).sum();
+        (id + texts) as u64
     }
 }
 
-/// Build the documents for one sheet in row mode.
+/// Build the documents for one sheet in row mode, freeing each row as it goes.
 fn extract_rows(
     ctx: &ActivityContext,
     cfg: &Config,
-    base: &str,
-    meta: &DocumentMeta,
-    sheet_index: usize,
-    sheet: &str,
-    cells: &SheetCells,
+    info: &SheetInfo<'_>,
+    mut cells: SheetCells,
+    budget: &mut DecodeBudget,
 ) -> Result<Vec<Document>, PluginError> {
     let first_row = cells.first_row() as usize;
-    let mut rows = cells.rows.iter();
-    let headers: Vec<String> = if cfg.has_headers {
-        rows.next()
-            .map(|(_, row)| cells.row_texts(row))
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    let names = column_names(&headers, cells.width());
+    let first_col = cells.first_col();
+    let names = read_names(cfg, &mut cells, budget)?;
     let header_offset = usize::from(cfg.has_headers);
-    let sheet_id = name_id_part(sheet);
-    let page = u32::try_from(sheet_index + 1).ok();
+    let sheet_id = name_id_part(info.name);
+    let row_field = KEY_BYTES + "_row".len() as u64 + NODE_BYTES;
+    let document_bytes = info.document_bytes() + row_field;
 
     let mut docs = Vec::new();
-    for (read, (&row, row_cells)) in rows.enumerate() {
+    for (read, (row, row_cells)) in cells.rows.into_iter().enumerate() {
         ctx.check_cancelled()?;
         // Blank rows hold no cells but still count towards `max_rows`.
         let i = row as usize - first_row - header_offset;
@@ -360,32 +409,41 @@ fn extract_rows(
         }
         let row_number = row as usize + 1;
         if read > 0 && read.is_multiple_of(HEARTBEAT_EVERY) {
-            ctx.heartbeat(format!("{sheet} row {row_number}"));
+            ctx.heartbeat(format!("{} row {row_number}", info.name));
         }
         let mut fields = serde_json::Map::new();
-        let mut parts = Vec::new();
-        for (&col, cell) in row_cells {
+        let mut content = String::new();
+        for (col, cell) in row_cells {
             let Some(value) = cell_value(cell) else {
                 continue;
             };
+            let name = &names[(col - first_col) as usize];
+            let number;
             let text = match &value {
-                serde_json::Value::String(s) => s.clone(),
-                other => other.to_string(),
+                serde_json::Value::String(s) => s.as_str(),
+                other => {
+                    number = other.to_string();
+                    number.as_str()
+                }
             };
-            parts.push(text);
-            let col = (col - cells.first_col) as usize;
-            fields.insert(names[col].clone(), value);
+            // The value was charged when its cell was read.
+            budget.add_bytes(KEY_BYTES + (name.len() + text.len() + 1) as u64)?;
+            if !fields.is_empty() {
+                content.push(' ');
+            }
+            content.push_str(text);
+            fields.insert(name.clone(), value);
         }
-        if parts.is_empty() {
+        if fields.is_empty() {
             continue;
         }
+        budget.add_rows(1)?;
+        budget.add_bytes(document_bytes)?;
+        content.shrink_to_fit();
         fields.insert("_row".into(), serde_json::Value::from(row_number));
-        let mut doc =
-            Document::with_id(format!("{base}_{sheet_id}_r{row_number}"), parts.join(" "));
+        let mut doc = Document::with_id(format!("{}_{sheet_id}_r{row_number}", info.base), content);
         doc.fields = fields;
-        doc.meta = meta.clone();
-        doc.meta.section = Some(sheet.to_owned());
-        doc.meta.page = page;
+        doc.meta = info.meta.clone();
         docs.push(doc);
     }
     Ok(docs)
@@ -395,15 +453,15 @@ fn extract_rows(
 fn extract_sheet(
     ctx: &ActivityContext,
     cfg: &Config,
-    base: &str,
-    meta: &DocumentMeta,
-    sheet_index: usize,
-    sheet: &str,
-    cells: &SheetCells,
+    info: &SheetInfo<'_>,
+    cells: SheetCells,
+    budget: &mut DecodeBudget,
 ) -> Result<Option<Document>, PluginError> {
     let first_row = cells.first_row() as usize;
-    let mut lines = Vec::new();
-    for (read, (&row, row_cells)) in cells.rows.iter().enumerate() {
+    let first_col = cells.first_col();
+    let mut content = String::new();
+    let mut lines = 0usize;
+    for (read, (row, row_cells)) in cells.rows.into_iter().enumerate() {
         ctx.check_cancelled()?;
         // Blank rows hold no cells but still count towards `max_rows`.
         let i = row as usize - first_row;
@@ -411,72 +469,93 @@ fn extract_sheet(
             break;
         }
         if read > 0 && read.is_multiple_of(HEARTBEAT_EVERY) {
-            ctx.heartbeat(format!("{sheet} row {i}"));
+            ctx.heartbeat(format!("{} row {i}", info.name));
         }
         // Gaps become empty cells; rows shorter than the sheet have no dangling tabs.
-        let texts = cells.row_texts(row_cells);
-        if !texts.is_empty() {
-            lines.push(texts.join("\t"));
+        let mut line_col = None;
+        for (col, cell) in row_cells {
+            let text = cell_value(cell).map(value_text).unwrap_or_default();
+            if text.is_empty() {
+                continue;
+            }
+            let tabs = col - line_col.unwrap_or(first_col);
+            // One stray cell in the last column takes 16 KB of tabs.
+            budget.add_bytes(u64::from(tabs) + text.len() as u64 + 1)?;
+            if line_col.is_none() {
+                if lines > 0 {
+                    content.push('\n');
+                }
+                lines += 1;
+            }
+            content.extend(std::iter::repeat_n('\t', tabs as usize));
+            content.push_str(&text);
+            line_col = Some(col);
         }
     }
-    if lines.is_empty() {
+    if lines == 0 {
         return Ok(None);
     }
-    let mut doc = Document::with_id(format!("{base}_{}", name_id_part(sheet)), lines.join("\n"));
-    doc.title = Some(sheet.to_owned());
+    budget.add_rows(1)?;
+    let sheet_id = name_id_part(info.name);
+    let mut doc = Document::with_id(format!("{}_{sheet_id}", info.base), content);
+    doc.title = Some(info.name.to_owned());
     doc.fields
-        .insert("_rows".into(), serde_json::Value::from(lines.len()));
-    doc.meta = meta.clone();
-    doc.meta.section = Some(sheet.to_owned());
-    doc.meta.page = u32::try_from(sheet_index + 1).ok();
+        .insert("_rows".into(), serde_json::Value::from(lines));
+    doc.meta = info.meta.clone();
     Ok(Some(doc))
 }
 
 /// Whole synchronous extraction: open the workbook, read the selected sheets, build
 /// the documents. Runs inside [`run_blocking`] because zip inflation and sheet XML
-/// parsing are CPU-bound and calamine has no cancellation point inside a sheet.
-fn extract(ctx: &ActivityContext, blob: Blob, cfg: &Config) -> Result<Vec<Document>, PluginError> {
+/// parsing are CPU-bound, calamine has no cancellation point inside a sheet, and the
+/// budget may wait for memory other steps hold.
+fn extract(
+    ctx: &ActivityContext,
+    blob: Blob,
+    cfg: &Config,
+    limits: DecodeLimits,
+) -> Result<Vec<Document>, PluginError> {
     let base = base_id(&blob);
     let meta = base_meta(&blob);
+    let mut budget = DecodeBudget::new(limits, NAME).with_memory(ctx.memory().clone());
 
-    // `.xls` is not a zip and passes through; calamine bounds it by the BIFF format.
+    // `.xls` is not a zip and passes through: `open` bounds it.
     zip_budget::check(&blob.data, "spreadsheet", &LIMITS)?;
-    let mut workbook = calamine::open_workbook_auto_from_rs(Cursor::new(blob.data))
-        .map_err(|e| PluginError::NonRetryable(format!("failed to open spreadsheet: {e}")))?;
+    let (mut workbook, held) = open(&blob.data, cfg, &mut budget)?;
+    let names: Vec<String> = match &workbook {
+        Workbook::Calamine(workbook) => workbook.sheet_names(),
+        Workbook::Ods(sheets) => sheets.iter().map(|(name, _)| name.clone()).collect(),
+    };
 
     let mut docs = Vec::new();
-    for (sheet_index, sheet) in workbook.sheet_names().iter().enumerate() {
+    for (sheet_index, sheet) in names.iter().enumerate() {
         ctx.check_cancelled()?;
-        if cfg
-            .sheets
-            .as_ref()
-            .is_some_and(|wanted| !wanted.iter().any(|w| w == sheet))
-        {
+        if !cfg.wants(sheet) {
             continue;
         }
-        let cells = read_sheet(&mut workbook, sheet)?;
+        let cells = match &mut workbook {
+            Workbook::Calamine(workbook) => {
+                read_sheet(workbook, sheet, cfg.new_sheet(sheet), &mut budget)?
+            }
+            Workbook::Ods(sheets) => std::mem::take(&mut sheets[sheet_index].1),
+        };
+        let info = SheetInfo {
+            base: &base,
+            name: sheet,
+            meta: DocumentMeta {
+                section: Some(sheet.clone()),
+                page: u32::try_from(sheet_index + 1).ok(),
+                ..meta.clone()
+            },
+        };
         match cfg.mode {
-            Mode::Row => docs.extend(extract_rows(
-                ctx,
-                cfg,
-                &base,
-                &meta,
-                sheet_index,
-                sheet,
-                &cells,
-            )?),
-            Mode::Sheet => docs.extend(extract_sheet(
-                ctx,
-                cfg,
-                &base,
-                &meta,
-                sheet_index,
-                sheet,
-                &cells,
-            )?),
+            Mode::Row => docs.extend(extract_rows(ctx, cfg, &info, cells, &mut budget)?),
+            Mode::Sheet => docs.extend(extract_sheet(ctx, cfg, &info, cells, &mut budget)?),
         }
         ctx.heartbeat(format!("sheet {sheet} done"));
     }
+    drop(workbook);
+    ctx.memory().shrink(held);
     Ok(docs)
 }
 
@@ -537,8 +616,9 @@ impl Plugin for XlsxExtractorPlugin {
         let cfg = parse_config(config)?;
         let blob = input.into_bytes()?;
 
+        let limits = self.limits;
         let ctx = ctx.clone();
-        let docs = run_blocking(move || extract(&ctx, blob, &cfg)).await??;
+        let docs = run_blocking(move || extract(&ctx, blob, &cfg, limits)).await??;
 
         tracing::debug!(
             plugin = NAME,
