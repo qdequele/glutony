@@ -12,11 +12,21 @@
 //!   single document is produced, titled after the first `#` heading.
 //! * `front_matter: true` (default) parses a leading `---` YAML block into `fields`
 //!   (a `title` key becomes the document title).
+//!
+//! The front matter is copied onto every section and YAML aliases repeat their value,
+//! so a small file can ask for gigabytes: everything built is charged to the worker's
+//! [`DecodeLimits`] first. A line that opens more than [`MAX_CONTAINERS_PER_LINE`]
+//! quotes and lists is refused, because the parser walks all of them on every line
+//! that follows.
+
+use std::fmt;
 
 use meili_ingest_plugin_sdk::DecodeLimits;
+use meili_ingest_plugin_sdk::limits::{DecodeBudget, NODE_BYTES, document_size};
 use meili_ingest_plugin_sdk::prelude::*;
 use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use serde::Deserialize;
+use serde::de::{DeserializeSeed, EnumAccess, MapAccess, SeqAccess, VariantAccess};
 
 /// Plugin name, as referenced by `steps[].plugin`.
 pub const NAME: &str = "markdown_extractor";
@@ -26,6 +36,14 @@ const HEARTBEAT_EVERY_SECTIONS: usize = 10;
 
 /// Number of parser events between two cancellation checks.
 const CANCEL_CHECK_EVERY_EVENTS: usize = 1_000;
+
+/// Most block quotes and list items one line may open inside each other. Hand-written
+/// Markdown nests a handful; a quoted mail thread, some dozens.
+const MAX_CONTAINERS_PER_LINE: usize = 1_000;
+
+/// Memory one node of the parser's tree takes, rounded up. Each line break and each
+/// punctuation character can make a node or two; words make none.
+const PARSER_NODE_BYTES: u64 = 64;
 
 /// The Markdown extractor plugin. Stateless; construct with [`MarkdownExtractorPlugin::new`].
 #[derive(Debug, Clone, Default)]
@@ -115,9 +133,121 @@ fn split_front_matter(text: &str) -> Option<(&str, &str)> {
     None
 }
 
+/// Walks a YAML document without building it, charging `budget` for what
+/// [`parse_front_matter`] is about to build: the YAML value and its JSON copy. Aliases
+/// are followed, so their repetitions count.
+struct Measure<'b> {
+    budget: &'b mut DecodeBudget,
+    /// The budget's refusal, which the YAML error type cannot carry.
+    refused: &'b mut Option<PluginError>,
+}
+
+impl Measure<'_> {
+    fn reborrow(&mut self) -> Measure<'_> {
+        Measure {
+            budget: self.budget,
+            refused: self.refused,
+        }
+    }
+
+    fn charge<E: serde::de::Error>(&mut self, text: usize) -> Result<(), E> {
+        let node = std::mem::size_of::<serde_yaml::Value>() as u64 + NODE_BYTES;
+        self.budget.add_bytes(node + 2 * text as u64).map_err(|e| {
+            *self.refused = Some(e);
+            E::custom("front matter too large")
+        })
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for Measure<'_> {
+    type Value = ();
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, de: D) -> Result<(), D::Error> {
+        de.deserialize_any(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for Measure<'_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("any YAML value")
+    }
+
+    fn visit_bool<E: serde::de::Error>(mut self, _: bool) -> Result<(), E> {
+        self.charge(0)
+    }
+
+    fn visit_i64<E: serde::de::Error>(mut self, _: i64) -> Result<(), E> {
+        self.charge(0)
+    }
+
+    fn visit_u64<E: serde::de::Error>(mut self, _: u64) -> Result<(), E> {
+        self.charge(0)
+    }
+
+    fn visit_f64<E: serde::de::Error>(mut self, _: f64) -> Result<(), E> {
+        self.charge(0)
+    }
+
+    fn visit_unit<E: serde::de::Error>(mut self) -> Result<(), E> {
+        self.charge(0)
+    }
+
+    fn visit_none<E: serde::de::Error>(mut self) -> Result<(), E> {
+        self.charge(0)
+    }
+
+    fn visit_str<E: serde::de::Error>(mut self, s: &str) -> Result<(), E> {
+        self.charge(s.len())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(mut self, mut seq: A) -> Result<(), A::Error> {
+        self.charge(0)?;
+        while seq.next_element_seed(self.reborrow())?.is_some() {}
+        Ok(())
+    }
+
+    fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<(), A::Error> {
+        self.charge(0)?;
+        while map.next_key_seed(self.reborrow())?.is_some() {
+            map.next_value_seed(self.reborrow())?;
+        }
+        Ok(())
+    }
+
+    fn visit_enum<A: EnumAccess<'de>>(mut self, data: A) -> Result<(), A::Error> {
+        let (tag, contents) = data.variant::<String>()?;
+        self.charge(tag.len())?;
+        contents.newtype_variant_seed(self)
+    }
+}
+
 /// Parse a YAML front matter block into a JSON object. Non-mapping or invalid YAML
-/// yields `None` (the block is then treated as ordinary Markdown).
-fn parse_front_matter(yaml: &str) -> Option<serde_json::Map<String, serde_json::Value>> {
+/// yields `None` (the block is then treated as ordinary Markdown); a block that decodes
+/// into more than `budget` allows fails.
+fn parse_front_matter(
+    yaml: &str,
+    budget: &mut DecodeBudget,
+) -> Result<Option<serde_json::Map<String, serde_json::Value>>, PluginError> {
+    let mut refused = None;
+    let measure = Measure {
+        budget,
+        refused: &mut refused,
+    };
+    let measured = measure.deserialize(serde_yaml::Deserializer::from_str(yaml));
+    if let Some(e) = refused {
+        return Err(e);
+    }
+    if let Err(e) = measured {
+        tracing::warn!(plugin = NAME, error = %e, "ignoring invalid YAML front matter");
+        return Ok(None);
+    }
+    Ok(front_matter_object(yaml))
+}
+
+/// The JSON object a front matter block holds, if it is one.
+fn front_matter_object(yaml: &str) -> Option<serde_json::Map<String, serde_json::Value>> {
     let value: serde_yaml::Value = match serde_yaml::from_str(yaml) {
         Ok(v) => v,
         Err(e) => {
@@ -133,6 +263,60 @@ fn parse_front_matter(yaml: &str) -> Option<serde_json::Map<String, serde_json::
             None
         }
     }
+}
+
+/// Refuse a line that opens more than [`MAX_CONTAINERS_PER_LINE`] quotes and list items.
+///
+/// Counts runs of `>`, `-`, `+`, `*`, `:` and `1.` markers with nothing but blanks in
+/// between, wherever they are in the line. That is more than what opens a container
+/// (`- - -` is also a rule), but only by constructs no real file repeats that often. A
+/// footnote label (`[^a]:`) is a marker too, whatever it holds.
+fn check_nesting(body: &str) -> Result<(), PluginError> {
+    let bytes = body.as_bytes();
+    let mut run = 0;
+    // The run a footnote label interrupted, taken up again if the label ends in `]:`.
+    let mut before_label = None;
+    let mut i = 0;
+    while let Some(&b) = bytes.get(i) {
+        let digits = bytes[i..].iter().take_while(|b| b.is_ascii_digit()).count();
+        let marker = &bytes[i + digits..];
+        let after_blank = matches!(marker.get(1), None | Some(b' ' | b'\t' | b'\n' | b'\r'));
+        match b {
+            b'\n' | b'\r' => before_label = None,
+            b'[' if marker.get(1) == Some(&b'^') && before_label.is_none() => {
+                before_label = Some(run);
+            }
+            b']' if marker.get(1) == Some(&b':')
+                && let Some(before) = before_label.take() =>
+            {
+                // The `:` that follows is the marker.
+                run = before;
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        let is_marker = match marker.first() {
+            Some(b'>') => digits == 0,
+            Some(b'-' | b'+' | b'*' | b':') => digits == 0 && after_blank,
+            Some(b'.' | b')') => digits > 0 && after_blank,
+            _ => false,
+        };
+        if is_marker {
+            run += 1;
+            if run > MAX_CONTAINERS_PER_LINE {
+                return Err(PluginError::InvalidInput(format!(
+                    "{NAME}: a line opens more than {MAX_CONTAINERS_PER_LINE} nested quotes or \
+                     lists, the most this plugin parses; nothing was indexed. Remove the \
+                     repeated markers"
+                )));
+            }
+        } else if !matches!(b, b' ' | b'\t') {
+            run = 0;
+        }
+        i += digits + 1;
+    }
+    Ok(())
 }
 
 /// One heading-delimited part of the file.
@@ -373,6 +557,118 @@ impl<'c> Renderer<'c> {
     }
 }
 
+/// Turn one Markdown file into its documents. CPU-bound, and may wait for memory: runs
+/// inside [`run_blocking`].
+fn extract(
+    ctx: &ActivityContext,
+    blob: &Blob,
+    cfg: &Config,
+    limits: DecodeLimits,
+) -> Result<Vec<Document>, PluginError> {
+    let base = base_id(blob);
+    let meta = base_meta(blob);
+
+    let mut budget = DecodeBudget::new(limits, NAME).with_memory(ctx.memory().clone());
+    budget.add_bytes(blob.data.len() as u64)?;
+    let source = blob.text_lossy();
+    let source = source.strip_prefix('\u{feff}').unwrap_or(&source);
+
+    let (mut fields, body) = match split_front_matter(source).filter(|_| cfg.front_matter) {
+        Some((yaml, body)) => match parse_front_matter(yaml, &mut budget)? {
+            Some(map) => (map, body),
+            None => (serde_json::Map::new(), source),
+        },
+        None => (serde_json::Map::new(), source),
+    };
+    let fm_title = match fields.remove("title") {
+        Some(serde_json::Value::String(s)) => {
+            let s = s.trim().to_owned();
+            (!s.is_empty()).then_some(s)
+        }
+        Some(other) => Some(other.to_string()),
+        None => None,
+    };
+
+    let options = Options::ENABLE_TABLES
+        | Options::ENABLE_FOOTNOTES
+        | Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_DEFINITION_LIST;
+    check_nesting(body)?;
+    let marks = body
+        .bytes()
+        .filter(|&b| b == b'\n' || b.is_ascii_punctuation())
+        .count() as u64;
+    // The parser's tree, and the text rendered from it.
+    budget.add_bytes(marks * PARSER_NODE_BYTES + body.len() as u64)?;
+    let mut renderer = Renderer::new(cfg);
+    let mut sections_seen = 1;
+    for (i, event) in Parser::new_ext(body, options).enumerate() {
+        if i.is_multiple_of(CANCEL_CHECK_EVERY_EVENTS) {
+            ctx.check_cancelled()?;
+        }
+        if matches!(event, Event::Start(Tag::Item)) {
+            // The indentation `start_item` writes, which the source need not contain.
+            budget.add_bytes(2 * renderer.lists.len() as u64)?;
+        }
+        renderer.event(event);
+        if renderer.sections.len() > sections_seen {
+            budget.add_bytes(std::mem::size_of::<Section>() as u64)?;
+            sections_seen = renderer.sections.len();
+            if sections_seen.is_multiple_of(HEARTBEAT_EVERY_SECTIONS) {
+                ctx.heartbeat(format!("section {sections_seen}"));
+            }
+        }
+    }
+    ctx.check_cancelled()?;
+
+    // What every document carries besides its own texts.
+    let template = Document {
+        fields,
+        meta,
+        ..Document::default()
+    };
+    let copied = document_size(&template);
+    let mut docs = Vec::new();
+    if cfg.split_on_headings {
+        for section in &renderer.sections {
+            let heading = section.heading.as_ref();
+            let own = section.buf.len() + 2 * heading.map_or(0, String::len) + base.len();
+            budget.add_bytes(copied + own as u64)?;
+            let content = section.content();
+            if content.is_empty() {
+                continue;
+            }
+            let mut doc = template.clone();
+            doc.id = Document::with_id(format!("{base}_s{}", docs.len() + 1), "").id;
+            doc.content = content;
+            doc.title = heading.cloned().or_else(|| fm_title.clone());
+            doc.meta.section = heading.cloned();
+            docs.push(doc);
+        }
+    } else {
+        // Each section's text, then the document that joins them.
+        let text: usize = renderer.sections.iter().map(|s| s.buf.len() + 2).sum();
+        budget.add_bytes(2 * text as u64)?;
+        let content = renderer
+            .sections
+            .iter()
+            .map(Section::content)
+            .filter(|c| !c.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        if !content.is_empty() {
+            let mut doc = template;
+            doc.id = Document::with_id(base, "").id;
+            doc.content = content;
+            doc.title = fm_title.or(renderer.first_h1);
+            docs.push(doc);
+        }
+    }
+    tracing::debug!(plugin = NAME, documents = docs.len(), "extracted markdown");
+    Ok(docs)
+}
+
 #[async_trait]
 impl Plugin for MarkdownExtractorPlugin {
     fn manifest(&self) -> PluginManifest {
@@ -417,84 +713,9 @@ impl Plugin for MarkdownExtractorPlugin {
     ) -> Result<PluginOutput, PluginError> {
         let cfg = parse_config(config)?;
         let blob = input.into_bytes()?;
-        let base = base_id(&blob);
-        let meta = base_meta(&blob);
-
-        let source = blob.text_lossy();
-        let source = source.strip_prefix('\u{feff}').unwrap_or(&source);
-
-        let (mut fields, body) = match split_front_matter(source).filter(|_| cfg.front_matter) {
-            Some((yaml, body)) => match parse_front_matter(yaml) {
-                Some(map) => (map, body),
-                None => (serde_json::Map::new(), source),
-            },
-            None => (serde_json::Map::new(), source),
-        };
-        let fm_title = match fields.remove("title") {
-            Some(serde_json::Value::String(s)) => {
-                let s = s.trim().to_owned();
-                (!s.is_empty()).then_some(s)
-            }
-            Some(other) => Some(other.to_string()),
-            None => None,
-        };
-
-        let options = Options::ENABLE_TABLES
-            | Options::ENABLE_FOOTNOTES
-            | Options::ENABLE_STRIKETHROUGH
-            | Options::ENABLE_TASKLISTS
-            | Options::ENABLE_DEFINITION_LIST;
-        let mut renderer = Renderer::new(&cfg);
-        let mut sections_seen = 1;
-        for (i, event) in Parser::new_ext(body, options).enumerate() {
-            if i.is_multiple_of(CANCEL_CHECK_EVERY_EVENTS) {
-                ctx.check_cancelled()?;
-            }
-            renderer.event(event);
-            if renderer.sections.len() > sections_seen {
-                sections_seen = renderer.sections.len();
-                if sections_seen.is_multiple_of(HEARTBEAT_EVERY_SECTIONS) {
-                    ctx.heartbeat(format!("section {sections_seen}"));
-                }
-            }
-        }
-        ctx.check_cancelled()?;
-
-        let docs: Vec<Document> = if cfg.split_on_headings {
-            renderer
-                .sections
-                .iter()
-                .map(|s| (s.heading.clone(), s.content()))
-                .filter(|(_, content)| !content.is_empty())
-                .enumerate()
-                .map(|(i, (heading, content))| {
-                    let mut doc = Document::with_id(format!("{base}_s{}", i + 1), content);
-                    doc.title = heading.clone().or_else(|| fm_title.clone());
-                    doc.fields = fields.clone();
-                    doc.meta = meta.clone();
-                    doc.meta.section = heading;
-                    doc
-                })
-                .collect()
-        } else {
-            let content = renderer
-                .sections
-                .iter()
-                .map(Section::content)
-                .filter(|c| !c.is_empty())
-                .collect::<Vec<_>>()
-                .join("\n\n");
-            if content.is_empty() {
-                Vec::new()
-            } else {
-                let mut doc = Document::with_id(base, content);
-                doc.title = fm_title.clone().or_else(|| renderer.first_h1.clone());
-                doc.fields = fields.clone();
-                doc.meta = meta.clone();
-                vec![doc]
-            }
-        };
-        tracing::debug!(plugin = NAME, documents = docs.len(), "extracted markdown");
+        let limits = self.limits;
+        let ctx = ctx.clone();
+        let docs = run_blocking(move || extract(&ctx, &blob, &cfg, limits)).await??;
         Ok(PluginOutput::Documents(docs))
     }
 }
@@ -680,6 +901,103 @@ Hard break above.
                 .any(|d| d.title.as_deref() == Some("T") && d.content == "body")
         );
         assert!(docs.iter().all(|d| d.fields.is_empty()));
+    }
+
+    async fn refused(md: &str, max_decoded_bytes: u64) -> String {
+        let limits = DecodeLimits {
+            max_decoded_bytes,
+            ..DecodeLimits::default()
+        };
+        let err = MarkdownExtractorPlugin::with_limits(limits)
+            .execute(&ActivityContext::noop(), input(md), serde_json::json!({}))
+            .await
+            .unwrap_err();
+        match err {
+            PluginError::InvalidInput(m) => m,
+            other => panic!("expected InvalidInput, got {other:?}"),
+        }
+    }
+
+    const MIB: u64 = 1024 * 1024;
+
+    #[tokio::test]
+    async fn front_matter_copied_onto_every_section_is_charged() {
+        let md = format!(
+            "---\nv: {}\n---\n{}",
+            "x".repeat(20_000),
+            "# h\nt\n".repeat(1_000)
+        );
+        let m = refused(&md, 4 * MIB).await;
+        assert!(m.contains("PARSER_MAX_DECODED_MB"), "{m}");
+        // The same file is fine when the limit leaves room for the 20 MB of copies.
+        assert_eq!(run(&md, serde_json::json!({})).await.len(), 1_000);
+    }
+
+    #[test]
+    fn yaml_aliases_are_charged_before_they_are_expanded() {
+        let yaml = format!(
+            "a: &a [{}]\nb: [{}]\n",
+            "x,".repeat(1_000),
+            "*a,".repeat(1_000)
+        );
+        let limits = DecodeLimits {
+            max_decoded_bytes: 4 * MIB,
+            ..DecodeLimits::default()
+        };
+        let mut budget = DecodeBudget::new(limits, NAME);
+        let err = parse_front_matter(&yaml, &mut budget).unwrap_err();
+        assert!(matches!(err, PluginError::InvalidInput(_)), "{err:?}");
+        assert!(
+            budget.bytes() < 5 * MIB,
+            "stopped at the limit, not after the expansion"
+        );
+    }
+
+    #[tokio::test]
+    async fn every_kind_of_front_matter_value_is_kept() {
+        let docs = run(
+            "---\na: &a [1, -2, 1.5, true, null, x]\nb: *a\nc: !tag {k: v}\n3: three\n---\ntext",
+            serde_json::json!({}),
+        )
+        .await;
+        let list = serde_json::json!([1, -2, 1.5, true, null, "x"]);
+        assert_eq!(docs[0].fields["a"], list);
+        assert_eq!(docs[0].fields["b"], list);
+        assert_eq!(docs[0].fields["c"], serde_json::json!({"!tag": {"k": "v"}}));
+        assert_eq!(docs[0].fields["3"], "three");
+    }
+
+    /// Each lazy line walks all the open containers, and each list item is indented by
+    /// its depth: both grew with the square of the file.
+    #[tokio::test]
+    async fn absurdly_nested_quotes_and_lists_are_refused() {
+        for marker in [">", "> ", "- ", "1. ", "* ", "+\t", ">- ", "[^a]: > "] {
+            let md = format!("intro\n\n{}a\nlazy\n", marker.repeat(2_000));
+            let m = refused(&md, 512 * MIB).await;
+            assert!(m.contains("nested quotes or lists"), "{marker:?}: {m}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_indentation_of_nested_lists_is_charged() {
+        // Each 1.8 KB line renders as 900 items, 810 KB of indentation.
+        let md = format!("{}a\n\n", "- ".repeat(900)).repeat(20);
+        let m = refused(&md, 8 * MIB).await;
+        assert!(m.contains("PARSER_MAX_DECODED_MB"), "{m}");
+    }
+
+    #[tokio::test]
+    async fn rules_tables_and_ordinary_nesting_are_not_refused() {
+        let md = format!(
+            "{}\n\n{}\n\n{}\n\n> > > quoted\n\n- a\n  - b\n    - c\n\n|{}\n|{}\n",
+            "- ".repeat(200),
+            "-".repeat(5_000),
+            ">- 1. x ".repeat(5_000),
+            " a |".repeat(2_000),
+            " - |".repeat(2_000),
+        );
+        let docs = run(&md, serde_json::json!({})).await;
+        assert!(docs[0].content.contains("quoted\n\n- a\n  - b\n    - c"));
     }
 
     #[tokio::test]

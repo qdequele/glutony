@@ -14,6 +14,9 @@ serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 scraper.workspace = true
+# The parser under `scraper`, driven directly so a hostile page can be stopped
+# mid-parse. Must stay the version `scraper` uses: its tree sink implements the traits.
+html5ever = "0.40"
 encoding_rs.workspace = true
 ego-tree = "0.11"
 

@@ -12,14 +12,24 @@
 //!   `include_meta_description` (default true), `fields.links` (list of `href`s in
 //!   the content root) when `extract_links` (default false).
 //! * `_meta.language` from `<html lang>` or `<meta name="language">`.
+//!
+//! The HTML standard gives parsers steps that scan every open element, or rebuild
+//! every unclosed formatting element, once per tag. A crafted page of a few hundred KB
+//! can turn them into hours of CPU or gigabytes of nodes, so the page is parsed one tag
+//! at a time ([`parse_page`]), off the async runtime, and refused when it nests deeper
+//! than [`MAX_DEPTH`], gives one tag more than [`MAX_ATTRIBUTES`] attributes, or takes
+//! more memory than the worker's [`DecodeLimits`] allow.
 
 use std::collections::HashSet;
 
 use ego_tree::NodeRef;
 use ego_tree::iter::Edge;
+use html5ever::tendril::{StrTendril, TendrilSink};
+use html5ever::{ParseOpts, parse_document};
 use meili_ingest_plugin_sdk::DecodeLimits;
+use meili_ingest_plugin_sdk::limits::DecodeBudget;
 use meili_ingest_plugin_sdk::prelude::*;
-use scraper::{ElementRef, Html, Node, Selector};
+use scraper::{ElementRef, Html, HtmlTreeSink, Node, Selector};
 use serde::Deserialize;
 
 /// Plugin name, as referenced by `steps[].plugin`.
@@ -73,6 +83,29 @@ const BLOCK_TAGS: &[&str] = &[
 
 /// Elements separated from their siblings by a tab (table cells).
 const CELL_TAGS: &[&str] = &["td", "th"];
+
+/// Deepest nesting a page may have. Browsers flatten a page past 512 levels, and real
+/// pages stay under 100; the margin is for old pages that never close their `<font>`s,
+/// each of which nests the rest of the page one level deeper.
+const MAX_DEPTH: usize = 2_048;
+
+/// Tags between two looks at the depth, which walks up from the last node made.
+const DEPTH_CHECK_EVERY: usize = 16;
+
+/// Most attributes one tag may carry. The tokenizer compares each new attribute with
+/// all the previous ones; real tags have a few dozen at most.
+const MAX_ATTRIBUTES: usize = 20_000;
+
+/// Most bytes handed to the parser between two looks at the tree and at cancellation.
+const PIECE_BYTES: usize = 64 * 1024;
+
+/// Memory one node of the parsed tree takes before its attributes: the node, and its
+/// links to its parent, siblings and children.
+const TREE_NODE_BYTES: u64 =
+    (std::mem::size_of::<Node>() + 5 * std::mem::size_of::<usize>()) as u64;
+
+/// Memory one attribute takes: its qualified name and its value.
+const ATTRIBUTE_BYTES: u64 = std::mem::size_of::<(html5ever::QualName, StrTendril)>() as u64;
 
 /// The HTML extractor plugin. Stateless; construct with [`HtmlExtractorPlugin::new`].
 #[derive(Debug, Clone, Default)]
@@ -208,6 +241,158 @@ fn declared_charset(head: &[u8]) -> Option<&'static encoding_rs::Encoding> {
 /// Index of the first occurrence of `needle` in `haystack`.
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// Where [`check_attributes`] is inside a tag.
+#[derive(Clone, Copy, PartialEq)]
+enum TagState {
+    BeforeName,
+    Name,
+    AfterName,
+    BeforeValue,
+    Quoted(u8),
+    Unquoted,
+}
+
+/// Refuse a page with a tag of more than [`MAX_ATTRIBUTES`] attributes, in one linear
+/// pass over the source. The attributes of repeated `<html>` and `<body>` tags are
+/// counted together, since the parser merges them into one element.
+///
+/// Comments and the text of scripts and styles are skipped: what looks like a tag there
+/// is not one.
+fn check_attributes(source: &str) -> Result<(), PluginError> {
+    let bytes = source.as_bytes();
+    let mut merged = 0;
+    let mut i = 0;
+    while let Some(at) = bytes[i..].iter().position(|&b| b == b'<') {
+        i += at + 1;
+        if bytes[i..].starts_with(b"!--") {
+            i = source[i..].find("-->").map_or(bytes.len(), |p| i + p);
+            continue;
+        }
+        if !bytes.get(i).is_some_and(u8::is_ascii_alphabetic) {
+            continue;
+        }
+        let name_len = bytes[i..]
+            .iter()
+            .position(|b| matches!(b, b'/' | b'>') || b.is_ascii_whitespace())
+            .unwrap_or(bytes.len() - i);
+        let name = &bytes[i..i + name_len];
+        i += name_len;
+
+        let mut count = 0;
+        let mut state = TagState::BeforeName;
+        while let Some(&b) = bytes.get(i) {
+            let space = b.is_ascii_whitespace();
+            state = match state {
+                TagState::Quoted(q) if b == q => TagState::BeforeName,
+                TagState::Quoted(q) => TagState::Quoted(q),
+                _ if b == b'>' => break,
+                TagState::BeforeValue if space => TagState::BeforeValue,
+                TagState::BeforeValue if matches!(b, b'"' | b'\'') => TagState::Quoted(b),
+                TagState::BeforeValue => TagState::Unquoted,
+                TagState::Unquoted if space => TagState::BeforeName,
+                TagState::Unquoted => TagState::Unquoted,
+                TagState::Name | TagState::AfterName if b == b'=' => TagState::BeforeValue,
+                TagState::Name if space => TagState::AfterName,
+                TagState::AfterName if space => TagState::AfterName,
+                _ if b == b'/' => TagState::BeforeName,
+                TagState::Name => TagState::Name,
+                TagState::BeforeName if space => TagState::BeforeName,
+                TagState::BeforeName | TagState::AfterName => {
+                    count += 1;
+                    TagState::Name
+                }
+            };
+            i += 1;
+        }
+        if name.eq_ignore_ascii_case(b"html") || name.eq_ignore_ascii_case(b"body") {
+            merged += count;
+            count = merged;
+        }
+        if count > MAX_ATTRIBUTES {
+            return Err(PluginError::InvalidInput(format!(
+                "{NAME}: a tag of the page has more than {MAX_ATTRIBUTES} attributes, the most \
+                 this plugin parses; nothing was indexed. Remove them from the page"
+            )));
+        }
+        for raw in ["script", "style"] {
+            if name.eq_ignore_ascii_case(raw.as_bytes()) {
+                i = end_of_raw_text(bytes, i, raw.as_bytes());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Index of the `</name` that closes the raw text starting at `from`, or the end.
+fn end_of_raw_text(bytes: &[u8], from: usize, name: &[u8]) -> usize {
+    let from = from.min(bytes.len());
+    bytes[from..]
+        .windows(name.len() + 2)
+        .position(|w| w.starts_with(b"</") && w[2..].eq_ignore_ascii_case(name))
+        .map_or(bytes.len(), |p| from + p)
+}
+
+/// Parse a page as [`Html::parse_document`] does, one tag at a time, so that it can be
+/// stopped: by cancellation, by a page nested deeper than [`MAX_DEPTH`], or by a tree
+/// that outgrows `budget`.
+///
+/// The depth is read from the tree rather than from the tags, so an unclosed `<p>` or
+/// `<li>`, which the parser closes itself, does not count. Nodes are charged after the
+/// tag that made them: one tag adds at most [`MAX_DEPTH`] of them.
+fn parse_page(
+    ctx: &ActivityContext,
+    source: &str,
+    budget: &mut DecodeBudget,
+) -> Result<Html, PluginError> {
+    check_attributes(source)?;
+    let bytes = source.as_bytes();
+    let mut parser = parse_document(
+        HtmlTreeSink::new(Html::new_document()),
+        ParseOpts::default(),
+    );
+    let mut start = 0;
+    let mut nodes_seen = 0;
+    let mut tags = 0_usize;
+    while start < source.len() {
+        ctx.check_cancelled()?;
+        let limit = source.floor_char_boundary(start.saturating_add(PIECE_BYTES));
+        let end = bytes[start + 1..limit]
+            .iter()
+            .position(|&b| b == b'<')
+            .map_or(limit, |p| start + 1 + p);
+        parser.process(StrTendril::from_slice(&source[start..end]));
+        start = end;
+        tags += 1;
+
+        let html = parser.tokenizer.sink.sink.0.borrow();
+        let nodes = html.tree.nodes();
+        let added = nodes.len() - nodes_seen;
+        if added == 0 {
+            continue;
+        }
+        nodes_seen = nodes.len();
+        let attributes: usize = nodes
+            .rev()
+            .take(added)
+            .filter_map(|n| n.value().as_element())
+            .map(|e| e.attrs.len())
+            .sum();
+        budget.add_bytes(added as u64 * TREE_NODE_BYTES + attributes as u64 * ATTRIBUTE_BYTES)?;
+        // The last node made is the deepest of those a tag adds.
+        let deepest = html.tree.nodes().next_back();
+        if tags.is_multiple_of(DEPTH_CHECK_EVERY)
+            && deepest.is_some_and(|n| n.ancestors().nth(MAX_DEPTH).is_some())
+        {
+            return Err(PluginError::InvalidInput(format!(
+                "{NAME}: the page nests more than {MAX_DEPTH} elements inside each other, the \
+                 most this plugin parses; nothing was indexed. Close the tags the page leaves \
+                 open"
+            )));
+        }
+    }
+    Ok(parser.finish())
 }
 
 /// Parse a CSS selector; the selectors used here are constants, so failure is a bug.
@@ -351,6 +536,93 @@ fn content_root(doc: &Html) -> Result<Option<ElementRef<'_>>, PluginError> {
     Ok(None)
 }
 
+/// Turn one page into its document; `None` when it holds neither text nor a title.
+/// CPU-bound, and may wait for memory: runs inside [`run_blocking`].
+fn extract(
+    ctx: &ActivityContext,
+    blob: &Blob,
+    cfg: &Config,
+    limits: DecodeLimits,
+) -> Result<Option<Document>, PluginError> {
+    let base = base_id(blob);
+    let mut meta = base_meta(blob);
+    let mut budget = DecodeBudget::new(limits, NAME).with_memory(ctx.memory().clone());
+    budget.add_bytes(blob.data.len() as u64)?;
+    let source = decode_html(&blob.data, blob.charset.as_deref());
+    // The copy the tree's texts are made of, and the text extracted from it.
+    budget.add_bytes(2 * source.len() as u64)?;
+
+    let mut doc = parse_page(ctx, &source, &mut budget)?;
+    ctx.check_cancelled()?;
+
+    // Head-level information first: it may live inside elements we are about to drop.
+    let title_tag = first_text(&doc, "title")?;
+    let description = if cfg.include_meta_description {
+        first_attr(&doc, r#"meta[name="description" i]"#, "content")?
+    } else {
+        None
+    };
+    let language = first_attr(&doc, "html[lang]", "lang")?
+        .or(first_attr(&doc, r#"meta[name="language" i]"#, "content")?)
+        .or(first_attr(
+            &doc,
+            r#"meta[http-equiv="content-language" i]"#,
+            "content",
+        )?);
+
+    remove_noise(&mut doc)?;
+    ctx.check_cancelled()?;
+
+    let title = match title_tag {
+        Some(t) => Some(t),
+        None => {
+            let h1 = selector("h1")?;
+            live_select(&doc, &h1)
+                .map(|e| collapse(&e.text().collect::<String>()))
+                .find(|t| !t.is_empty())
+        }
+    };
+
+    let (content, links) = match content_root(&doc)? {
+        Some(root) => {
+            let links = if cfg.extract_links {
+                links_of(root)?
+            } else {
+                Vec::new()
+            };
+            (text_of(*root), links)
+        }
+        None => (text_of(doc.tree.root()), Vec::new()),
+    };
+    ctx.heartbeat("html parsed");
+
+    if content.is_empty() && title.is_none() {
+        return Ok(None);
+    }
+
+    meta.language = language;
+    let mut document = Document::with_id(base, content);
+    document.title = title;
+    document.meta = meta;
+    if let Some(d) = description {
+        document
+            .fields
+            .insert("description".into(), serde_json::Value::String(d));
+    }
+    if cfg.extract_links {
+        document
+            .fields
+            .insert("links".into(), serde_json::Value::from(links));
+    }
+    tracing::debug!(
+        plugin = NAME,
+        chars = document.content.len(),
+        "extracted html"
+    );
+    budget.add_document(&document)?;
+    Ok(Some(document))
+}
+
 #[async_trait]
 impl Plugin for HtmlExtractorPlugin {
     fn manifest(&self) -> PluginManifest {
@@ -389,78 +661,10 @@ impl Plugin for HtmlExtractorPlugin {
     ) -> Result<PluginOutput, PluginError> {
         let cfg = parse_config(config)?;
         let blob = input.into_bytes()?;
-        let base = base_id(&blob);
-        let mut meta = base_meta(&blob);
-        let source = decode_html(&blob.data, blob.charset.as_deref());
-
-        let mut doc = Html::parse_document(&source);
-        ctx.check_cancelled()?;
-
-        // Head-level information first: it may live inside elements we are about to drop.
-        let title_tag = first_text(&doc, "title")?;
-        let description = if cfg.include_meta_description {
-            first_attr(&doc, r#"meta[name="description" i]"#, "content")?
-        } else {
-            None
-        };
-        let language = first_attr(&doc, "html[lang]", "lang")?
-            .or(first_attr(&doc, r#"meta[name="language" i]"#, "content")?)
-            .or(first_attr(
-                &doc,
-                r#"meta[http-equiv="content-language" i]"#,
-                "content",
-            )?);
-
-        remove_noise(&mut doc)?;
-        ctx.check_cancelled()?;
-
-        let title = match title_tag {
-            Some(t) => Some(t),
-            None => {
-                let h1 = selector("h1")?;
-                live_select(&doc, &h1)
-                    .map(|e| collapse(&e.text().collect::<String>()))
-                    .find(|t| !t.is_empty())
-            }
-        };
-
-        let (content, links) = match content_root(&doc)? {
-            Some(root) => {
-                let links = if cfg.extract_links {
-                    links_of(root)?
-                } else {
-                    Vec::new()
-                };
-                (text_of(*root), links)
-            }
-            None => (text_of(doc.tree.root()), Vec::new()),
-        };
-        ctx.heartbeat("html parsed");
-
-        if content.is_empty() && title.is_none() {
-            return Ok(PluginOutput::Documents(vec![]));
-        }
-
-        meta.language = language;
-        let mut document = Document::with_id(base, content);
-        document.title = title;
-        document.meta = meta;
-        if let Some(d) = description {
-            document
-                .fields
-                .insert("description".into(), serde_json::Value::String(d));
-        }
-        if cfg.extract_links {
-            document
-                .fields
-                .insert("links".into(), serde_json::Value::from(links));
-        }
-        tracing::debug!(
-            plugin = NAME,
-            chars = document.content.len(),
-            "extracted html"
-        );
-        Ok(PluginOutput::Documents(vec![document]))
+        let limits = self.limits;
+        let ctx = ctx.clone();
+        let document = run_blocking(move || extract(&ctx, &blob, &cfg, limits)).await??;
+        Ok(PluginOutput::Documents(document.into_iter().collect()))
     }
 }
 
@@ -618,39 +822,163 @@ mod tests {
         assert!(matches!(err, PluginError::InvalidConfig(_)), "got {err:?}");
     }
 
-    /// A page nested deeper than the thread stack can recurse through. The walk used
-    /// to recurse once per level, so this overflowed the stack and aborted the whole
-    /// worker process instead of producing a document. A small stack keeps the
-    /// depth (and so the parse time) of the test low while still proving the walk
-    /// does not grow with nesting.
+    /// The walk used to recurse once per level, so a page nested deeper than the thread
+    /// stack aborted the whole worker process. The deepest page accepted must fit a
+    /// small stack.
     #[test]
-    fn a_deeply_nested_page_does_not_overflow_the_stack() {
-        let depth = 30_000;
+    fn the_deepest_accepted_page_does_not_overflow_the_stack() {
+        let depth = MAX_DEPTH - 10;
         let html = format!(
             "<html><body>{}deep text{}</body></html>",
-            "<span>".repeat(depth),
-            "</span>".repeat(depth)
+            "<div>".repeat(depth),
+            "</div>".repeat(depth)
         );
-        let docs = std::thread::Builder::new()
-            .stack_size(512 * 1024)
+        let doc = std::thread::Builder::new()
+            .stack_size(256 * 1024)
             .spawn(move || {
-                tokio::runtime::Builder::new_current_thread()
-                    .build()
-                    .unwrap()
-                    .block_on(HtmlExtractorPlugin::new().execute(
-                        &ActivityContext::noop(),
-                        input(&html),
-                        serde_json::json!({}),
-                    ))
-                    .unwrap()
-                    .into_documents()
-                    .unwrap()
+                let blob = Blob::new(html.into_bytes(), "text/html", None);
+                super::extract(
+                    &ActivityContext::noop(),
+                    &blob,
+                    &Config::default(),
+                    DecodeLimits::default(),
+                )
             })
             .unwrap()
             .join()
+            .unwrap()
+            .unwrap()
             .unwrap();
-        assert_eq!(docs.len(), 1);
-        assert_eq!(docs[0].content, "deep text");
+        assert_eq!(doc.content, "deep text");
+    }
+
+    async fn refused(html: &str, limits: DecodeLimits) -> String {
+        let err = HtmlExtractorPlugin::with_limits(limits)
+            .execute(&ActivityContext::noop(), input(html), serde_json::json!({}))
+            .await
+            .unwrap_err();
+        match err {
+            PluginError::InvalidInput(m) => m,
+            other => panic!("expected InvalidInput, got {other:?}"),
+        }
+    }
+
+    /// Each `<div>` makes the parser scan all the open ones: 400 KB took seconds, and a
+    /// few MB would have taken hours.
+    #[tokio::test]
+    async fn an_absurdly_nested_page_is_refused() {
+        let m = refused(&"<div>".repeat(20_000), DecodeLimits::default()).await;
+        assert!(m.contains("nests more than 2048"), "{m}");
+    }
+
+    /// Every `<p>` reopens all the unclosed formatting elements, so nodes multiply:
+    /// this 19 KB page makes 2 million of them.
+    #[tokio::test]
+    async fn reopened_formatting_elements_are_charged_as_they_multiply() {
+        let html = format!(
+            "<p>{}{}",
+            (0..1_000).map(|i| format!("<b a{i}>")).collect::<String>(),
+            "<p>x".repeat(2_000)
+        );
+        let limits = DecodeLimits {
+            max_decoded_bytes: 4 * 1024 * 1024,
+            ..DecodeLimits::default()
+        };
+        let m = refused(&html, limits).await;
+        assert!(m.contains("PARSER_MAX_DECODED_MB"), "{m}");
+    }
+
+    #[tokio::test]
+    async fn a_tag_with_absurdly_many_attributes_is_refused() {
+        let attrs: String = (0..=MAX_ATTRIBUTES).map(|i| format!(" a{i}")).collect();
+        let m = refused(&format!("<p{attrs}>x"), DecodeLimits::default()).await;
+        assert!(m.contains("attributes"), "{m}");
+        // `<` does not end a tag, and repeated <body> tags are merged into one element.
+        let m = refused(
+            &format!("<p{}>x", attrs.replace(" a", " <a")),
+            DecodeLimits::default(),
+        )
+        .await;
+        assert!(m.contains("attributes"), "{m}");
+        let bodies: String = (0..=MAX_ATTRIBUTES)
+            .map(|i| format!("<body a{i}>"))
+            .collect();
+        let m = refused(&bodies, DecodeLimits::default()).await;
+        assert!(m.contains("attributes"), "{m}");
+    }
+
+    #[test]
+    fn long_values_scripts_and_comments_are_not_attributes() {
+        let words = "word ".repeat(MAX_ATTRIBUTES + 1);
+        for page in [
+            format!("<p title=\"{words}\">x</p>"),
+            format!("<p title = '{words}'>x</p>"),
+            format!("<p>{words}</p>"),
+            format!("<script>if (a<b) {{ {words} }}</SCRIPT><p>x"),
+            format!("<!-- a <b {words} --><p>x"),
+            format!("{}<p>x", "<img src=a alt=b/>".repeat(MAX_ATTRIBUTES)),
+        ] {
+            check_attributes(&page).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_step_stops_the_parse() {
+        let ctx = ActivityContext::noop();
+        ctx.cancellation_flag()
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let mut budget = DecodeBudget::new(DecodeLimits::default(), NAME);
+        let err = parse_page(&ctx, PAGE, &mut budget).unwrap_err();
+        assert!(matches!(err, PluginError::Cancelled), "{err:?}");
+    }
+
+    /// Unclosed `<p>`, `<li>`, `<td>` and `<option>`, void elements, inline scripts and
+    /// sloppy formatting, tens of thousands of times over.
+    fn large_sloppy_page() -> String {
+        let mut html = String::from("<!doctype html><title>Big</title><body><main><ul>");
+        for i in 0..20_000 {
+            html.push_str(&format!(
+                "<li>item {i} &amp; <a href=/i/{i}>link<br><img src=x.png><input>\n"
+            ));
+        }
+        html.push_str("</ul><table>");
+        for i in 0..10_000 {
+            html.push_str(&format!("<tr><td>r{i}<td><b>bold</b><td><font size=2>é"));
+        }
+        html.push_str("</table><script>for (i=0;i<n;i++) { a('<div>') }</script>");
+        for i in 0..20_000 {
+            html.push_str(&format!("<p>para {i} <i>it</i><hr><div>block</div>"));
+        }
+        html
+    }
+
+    #[tokio::test]
+    async fn a_large_sloppy_page_is_extracted_with_the_default_limits() {
+        let doc = extract(&large_sloppy_page()).await;
+        assert!(doc.content.starts_with("item 0 & link\nitem 1"));
+        assert!(doc.content.contains("para 19999 it"));
+    }
+
+    #[test]
+    fn parsing_tag_by_tag_builds_the_same_tree() {
+        let long_text = format!("<p>{}</p>", "é日本語 a&lt;b ".repeat(20_000));
+        let pages = [
+            PAGE,
+            "",
+            "plain é",
+            "é<p>a < b &am",
+            "<pre>\n\na</pre><textarea>\n<p></textarea>a&l",
+            "<!-- <p> --><script>a<b</script><p title='<b>'>x<",
+            "<table>x<b>y<tr><td>z</table><p><b>1<p>2</b>3",
+            "a\r\n<p>b\r<p>c",
+            &long_text,
+        ];
+        for page in pages {
+            let mut budget = DecodeBudget::new(DecodeLimits::default(), NAME);
+            let ours = parse_page(&ActivityContext::noop(), page, &mut budget).unwrap();
+            let theirs = Html::parse_document(page);
+            assert_eq!(ours.html(), theirs.html(), "{:.80}", page);
+        }
     }
 
     async fn extract(html: &str) -> Document {

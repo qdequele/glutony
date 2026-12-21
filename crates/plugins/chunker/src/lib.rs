@@ -21,15 +21,27 @@
 //!
 //! Every chunk gets `id = <parent_id>_<index>`, `meta.chunk_index`,
 //! `meta.chunk_total` and `meta.parent_id`. With `keep_parent_fields` (default
-//! `true`) the parent's `title`, `fields` and `meta` are copied first.
+//! `true`) the parent's `title`, `fields` and `meta` are copied first, except a
+//! string field that repeats the content being split: its text is already spread over
+//! the chunks, and a copy in each would make the output grow with the square of the
+//! document.
+//!
+//! What the chunks take, copies included, is charged to the worker's [`DecodeLimits`]
+//! before it is built: a small document with a large field, or an `overlap` close to
+//! `chunk_size`, can otherwise multiply into gigabytes.
 
-use meili_ingest_plugin_sdk::DecodeLimits;
+use meili_ingest_plugin_sdk::limits::{DecodeBudget, document_size};
 use meili_ingest_plugin_sdk::prelude::*;
+use meili_ingest_plugin_sdk::{Blob, DecodeLimits};
 use serde::Deserialize;
 use serde_json::Value;
 
 /// Plugin name referenced by `steps[].plugin`.
 pub const NAME: &str = "chunker";
+
+/// Working memory splitting takes per byte of content: the text as `char`s (4 bytes
+/// each), and the pieces it is cut into before they are packed.
+const SCRATCH_PER_BYTE: u64 = 8;
 
 /// Documents between two heartbeats.
 const HEARTBEAT_EVERY: usize = 10;
@@ -247,7 +259,15 @@ fn tail_overlap(text: &str, overlap: usize) -> String {
 /// Greedily pack units (each ≤ `chunk_size` chars) into chunks of at most
 /// `chunk_size` chars, joined by `sep`, seeding each new chunk with the
 /// trailing overlap of the previous one.
-fn pack_units(units: &[String], sep: &str, chunk_size: usize, overlap: usize) -> Vec<Packed> {
+///
+/// Each chunk's text is charged to `budget` before it is started.
+fn pack_units(
+    units: &[String],
+    sep: &str,
+    chunk_size: usize,
+    overlap: usize,
+    budget: &mut DecodeBudget,
+) -> Result<Vec<Packed>, PluginError> {
     let sep_len = sep.chars().count();
     let mut chunks: Vec<Packed> = Vec::new();
     let mut cur = String::new();
@@ -257,6 +277,7 @@ fn pack_units(units: &[String], sep: &str, chunk_size: usize, overlap: usize) ->
 
     for unit in units {
         let unit_len = unit.chars().count();
+        budget.add_bytes((sep.len() + unit.len()) as u64)?;
         let joined_len = if cur.is_empty() {
             unit_len
         } else {
@@ -271,11 +292,12 @@ fn pack_units(units: &[String], sep: &str, chunk_size: usize, overlap: usize) ->
             let last = &chunks[chunks.len() - 1].text;
             let mut prefix = tail_overlap(last, overlap);
             let mut prefix_len = prefix.chars().count();
-            let budget = chunk_size.saturating_sub(unit_len + sep_len);
-            if prefix_len > budget {
-                prefix = tail_overlap(&prefix, budget);
+            let room = chunk_size.saturating_sub(unit_len + sep_len);
+            if prefix_len > room {
+                prefix = tail_overlap(&prefix, room);
                 prefix_len = prefix.chars().count();
             }
+            budget.add_bytes(prefix.len() as u64)?;
             cur_overlap = prefix_len;
             cur_len = prefix_len;
             cur = prefix;
@@ -295,7 +317,7 @@ fn pack_units(units: &[String], sep: &str, chunk_size: usize, overlap: usize) ->
             overlap_len: cur_overlap,
         });
     }
-    chunks
+    Ok(chunks)
 }
 
 /// Merge a trailing chunk shorter than `min_chunk_size` into the previous one.
@@ -317,16 +339,21 @@ fn merge_short_tail(mut chunks: Vec<Packed>, sep: &str, min_chunk_size: usize) -
     chunks.into_iter().map(|p| p.text).collect()
 }
 
-/// Chunk `content` according to `cfg`. Pure function used by the plugin and tests.
-fn chunk_text(content: &str, cfg: &Config) -> Vec<String> {
+/// Chunk `content` according to `cfg`, charging the text of the chunks to `budget`.
+fn chunk_text(
+    content: &str,
+    cfg: &Config,
+    budget: &mut DecodeBudget,
+) -> Result<Vec<String>, PluginError> {
     let trimmed = content.trim();
     if trimmed.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     if trimmed.chars().count() <= cfg.chunk_size {
-        return vec![trimmed.to_owned()];
+        budget.add_bytes(trimmed.len() as u64)?;
+        return Ok(vec![trimmed.to_owned()]);
     }
-    match cfg.strategy {
+    let chunks = match cfg.strategy {
         Strategy::Fixed => {
             let chars: Vec<char> = trimmed.chars().collect();
             let mut ranges = fixed_ranges(&chars, cfg.chunk_size, cfg.overlap);
@@ -339,16 +366,21 @@ fn chunk_text(content: &str, cfg: &Config) -> Vec<String> {
                     }
                 }
             }
-            ranges
-                .into_iter()
-                .map(|(s, e)| chars[s..e].iter().collect::<String>().trim().to_owned())
-                .filter(|s| !s.is_empty())
-                .collect()
+            let mut chunks = Vec::new();
+            for (s, e) in ranges {
+                let piece = &chars[s..e];
+                budget.add_bytes(piece.iter().map(|c| c.len_utf8() as u64).sum())?;
+                let text = piece.iter().collect::<String>().trim().to_owned();
+                if !text.is_empty() {
+                    chunks.push(text);
+                }
+            }
+            chunks
         }
         Strategy::Sentence => {
             let units = cap_units(split_sentences(trimmed), cfg.chunk_size);
             merge_short_tail(
-                pack_units(&units, " ", cfg.chunk_size, cfg.overlap),
+                pack_units(&units, " ", cfg.chunk_size, cfg.overlap, budget)?,
                 " ",
                 cfg.min_chunk_size,
             )
@@ -356,49 +388,115 @@ fn chunk_text(content: &str, cfg: &Config) -> Vec<String> {
         Strategy::Paragraph => {
             let units = cap_units(split_paragraphs(trimmed), cfg.chunk_size);
             merge_short_tail(
-                pack_units(&units, "\n\n", cfg.chunk_size, cfg.overlap),
+                pack_units(&units, "\n\n", cfg.chunk_size, cfg.overlap, budget)?,
                 "\n\n",
                 cfg.min_chunk_size,
             )
         }
-    }
+    };
+    Ok(chunks)
 }
 
-fn chunk_document(parent: &Document, cfg: &Config) -> Vec<Document> {
-    let chunks = chunk_text(&parent.content, cfg);
-    let total = chunks.len();
-    chunks
-        .into_iter()
-        .enumerate()
-        .map(|(i, text)| {
-            let (title, fields, mut meta) = if cfg.keep_parent_fields {
-                (
-                    parent.title.clone(),
-                    parent.fields.clone(),
-                    parent.meta.clone(),
-                )
-            } else {
-                (None, Default::default(), DocumentMeta::default())
-            };
-            meta.chunk_index = Some(i);
-            meta.chunk_total = Some(total);
-            meta.parent_id = Some(parent.id.clone());
-            Document {
-                id: suffixed_id(&parent.id, &format!("_{i}")),
-                title,
-                content: text,
-                fields,
-                meta,
-            }
-        })
-        .collect()
+/// The document every chunk of `parent` starts from: everything but its id, text and
+/// index. `total` is the number of chunks.
+fn chunk_template(parent: &Document, cfg: &Config, total: usize) -> Document {
+    let mut template = Document::default();
+    if cfg.keep_parent_fields {
+        template.title = parent.title.clone();
+        template.meta = parent.meta.clone();
+        let content = parent.content.trim();
+        template.fields = parent
+            .fields
+            .iter()
+            // A single chunk repeats nothing, so it keeps every field.
+            .filter(|(_, v)| total < 2 || v.as_str().is_none_or(|s| s.trim() != content))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+    }
+    template.meta.chunk_index = Some(0);
+    template.meta.chunk_total = Some(total);
+    template.meta.parent_id = Some(parent.id.clone());
+    template
+}
+
+/// Split `parent`, appending its chunks to `out`. Every chunk, with the parent data
+/// copied onto it, is charged to `budget` before it is built.
+fn chunk_document(
+    parent: &Document,
+    cfg: &Config,
+    budget: &mut DecodeBudget,
+    out: &mut Vec<Document>,
+) -> Result<(), PluginError> {
+    let chunks = chunk_text(&parent.content, cfg, budget)?;
+    let template = chunk_template(parent, cfg, chunks.len());
+    let copied = document_size(&template);
+    for (i, text) in chunks.into_iter().enumerate() {
+        let id = suffixed_id(&parent.id, &format!("_{i}"));
+        // The text itself was charged when it was cut.
+        budget.add_bytes(copied + id.len() as u64)?;
+        let mut chunk = template.clone();
+        chunk.id = id;
+        chunk.content = text;
+        chunk.meta.chunk_index = Some(i);
+        out.push(chunk);
+    }
+    Ok(())
+}
+
+/// Chunk every document of `input`. CPU-bound, and may wait for memory: runs inside
+/// [`run_blocking`].
+fn chunk_input(
+    ctx: &ActivityContext,
+    input: PluginInput,
+    cfg: &Config,
+    limits: DecodeLimits,
+) -> Result<Vec<Document>, PluginError> {
+    // Raw text (`builtin.text` sends `text/plain` straight to the chunker) becomes a
+    // single document before chunking; everything else must already be documents.
+    let docs = match input {
+        PluginInput::Bytes(blob) => vec![document_from_text(blob)?],
+        other => other.into_documents()?,
+    };
+    let mut budget = DecodeBudget::new(limits, NAME).with_memory(ctx.memory().clone());
+    let mut out = Vec::with_capacity(docs.len());
+    for (i, doc) in docs.iter().enumerate() {
+        ctx.check_cancelled()?;
+        if i > 0 && i.is_multiple_of(HEARTBEAT_EVERY) {
+            ctx.heartbeat(format!(
+                "{NAME}: {i}/{} documents, {} chunks",
+                docs.len(),
+                out.len()
+            ));
+        }
+        let scratch = doc.content.len() as u64 * SCRATCH_PER_BYTE;
+        ctx.memory().grow_blocking(scratch)?;
+        chunk_document(doc, cfg, &mut budget, &mut out).map_err(|e| explain(e, doc, cfg))?;
+        ctx.memory().shrink(scratch);
+    }
+    Ok(out)
+}
+
+/// Say what to change when the chunks of `doc` pass the size limit: splitting the file,
+/// which the budget's own message suggests, does not help when one record's fields are
+/// what is multiplied.
+fn explain(err: PluginError, doc: &Document, cfg: &Config) -> PluginError {
+    match err {
+        PluginError::InvalidInput(m) if cfg.keep_parent_fields && !doc.fields.is_empty() => {
+            PluginError::InvalidInput(format!(
+                "{m}. Every chunk carries a copy of its document's title, fields and \
+                 metadata: drop the large fields before the chunker, or set \
+                 `keep_parent_fields: false`"
+            ))
+        }
+        other => other,
+    }
 }
 
 /// Turn a raw UTF-8 text blob into a single document to chunk.
 ///
 /// Non-UTF-8 input is rejected rather than silently mangled: a binary file reaching
 /// the chunker means the pipeline is missing an extractor step.
-fn document_from_text(mut blob: meili_ingest_plugin_sdk::Blob) -> Result<Document, PluginError> {
+fn document_from_text(mut blob: Blob) -> Result<Document, PluginError> {
     // `id_stem("")` is a fresh UUID when the blob has neither a filename nor an origin.
     let id = blob.id_stem("");
     let content = String::from_utf8(std::mem::take(&mut blob.data)).map_err(|_| {
@@ -470,24 +568,9 @@ impl Plugin for ChunkerPlugin {
         config: Value,
     ) -> Result<PluginOutput, PluginError> {
         let cfg = Config::parse(config)?;
-        // Raw text (`builtin.text` sends `text/plain` straight to the chunker) becomes a
-        // single document before chunking; everything else must already be documents.
-        let docs = match input {
-            PluginInput::Bytes(blob) => vec![document_from_text(blob)?],
-            other => other.into_documents()?,
-        };
-        let mut out = Vec::with_capacity(docs.len());
-        for (i, doc) in docs.iter().enumerate() {
-            ctx.check_cancelled()?;
-            if i > 0 && i.is_multiple_of(HEARTBEAT_EVERY) {
-                ctx.heartbeat(format!(
-                    "{NAME}: {i}/{} documents, {} chunks",
-                    docs.len(),
-                    out.len()
-                ));
-            }
-            out.extend(chunk_document(doc, &cfg));
-        }
+        let limits = self.limits;
+        let ctx = ctx.clone();
+        let out = run_blocking(move || chunk_input(&ctx, input, &cfg, limits)).await??;
         Ok(PluginOutput::Documents(out))
     }
 }
@@ -504,6 +587,119 @@ mod tests {
 
     fn doc(id: &str, content: &str) -> Document {
         Document::with_id(id, content)
+    }
+
+    fn chunks_of(content: &str, cfg: &Config) -> Vec<String> {
+        let mut budget = DecodeBudget::new(DecodeLimits::default(), NAME);
+        chunk_text(content, cfg, &mut budget).unwrap()
+    }
+
+    fn small_limits(max_decoded_bytes: u64) -> DecodeLimits {
+        DecodeLimits {
+            max_decoded_bytes,
+            ..DecodeLimits::default()
+        }
+    }
+
+    async fn run_limited(
+        docs: Vec<Document>,
+        config: Value,
+        max_decoded_bytes: u64,
+    ) -> Result<Vec<Document>, PluginError> {
+        ChunkerPlugin::with_limits(small_limits(max_decoded_bytes))
+            .execute(
+                &ActivityContext::noop(),
+                PluginInput::Documents(docs),
+                config,
+            )
+            .await?
+            .into_documents()
+    }
+
+    /// What `json_flattener` hands over for `{"body": "<long text>"}`: the text is both
+    /// the content and a field. Each chunk used to carry the whole body.
+    #[tokio::test]
+    async fn a_field_that_repeats_the_content_is_not_copied_onto_every_chunk() {
+        let body = "One sentence here. ".repeat(3_000);
+        let mut parent = doc("p", body.trim());
+        parent.fields.insert("body".into(), json!(body));
+        parent.fields.insert("lang".into(), json!("en"));
+        // Enough for the chunks, far from enough for a copy of the body in each.
+        let out = run_limited(vec![parent], json!({}), 1024 * 1024)
+            .await
+            .unwrap();
+        assert!(out.len() > 100, "{}", out.len());
+        for c in &out {
+            assert!(!c.fields.contains_key("body"));
+            assert_eq!(c.fields["lang"], json!("en"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_document_that_fits_one_chunk_keeps_the_field_its_content_comes_from() {
+        let mut parent = doc("p", "Bob");
+        parent.fields.insert("name".into(), json!("Bob"));
+        let out = run(vec![parent], json!({})).await;
+        assert_eq!(out[0].fields["name"], json!("Bob"));
+    }
+
+    #[tokio::test]
+    async fn copies_of_a_large_field_are_refused_past_the_size_limit() {
+        let mut parent = doc("p", &"One sentence here. ".repeat(3_000));
+        parent
+            .fields
+            .insert("description".into(), json!("d".repeat(100_000)));
+        let err = run_limited(vec![parent.clone()], json!({}), 1024 * 1024)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, PluginError::InvalidInput(m)
+                if m.contains("PARSER_MAX_DECODED_MB") && m.contains("keep_parent_fields")),
+            "{err:?}"
+        );
+        // The advice in the message works.
+        let out = run_limited(
+            vec![parent],
+            json!({"keep_parent_fields": false}),
+            1024 * 1024,
+        )
+        .await
+        .unwrap();
+        assert!(out.len() > 100);
+    }
+
+    /// Windows that advance by one character repeat the text `chunk_size` times over.
+    #[tokio::test]
+    async fn an_overlap_close_to_the_chunk_size_is_refused_past_the_size_limit() {
+        for strategy in ["fixed", "sentence", "paragraph"] {
+            let err = run_limited(
+                vec![doc("p", &"a\n\n".repeat(20_000))],
+                json!({"strategy": strategy, "chunk_size": 5_000, "overlap": 4_999}),
+                1024 * 1024,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(err, PluginError::InvalidInput(_)),
+                "{strategy}: {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn chunks_draw_on_the_worker_memory_pool() {
+        use meili_ingest_plugin_sdk::memory::MemoryPool;
+        let pool = MemoryPool::new(64 * 1024 * 1024);
+        let ctx = ActivityContext::noop().with_memory(pool.lease(Default::default()));
+        ChunkerPlugin::new()
+            .execute(
+                &ctx,
+                PluginInput::Documents(vec![doc("p", &"One sentence here. ".repeat(3_000))]),
+                json!({}),
+            )
+            .await
+            .unwrap();
+        assert!(pool.used() > 0);
     }
 
     async fn run(docs: Vec<Document>, config: Value) -> Vec<Document> {
@@ -681,7 +877,7 @@ mod tests {
                 let c = cfg(
                     json!({"strategy": "fixed", "chunk_size": size, "overlap": overlap, "min_chunk_size": 5}),
                 );
-                let chunks = chunk_text(&text, &c);
+                let chunks = chunks_of(&text, &c);
                 assert!(!chunks.is_empty());
                 let tolerance = c.min_chunk_size;
                 for ch in &chunks {
@@ -720,7 +916,7 @@ mod tests {
         let text: String = (0..30).map(|i| format!("w{i} ")).collect();
         let c =
             cfg(json!({"strategy": "fixed", "chunk_size": 40, "overlap": 10, "min_chunk_size": 4}));
-        let chunks = chunk_text(&text, &c);
+        let chunks = chunks_of(&text, &c);
         assert!(chunks.len() >= 3);
         for pair in chunks.windows(2) {
             // Some suffix (up to `overlap` chars) of the previous chunk must start the next chunk.
@@ -748,7 +944,7 @@ mod tests {
         let text =
             "First sentence here. Second one is a bit longer! Third? Fourth sentence ends it.";
         let c = cfg(json!({"chunk_size": 45, "overlap": 10, "min_chunk_size": 5}));
-        let chunks = chunk_text(text, &c);
+        let chunks = chunks_of(text, &c);
         assert!(chunks.len() >= 2, "{chunks:?}");
         for ch in &chunks {
             assert!(ch.chars().count() <= 45 + 5, "{ch:?}");
@@ -779,7 +975,7 @@ mod tests {
     fn sentence_strategy_hard_splits_oversized_sentences_and_never_panics_on_utf8() {
         let long = "😀".repeat(50) + " é".repeat(40).as_str() + " end.";
         let c = cfg(json!({"chunk_size": 30, "overlap": 5, "min_chunk_size": 3}));
-        let chunks = chunk_text(&long, &c);
+        let chunks = chunks_of(&long, &c);
         assert!(chunks.len() > 2);
         for ch in &chunks {
             assert!(ch.chars().count() <= 33, "{ch:?}");
@@ -793,7 +989,7 @@ mod tests {
                 let c = cfg(
                     json!({"strategy": strategy, "chunk_size": 40, "overlap": 8, "min_chunk_size": 6}),
                 );
-                let chunks = chunk_text(&text, &c);
+                let chunks = chunks_of(&text, &c);
                 // Bound: chunk_size + merged tail (< min_chunk_size) + separator (<= 2 chars).
                 for ch in &chunks {
                     assert!(ch.chars().count() <= 40 + 6 + 2, "{strategy}: {ch:?}");
@@ -821,7 +1017,7 @@ mod tests {
         let c = cfg(
             json!({"strategy": "paragraph", "chunk_size": 25, "overlap": 0, "min_chunk_size": 2}),
         );
-        let chunks = chunk_text(text, &c);
+        let chunks = chunks_of(text, &c);
         assert_eq!(
             chunks,
             vec![
@@ -837,7 +1033,7 @@ mod tests {
     fn short_tail_is_merged_into_previous_chunk() {
         let text = "Alpha beta gamma delta. Epsilon zeta eta theta. Ok.";
         let c = cfg(json!({"chunk_size": 24, "overlap": 0, "min_chunk_size": 10}));
-        let chunks = chunk_text(text, &c);
+        let chunks = chunks_of(text, &c);
         assert_eq!(chunks.last().unwrap(), "Epsilon zeta eta theta. Ok.");
         assert_eq!(chunks.len(), 2);
     }
