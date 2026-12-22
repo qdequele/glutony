@@ -68,11 +68,14 @@ async fn extract(
     (out, PEAK.load(Ordering::Relaxed).saturating_sub(before))
 }
 
-fn decoded_mb(mb: usize) -> DecodeLimits {
-    DecodeLimits {
-        max_decoded_bytes: (mb * MB) as u64,
+/// Limits that let a step hold `mb` MB.
+fn memory_mb(mb: usize) -> DecodeLimits {
+    let limits = DecodeLimits {
+        max_decoded_bytes: (mb * MB * 2).div_ceil(5) as u64,
         ..DecodeLimits::default()
-    }
+    };
+    assert_eq!(limits.max_memory() as usize / MB, mb);
+    limits
 }
 
 #[track_caller]
@@ -115,7 +118,7 @@ async fn a_shared_string_repeated_in_every_cell_is_refused() {
     let bytes = repeated_string(500, 10, &"x".repeat(10_000));
     assert!(bytes.len() < MB / 8, "{} bytes", bytes.len());
     for mode in ["row", "sheet"] {
-        let (out, peak) = extract(bytes.clone(), decoded_mb(8), json!({ "mode": mode })).await;
+        let (out, peak) = extract(bytes.clone(), memory_mb(8), json!({ "mode": mode })).await;
         assert_refused(out, "PARSER_MAX_DECODED_MB");
         assert!(peak < 16 * MB, "{mode}: peaked at {peak} bytes");
     }
@@ -127,7 +130,7 @@ async fn rows_past_max_rows_are_not_kept() {
     let bytes = repeated_string(500, 10, &"x".repeat(10_000));
     for (mode, content) in [("row", 100_009), ("sheet", 29)] {
         let config = json!({ "mode": mode, "max_rows": 1 });
-        let (out, peak) = extract(bytes.clone(), decoded_mb(8), config).await;
+        let (out, peak) = extract(bytes.clone(), memory_mb(8), config).await;
         let docs = out.unwrap();
         assert_eq!(docs.len(), 1);
         assert_eq!(docs[0].content.len(), content);
@@ -149,7 +152,7 @@ async fn long_headers_repeated_in_every_row_are_refused() {
         }
     }
     let bytes = wb.save_to_buffer().unwrap();
-    let (out, peak) = extract(bytes, decoded_mb(8), json!({})).await;
+    let (out, peak) = extract(bytes, memory_mb(8), json!({})).await;
     assert_refused(out, "PARSER_MAX_DECODED_MB");
     assert!(peak < 24 * MB, "peaked at {peak} bytes");
 }
@@ -164,7 +167,7 @@ async fn tabs_up_to_a_stray_last_column_are_counted_in_sheet_mode() {
         ws.write_number(row, 16_383, 1).unwrap();
     }
     let bytes = wb.save_to_buffer().unwrap();
-    let (out, _) = extract(bytes, decoded_mb(8), json!({"mode": "sheet"})).await;
+    let (out, _) = extract(bytes, memory_mb(8), json!({"mode": "sheet"})).await;
     assert_refused(out, "PARSER_MAX_DECODED_MB");
 }
 
@@ -200,8 +203,8 @@ async fn the_cells_are_drawn_from_the_memory_steps_share() {
         .execute(&ctx, input, json!({}))
         .await
         .unwrap();
-    // A MB of values, another of content, and the pool counts each twice.
-    assert!(pool.used() >= 4 * 1_000_000, "{} bytes", pool.used());
+    // A MB of values, another of content.
+    assert!(pool.used() >= 2 * 1_000_000, "{} bytes", pool.used());
 }
 
 #[tokio::test]
@@ -224,7 +227,7 @@ async fn cell_formats_that_repeat_a_long_font_name_are_refused() {
         .unwrap();
     out.write_all(styles.as_bytes()).unwrap();
     let bytes = out.finish().unwrap().into_inner();
-    let (out, peak) = extract(bytes, decoded_mb(8), json!({})).await;
+    let (out, peak) = extract(bytes, memory_mb(8), json!({})).await;
     assert_refused(out, "PARSER_MAX_DECODED_MB");
     assert!(peak < 8 * MB, "peaked at {peak} bytes");
 }
@@ -293,7 +296,7 @@ async fn every_object_an_xlsx_makes_of_an_empty_element_is_counted() {
         ("BrtSSTItem", xlsb_strings("", 150_000)),
     ];
     for (kind, bytes) in workbooks {
-        let (out, peak) = extract(bytes, decoded_mb(8), json!({})).await;
+        let (out, peak) = extract(bytes, memory_mb(8), json!({})).await;
         match out {
             Err(PluginError::InvalidInput(m)) if m.contains("PARSER_MAX_DECODED_MB") => {}
             other => panic!("{kind}: {:?}", other.map(|docs| docs.len())),
@@ -306,7 +309,7 @@ async fn every_object_an_xlsx_makes_of_an_empty_element_is_counted() {
 async fn an_xlsb_string_copied_by_empty_records_is_counted() {
     let _guard = SERIAL.lock().await;
     let bytes = xlsb_strings(&"x".repeat(10_000), 1_000);
-    let (out, peak) = extract(bytes, decoded_mb(8), json!({})).await;
+    let (out, peak) = extract(bytes, memory_mb(8), json!({})).await;
     assert_refused(out, "PARSER_MAX_DECODED_MB");
     assert!(peak < 8 * MB, "peaked at {peak} bytes");
 }
@@ -333,7 +336,7 @@ async fn a_long_part_name_copied_by_every_sheet_is_counted() {
     .unwrap();
     out.write_all(rels.as_bytes()).unwrap();
     let bytes = out.finish().unwrap().into_inner();
-    let (out, peak) = extract(bytes, decoded_mb(8), json!({})).await;
+    let (out, peak) = extract(bytes, memory_mb(8), json!({})).await;
     assert_refused(out, "PARSER_MAX_DECODED_MB");
     assert!(peak < 8 * MB, "peaked at {peak} bytes");
 }
@@ -476,11 +479,11 @@ async fn an_ods_grid_of_repeated_cells_is_refused_without_being_built() {
     // A million cells of 24 bytes and more, in a file of under a KB.
     let bytes = ods(&ods_row(1_000, 1_000, "v"));
     assert!(bytes.len() < 1024, "{} bytes", bytes.len());
-    let (out, peak) = extract(bytes.clone(), decoded_mb(8), json!({})).await;
+    let (out, peak) = extract(bytes.clone(), memory_mb(8), json!({})).await;
     assert_refused(out, "PARSER_MAX_DECODED_MB");
     assert!(peak < 32 * MB, "peaked at {peak} bytes");
 
-    let (out, peak) = extract(bytes, decoded_mb(8), json!({"max_rows": 1})).await;
+    let (out, peak) = extract(bytes, memory_mb(8), json!({"max_rows": 1})).await;
     assert_eq!(out.unwrap().len(), 1);
     assert!(peak < 8 * MB, "peaked at {peak} bytes");
 }
@@ -490,13 +493,32 @@ async fn an_ods_repeat_is_measured_as_the_documents_it_makes() {
     let _guard = SERIAL.lock().await;
     // 16,000 rows of one cell: 9 MB in the budget's measure, of which the cells are 6.
     let bytes = ods(&ods_row(16_000, 1, "v"));
-    let (out, peak) = extract(bytes.clone(), decoded_mb(8), json!({})).await;
+    let (out, peak) = extract(bytes.clone(), memory_mb(8), json!({})).await;
     assert_refused(out, "PARSER_MAX_DECODED_MB");
     assert!(peak < MB, "peaked at {peak} bytes");
     // One document is made of all of them, or few of them are kept.
     for config in [json!({"mode": "sheet"}), json!({"max_rows": 100})] {
-        let (out, _) = extract(bytes.clone(), decoded_mb(8), config).await;
+        let (out, _) = extract(bytes.clone(), memory_mb(8), config).await;
         out.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn ods_repeats_split_over_several_rows_or_sheets_are_refused_together() {
+    let _guard = SERIAL.lock().await;
+    // 200,000 cells whose documents take 32 MB, 4 MB for each row of the file.
+    let rows = ods_row(25, 1_000, "v");
+    let split = ods(&rows.repeat(8));
+    let sheets = ods(&[rows.as_str(); 8].join("</table:table><table:table table:name=\"T\">"));
+    for bytes in [split, sheets] {
+        assert!(bytes.len() < 1024, "{} bytes", bytes.len());
+        let (out, peak) = extract(bytes.clone(), memory_mb(24), json!({})).await;
+        assert_refused(out, "PARSER_MAX_DECODED_MB");
+        assert!(peak < 20 * MB, "peaked at {peak} bytes");
+        // They fit in what they are measured to take.
+        let (out, peak) = extract(bytes, memory_mb(48), json!({})).await;
+        assert!(out.unwrap().len() > 190);
+        assert!(peak < 48 * MB, "peaked at {peak} bytes");
     }
 }
 
@@ -505,9 +527,9 @@ async fn documents_that_will_not_fit_are_refused_before_any_is_built() {
     let _guard = SERIAL.lock().await;
     // No row is repeated enough to be refused alone. The cells fit, not the documents.
     let bytes = ods(&ods_row(1, 1_000, "v").repeat(150));
-    let (out, peak) = extract(bytes.clone(), decoded_mb(8), json!({})).await;
+    let (out, peak) = extract(bytes.clone(), memory_mb(16), json!({})).await;
     assert_refused(out, "PARSER_MAX_DECODED_MB");
-    let (sheet, cells) = extract(bytes, decoded_mb(8), json!({"mode": "sheet"})).await;
+    let (sheet, cells) = extract(bytes, memory_mb(16), json!({"mode": "sheet"})).await;
     sheet.unwrap();
     assert!(
         peak < cells + MB,
@@ -527,7 +549,7 @@ async fn an_ods_formatted_to_the_last_row_and_column_is_read() {
         empty.into(),
         ods_row(1, 1, "last"),
     ];
-    let (out, peak) = extract(ods(&rows.concat()), decoded_mb(8), json!({})).await;
+    let (out, peak) = extract(ods(&rows.concat()), memory_mb(8), json!({})).await;
     let docs = out.unwrap();
     let rows: Vec<_> = docs.iter().map(|d| d.fields["_row"].clone()).collect();
     assert_eq!(rows, [2, 3, 524_290]);
@@ -673,10 +695,10 @@ async fn an_xls_grid_is_measured_before_it_is_built() {
     let _guard = SERIAL.lock().await;
     // 400,000 cells per grid: 13 MB each, and calamine keeps one per sheet.
     let one = xls(&[], &[], &[corners()], 1);
-    let (out, _) = extract(one, decoded_mb(32), json!({})).await;
+    let (out, _) = extract(one, memory_mb(32), json!({})).await;
     assert_eq!(out.unwrap().len(), 1);
     let eight = xls(&[], &[], &[corners()], 8);
-    let (out, peak) = extract(eight, decoded_mb(32), json!({})).await;
+    let (out, peak) = extract(eight, memory_mb(32), json!({})).await;
     assert_refused(out, "PARSER_MAX_DECODED_MB");
     assert!(peak < 8 * MB, "peaked at {peak} bytes");
 }
@@ -691,7 +713,7 @@ async fn an_xls_with_a_stray_last_cell_is_refused_by_name() {
     ]);
     let regular = sheet(&[number(0, 0, 1.0), number(1, 0, 2.0)]);
     let bytes = xls(&[], &[], &[regular, stray], 1);
-    let (out, _) = extract(bytes, DecodeLimits::default(), json!({})).await;
+    let (out, _) = extract(bytes, memory_mb(512), json!({})).await;
     let Err(PluginError::InvalidInput(m)) = out else {
         panic!("{:?}", out.map(|docs| docs.len()));
     };
@@ -713,7 +735,7 @@ async fn an_xls_that_repeats_a_shared_string_is_refused() {
     let cells: Vec<_> = (0..2_000).map(|row| shared(row, 0, 1)).collect();
     let bytes = xls(&["short", &long], &[], &[sheet(&cells)], 1);
     assert!(bytes.len() < MB / 8, "{} bytes", bytes.len());
-    let (out, peak) = extract(bytes, decoded_mb(8), json!({})).await;
+    let (out, peak) = extract(bytes, memory_mb(8), json!({})).await;
     assert_refused(out, "PARSER_MAX_DECODED_MB");
     assert!(peak < 8 * MB, "peaked at {peak} bytes");
 }
@@ -732,7 +754,7 @@ async fn xls_formulas_are_not_written_out() {
         .map(|row| formula(row, 0, 7f64.to_le_bytes(), &tokens))
         .collect();
     let bytes = xls(&[], &record(0x0018, &name), &[sheet(&cells)], 1);
-    let (out, peak) = extract(bytes, decoded_mb(8), json!({"has_headers": false})).await;
+    let (out, peak) = extract(bytes, memory_mb(8), json!({"has_headers": false})).await;
     let docs = out.unwrap();
     assert_eq!(docs.len(), 1_000);
     assert_eq!(docs[999].fields["col_1"], 7);
@@ -869,7 +891,7 @@ async fn an_xlsb_name_nested_in_itself_does_not_overflow_the_stack() {
 async fn an_xlsb_column_past_the_last_one_is_refused() {
     let _guard = SERIAL.lock().await;
     // One field name was made for every column up to it.
-    let (out, _) = extract(xlsb(&[], 1_000_000), decoded_mb(64), json!({})).await;
+    let (out, _) = extract(xlsb(&[], 1_000_000), memory_mb(64), json!({})).await;
     assert_refused(out, "column 1000001");
     assert_eq!(read(xlsb(&[], 16_383)).await[0].fields["col_16384"], "Ada");
 }

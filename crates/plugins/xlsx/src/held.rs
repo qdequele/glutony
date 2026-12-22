@@ -27,13 +27,17 @@ impl Held {
     /// consulted: this memory is freed before the step ends.
     pub fn add(&mut self, budget: &DecodeBudget, bytes: u64) -> Result<(), PluginError> {
         self.bytes = self.bytes.saturating_add(bytes);
-        budget.check_bytes(self.bytes)?;
+        budget.check_memory(self.bytes)?;
         if self.bytes > self.leased {
             let more = (self.bytes - self.leased).max(STEP);
             self.lease.grow_blocking(more)?;
             self.leased += more;
         }
         Ok(())
+    }
+
+    pub fn bytes(&self) -> u64 {
+        self.bytes
     }
 }
 

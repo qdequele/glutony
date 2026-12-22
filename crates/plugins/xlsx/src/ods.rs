@@ -43,13 +43,17 @@ pub(crate) fn read(
     let mut reader = xml(zip.by_name("content.xml").map_err(unreadable)?);
     let mut buf = Vec::with_capacity(1024);
     let mut sheets = Vec::new();
+    let mut to_build = 0;
     loop {
         buf.clear();
         match reader.read_event_into(&mut buf).map_err(unreadable)? {
             Event::Start(e) if e.name() == QName("table:table") => {
                 if let Some(name) = attribute(&e, "table:name")? {
                     let mut cells = new_sheet(&name);
+                    // Every sheet is read before the documents of the first are built.
+                    cells.to_build = to_build;
                     read_table(ctx, &mut reader, budget, &mut cells)?;
+                    to_build = cells.to_build;
                     sheets.push((name, cells));
                 }
             }
@@ -235,7 +239,7 @@ fn read_text<R: BufRead>(
                 "text:s" => {
                     // A few bytes ask for any number of spaces.
                     let spaces = count(&e, "text:c")?;
-                    budget.add_bytes(spaces)?;
+                    budget.hold(spaces)?;
                     s.extend(std::iter::repeat_n(' ', spaces as usize));
                 }
                 _ => (),
