@@ -18,7 +18,7 @@ use lopdf::{
     dictionary,
 };
 use meili_ingest_plugin_sdk::PluginError;
-use meili_ingest_plugin_sdk::limits::{DecodeBudget, DecodeLimits};
+use meili_ingest_plugin_sdk::limits::{DecodeBudget, DecodeLimits, grown_vec_memory, text_memory};
 use meili_ingest_plugin_sdk::memory::MemoryLease;
 
 use crate::NAME;
@@ -61,6 +61,8 @@ pub(crate) fn pdf_error(e: impl std::fmt::Display) -> PluginError {
 /// What is counted while loading.
 struct Tally {
     budget: DecodeBudget,
+    /// Held for the largest object while it is parsed: it is only seen afterwards.
+    parsing: u64,
     /// Size of every object parsed, kept or not.
     parsed: u64,
     max_parsed: u64,
@@ -95,8 +97,20 @@ impl Tally {
             reveal(&mut stream.content);
         }
         reveal_names(object);
-        self.budget.add_bytes(object_size(object))?;
+        if let Object::Stream(stream) = object {
+            self.budget.add_bytes(stream.content.len() as u64)?;
+        }
+        let memory = object_memory(object);
+        if memory > self.parsing / 2 {
+            // This is that object, now kept.
+            self.parsed_largest();
+        }
+        self.budget.hold(memory)?;
         Ok(true)
+    }
+
+    fn parsed_largest(&mut self) {
+        self.budget.release(std::mem::take(&mut self.parsing));
     }
 }
 
@@ -148,26 +162,113 @@ fn object_size(object: &Object) -> u64 {
     size_of::<Object>() as u64 + heap
 }
 
-/// Most memory parsing `data` can take: every token becomes an object at worst, in
-/// vectors that double as they grow.
-fn parse_cost(data: &[u8]) -> u64 {
-    token_starts(data) * 2 * size_of::<Object>() as u64
+/// Memory of an object kept in the document, without the content of a stream.
+fn object_memory(object: &Object) -> u64 {
+    /// Of the table an object is kept in, which is part empty.
+    const TABLE_ENTRY: usize = 2 * (size_of::<ObjectId>() + size_of::<Object>());
+    fn dict_heap(dict: &Dictionary) -> u64 {
+        /// The hash of an entry and its index. Their table is never full, and the entries
+        /// have the same room.
+        const HASH: u64 = 16;
+        if dict.is_empty() {
+            return 0;
+        }
+        let entries = dict
+            .iter()
+            .map(|(key, value)| HASH + text_memory(key.len()) + heap(value));
+        grown_vec_memory::<(Vec<u8>, Object, u64)>(dict.len() + 1) + entries.sum::<u64>()
+    }
+    fn heap(object: &Object) -> u64 {
+        match object {
+            Object::Name(bytes) | Object::String(bytes, _) => text_memory(bytes.len()),
+            // The parser makes room for four items before it reads the first.
+            Object::Array(items) => {
+                grown_vec_memory::<Object>(items.len().max(1)) + items.iter().map(heap).sum::<u64>()
+            }
+            Object::Dictionary(dict) => dict_heap(dict),
+            Object::Stream(stream) => dict_heap(&stream.dict),
+            _ => 0,
+        }
+    }
+    TABLE_ENTRY as u64 + heap(object)
 }
 
-/// Upper bound of the objects in `data`, whatever offset it is read from: strings are not
-/// recognised, because the parser may start in the middle of what looks like one.
-fn token_starts(data: &[u8]) -> u64 {
-    let mut previous = b' ';
-    let mut count = 0;
-    for &b in data {
-        let starts = matches!(b, b'(' | b'<' | b'[' | b'/' | b'+' | b'-' | b'.')
-            || (!is_space(b) && !is_delimiter(b) && (is_space(previous) || is_delimiter(previous)))
-            // `truefalsenull` is three objects.
-            || (matches!(b, b't' | b'f' | b'n') && previous.is_ascii_alphabetic());
-        count += u64::from(starts);
-        previous = b;
+/// Memory parsing takes, counted token by token.
+#[derive(Default)]
+struct ParseCost {
+    /// Items read in each of the open arrays and dictionaries, outermost first. Deeper
+    /// ones share the last.
+    items: [u64; 8],
+    depth: usize,
+}
+
+impl ParseCost {
+    /// An array has room for that many items before it holds any.
+    const ROOM: u64 = 4;
+    /// Half of a dictionary with its first entries, which opens with two `<`.
+    const HALF_DICT: u64 = 3;
+
+    /// Count `data`, whatever offset it is read from: strings are not recognised, because
+    /// the parser may start in the middle of what looks like one.
+    fn add(&mut self, data: &[u8]) -> u64 {
+        let last = self.items.len() - 1;
+        let mut objects = 0;
+        let mut previous = b' ';
+        for &b in data {
+            if is_object_start(previous, b) {
+                let items = &mut self.items[self.depth.min(last)];
+                objects += Self::growth(*items);
+                *items += 1;
+            }
+            match b {
+                b'[' | b'<' => {
+                    objects += if b == b'[' {
+                        Self::ROOM
+                    } else {
+                        Self::HALF_DICT
+                    };
+                    self.depth += 1;
+                    if let Some(items) = self.items.get_mut(self.depth) {
+                        *items = 0;
+                    }
+                }
+                b']' | b'>' => self.depth = self.depth.saturating_sub(1),
+                _ => {}
+            }
+            previous = b;
+        }
+        objects * size_of::<Object>() as u64
     }
-    count
+
+    /// What one more item adds to an array of `items`: it doubles when it is full, and the
+    /// unused end of a large one is never touched.
+    fn growth(items: u64) -> u64 {
+        const LARGE: u64 = 1024;
+        match items {
+            0..Self::ROOM => 0,
+            LARGE => LARGE / 2,
+            _ if items > LARGE => 1,
+            _ if items.is_power_of_two() => items,
+            _ => 0,
+        }
+    }
+}
+
+/// Most memory parsing `data` can take.
+fn parse_cost(data: &[u8]) -> u64 {
+    ParseCost::default().add(data)
+}
+
+/// Whether an object may start at `b`.
+fn is_object_start(previous: u8, b: u8) -> bool {
+    matches!(b, b'(' | b'<' | b'[' | b'/' | b'+' | b'-' | b'.')
+        // What follows a `/` is its name, and a `(` its text.
+        || (!is_space(b)
+            && !is_delimiter(b)
+            && !matches!(previous, b'/' | b'(')
+            && (is_space(previous) || is_delimiter(previous)))
+        // `truefalsenull` is three objects.
+        || (matches!(b, b't' | b'f' | b'n') && previous.is_ascii_alphabetic())
 }
 
 fn find(data: &[u8], needle: &[u8]) -> Option<usize> {
@@ -205,6 +306,7 @@ fn object_cost(data: &[u8]) -> (u64, usize) {
     let mut lexer = Lexer::new(data);
     let mut nesting = 0usize;
     let mut cost = 0u64;
+    let mut parsing = ParseCost::default();
     loop {
         let from = lexer.pos();
         let Some(token) = lexer.next() else {
@@ -214,9 +316,9 @@ fn object_cost(data: &[u8]) -> (u64, usize) {
         cost += match token {
             // With what the lexer stepped over, which the parser may understand.
             Token::Literal(string) | Token::Hex(string) => {
-                parse_cost(&read[..read.len() - string.len()]) + TOKEN + 2 * string.len() as u64
+                parsing.add(&read[..read.len() - string.len()]) + TOKEN + 2 * string.len() as u64
             }
-            _ => parse_cost(read),
+            _ => parsing.add(read),
         };
         match token {
             Token::ArrayOpen | Token::DictOpen => nesting += 1,
@@ -238,9 +340,11 @@ fn object_cost(data: &[u8]) -> (u64, usize) {
 /// and every trailer, whether it stands in a string, a comment, the data of a stream (an
 /// attached PDF that is not compressed has many) or between objects. The tables themselves
 /// stay in memory, and are counted for good.
-fn check_plain_objects(raw: &[u8], budget: &mut DecodeBudget) -> Result<(), PluginError> {
-    /// Memory of a table by the byte it is written in: 60 for an entry of 20.
-    const TABLE_FACTOR: u64 = 3;
+///
+/// Returns the memory the largest object takes while it is parsed.
+fn check_plain_objects(raw: &[u8], budget: &mut DecodeBudget) -> Result<u64, PluginError> {
+    /// Memory of a table by the byte it is written in: 120 for an entry of 20.
+    const TABLE_FACTOR: u64 = 6;
     let mut from = 0;
     while let Some(at) = find(&raw[from..], b"xref") {
         from += at + 4;
@@ -248,13 +352,14 @@ fn check_plain_objects(raw: &[u8], budget: &mut DecodeBudget) -> Result<(), Plug
             .iter()
             .position(|b| !(b.is_ascii_digit() || is_space(*b) || matches!(b, b'n' | b'f')))
             .unwrap_or(raw.len() - from);
-        budget.add_bytes(TABLE_FACTOR * len as u64)?;
+        budget.hold(TABLE_FACTOR * len as u64)?;
         from += len;
     }
 
     /// How many times the file may be read over by objects that start inside others.
     const MAX_OVERLAP: usize = 8;
     let mut left = raw.len().saturating_mul(MAX_OVERLAP);
+    let mut largest = 0;
     for keyword in [&b"obj"[..], b"trailer"] {
         let mut from = 0;
         while let Some(at) = find(&raw[from..], keyword) {
@@ -265,13 +370,14 @@ fn check_plain_objects(raw: &[u8], budget: &mut DecodeBudget) -> Result<(), Plug
                 continue;
             }
             let (cost, len) = object_cost(&raw[start..]);
-            budget.check_bytes(cost)?;
+            budget.check_memory(cost)?;
+            largest = largest.max(cost);
             left = left
                 .checked_sub(len)
                 .ok_or_else(|| pdf_error("its objects start inside each other"))?;
         }
     }
-    Ok(())
+    Ok(largest)
 }
 
 /// Whether what follows a `/W` is the three field widths of a cross-reference stream, and
@@ -715,7 +821,7 @@ fn expand_object_streams(
                 continue;
             };
             let cost = parse_cost(text) + text.len() as u64;
-            tally.budget.check_bytes(cost)?;
+            tally.budget.check_memory(cost)?;
             // Members may share their text, which is read again for each.
             tally.parsed = tally.parsed.saturating_add(text.len() as u64);
             let mut parsing = Held::new(memory);
@@ -801,13 +907,16 @@ pub(crate) fn load(
         raw.drain(..start);
     }
     let max_xref = prepare(&mut raw)?;
-    check_plain_objects(&raw, &mut budget)?;
+    let parsing = check_plain_objects(&raw, &mut budget)?;
+    budget.hold(parsing)?;
     let tally = Tally {
         budget,
+        parsing,
         parsed: 0,
         max_parsed: limits.max_decoded_bytes.saturating_mul(MAX_DISCARDED),
     };
     let (mut document, mut tally) = load_plain(&raw, max_xref, tally)?;
+    tally.parsed_largest();
     if let Some(encryption) = document.trailer.remove(&DISGUISED[1].1[1..]) {
         document.trailer.set("Encrypt", encryption);
         // Decrypting a stream writes its length, and these are not read yet.
@@ -835,4 +944,37 @@ pub(crate) fn load(
     expand_object_streams(&mut document, &mut tally, limits, memory)?;
     read_late_streams(&raw, &mut document, &mut tally.budget)?;
     Ok((document, tally.budget))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parsing_is_counted_at_the_memory_of_the_object() {
+        let list = |item: &str, times: usize| format!("[{}]", item.repeat(times));
+        for text in [
+            list("1 ", 3),
+            list("1 ", 9),
+            list("1 ", 1_100),
+            list("1 ", 20_000),
+            list("[]", 2_000),
+            list("[0]", 2_000),
+            list("[0 0 1 1]", 2_000),
+            list("[1 2 3 4 5]", 2_000),
+            list("[1 2 3 4 5 6 7 8 9]", 2_000),
+            list("<</A 1>>", 2_000),
+            list("<</A 1/B 2/C(x)/D/E>>", 2_000),
+        ] {
+            let object = parse_object(text.as_bytes()).unwrap();
+            let kept = object_memory(&object);
+            for cost in [parse_cost(text.as_bytes()), object_cost(text.as_bytes()).0] {
+                assert!(
+                    cost * 5 > kept * 4 - 1_024 && cost * 2 < kept * 3,
+                    "{}...: {cost} counted, {kept} kept",
+                    &text[..text.len().min(24)]
+                );
+            }
+        }
+    }
 }

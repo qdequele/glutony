@@ -281,13 +281,37 @@ fn forms_that_multiply_are_refused() {
     assert!(message.contains("PARSER_MAX_DECODED_MB"), "{message}");
 }
 
+/// The memory of a page is compared with what a step may hold, 2.5 times the decoded size.
+#[test]
+fn a_dense_page_may_take_the_memory_of_a_step() {
+    let mut symbols = TEXT.to_vec();
+    for i in 0..15_000 {
+        symbols.extend(format!("q 1 0 0 1 {i} 7 cm 0 0 m 3 3 l S Q\n").bytes());
+    }
+    let mut labels = b"BT /F1 8 Tf (Hello) Tj ET\n".to_vec();
+    for i in 0..8_000 {
+        labels.extend(format!("BT /F1 8 Tf {i} 7 Td (L{i}) Tj ET\n").bytes());
+    }
+    for content in [symbols, labels] {
+        let pdf = page(FONT, deflated("", &content, 1), &[]);
+        assert!(text(&pdf, limits(32)).unwrap().contains("Hello"));
+        // Refused only where that memory is not there.
+        refused(&pdf, limits(8));
+    }
+    // So is the memory of one large object.
+    let array = [b"[", &b"1 ".repeat(400_000)[..], b"]"].concat();
+    let pdf = page(FONT, stream("", TEXT), &[(6, array)]);
+    assert_eq!(text(&pdf, limits(32)).unwrap(), "Hello");
+    refused(&pdf, limits(8));
+}
+
 #[test]
 fn an_operator_bomb_is_refused_before_it_is_decoded() {
     let bomb = b"q\n".repeat(100_000);
     for layers in [1, 2] {
         let pdf = page(FONT, deflated("", &bomb, layers), &[]);
         assert!(pdf.len() < 4096, "{} bytes", pdf.len());
-        let message = refused(&pdf, limits(32));
+        let message = refused(&pdf, limits(16));
         assert!(message.contains("PARSER_MAX_DECODED_MB"), "{message}");
     }
     // In a form, and in the array of one operator.
@@ -296,9 +320,12 @@ fn an_operator_bomb_is_refused_before_it_is_decoded() {
         stream("", b"/X Do"),
         &[(6, deflated("", &bomb, 1))],
     );
-    refused(&pdf, limits(32));
+    refused(&pdf, limits(16));
     let array = [b"BT /F1 12 Tf [", &b"1 ".repeat(200_000)[..], b"] TJ ET"].concat();
-    refused(&page(FONT, deflated("", &array, 1), &[]), limits(32));
+    refused(&page(FONT, deflated("", &array, 1), &[]), limits(8));
+    // Each small array has room for four items.
+    let arrays = [b"BT /F1 12 Tf ", &b"[()] TJ ".repeat(20_000)[..], b"ET"].concat();
+    refused(&page(FONT, deflated("", &arrays, 1), &[]), limits(8));
     // Balanced and painted content costs little.
     let ordinary = [
         &b"q 1 0 0 1 0 0 cm 0 0 m 9 9 l S Q\n".repeat(10_000)[..],
