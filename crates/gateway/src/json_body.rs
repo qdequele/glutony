@@ -66,6 +66,22 @@ impl JsonBudget {
         self.room
     }
 
+    /// Wait for this body's turn to be parsed: one at a time grows past its text, so
+    /// that several never each hold what the others need.
+    pub(crate) async fn start(&self) -> Result<(), GatewayError> {
+        match &self.room {
+            Some(room) => room.start_parse().await,
+            None => Ok(()),
+        }
+    }
+
+    /// Say that nothing more will be charged.
+    pub(crate) fn finish(&self) {
+        if let Some(room) = &self.room {
+            room.settle();
+        }
+    }
+
     /// Count `bytes` more, before they are allocated.
     pub(crate) fn charge(&mut self, bytes: u64) -> Result<(), GatewayError> {
         self.decoded = self.decoded.saturating_add(bytes);
@@ -102,7 +118,7 @@ impl JsonBudget {
     }
 
     fn cover(&mut self, bytes: u64) -> Result<(), GatewayError> {
-        match &mut self.room {
+        match &self.room {
             Some(room) => room.cover_blocking(bytes),
             None => Ok(()),
         }

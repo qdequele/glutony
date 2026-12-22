@@ -36,6 +36,7 @@ reqwest = { workspace = true, features = ["query"] }
 # async
 tokio.workspace = true
 async-trait.workspace = true
+futures.workspace = true
 
 # serialization
 serde.workspace = true
@@ -43,6 +44,7 @@ serde_json.workspace = true
 serde_yaml.workspace = true
 bytes.workspace = true
 http-body-util = "0.1"
+encoding_rs.workspace = true
 
 # temporal
 temporalio-client.workspace = true

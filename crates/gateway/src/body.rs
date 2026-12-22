@@ -1,31 +1,57 @@
-//! Reading an ingest body: one buffer, and a bound on how long a client may take.
+//! Reading an ingest body: one buffer, charged as it fills, and a bound on how long a
+//! client may take.
 //!
-//! An upload holds its share of the in-flight budget
-//! ([`UploadBudget`](crate::state::UploadBudget)) while it arrives, so a client that
-//! stops sending, or drips a byte now and then, would keep every other upload out.
-//! [`BodyWatch`] ends such a request with a 408: when no byte arrives for
-//! `UPLOAD_IDLE_TIMEOUT_SECS`, or when the average rate since the start is below
-//! `UPLOAD_MIN_RATE_KB` past the first [`RATE_GRACE`]. A slow but live client passes:
-//! the defaults (30 s, 16 KiB/s) are well under a 2G/3G uplink.
+//! [`BodyMeter`] adds each byte to the request's share of the in-flight budget
+//! ([`crate::budget`]) as it arrives, and leaves the rest of the body unread while there
+//! is no room for it.
+//!
+//! What arrived is held until the end, so a client that stops sending, or drips a byte
+//! now and then, keeps memory from others. The meter ends such a request with a 408. Only
+//! the time spent waiting for the client counts, not for the budget:
+//!
+//! - once it holds [`LARGE_BODY_BYTES`], a body that gets no byte for
+//!   `UPLOAD_IDLE_TIMEOUT_SECS`, or arrives slower than `UPLOAD_MIN_RATE_KB` on average.
+//!   A small one may be as slow as its link (GPRS and EDGE are under the default) or
+//!   wait for its producer;
+//! - any body still not there after [`TOTAL_GRACE`], unless it averages
+//!   [`TOTAL_RATE_FACTOR`] times `UPLOAD_MIN_RATE_KB`: 48 minutes for 500 MiB with the
+//!   defaults.
+//!
+//! [`drain_refused`] lets a client that is still sending read why it was refused.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use axum::body::Body;
+use axum::body::{Body, Bytes, HttpBody};
+use axum::extract::Request;
+use axum::http::StatusCode;
+use axum::http::header::{CONTENT_LENGTH, EXPECT};
+use axum::middleware::Next;
+use axum::response::Response;
+use futures::stream;
 use http_body_util::{BodyExt, LengthLimitError};
 use tokio::time::Instant;
 
+use crate::budget::UploadReservation;
 use crate::error::GatewayError;
 use crate::state::GatewayConfig;
 
-/// The average rate is not judged before this long: a connection may start slowly.
-pub const RATE_GRACE: Duration = Duration::from_secs(30);
+/// From here a body holds enough for its pace to matter to the others.
+pub const LARGE_BODY_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Any body may take this long, however slow.
+pub const TOTAL_GRACE: Duration = Duration::from_secs(15 * 60);
+/// Past [`TOTAL_GRACE`] a body has to average this many times the minimum rate.
+pub const TOTAL_RATE_FACTOR: u64 = 16;
 
 /// Up to here a body of unknown length is buffered by doubling. Past it the buffer goes
-/// straight to the upload limit, which is what such a body is charged: growing a large
-/// buffer would hold it twice while it is copied. Untouched pages cost no memory.
+/// straight to the upload limit: growing a large buffer would hold it twice while it is
+/// copied. Untouched pages cost no memory.
 const GROW_BY_DOUBLING_BYTES: usize = 1024 * 1024;
+
+/// Most of a refused body that is read to let the client get the answer, and for how long.
+const DRAIN_BYTES: u64 = 64 * 1024 * 1024;
+const DRAIN_TIME: Duration = Duration::from_secs(5);
 
 /// How slowly an ingest body may arrive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,102 +74,229 @@ impl BodyPace {
     }
 }
 
-/// Follows the bytes of one body as they arrive.
-#[derive(Debug, Clone)]
-pub struct BodyWatch {
+/// Follows one body as it arrives. See the [module](self).
+#[derive(Debug)]
+pub struct BodyMeter {
     pace: BodyPace,
-    start: Instant,
-    received: Arc<AtomicU64>,
-    /// When the last byte came, in milliseconds since `start`.
-    last_ms: Arc<AtomicU64>,
+    room: UploadReservation,
+    received: u64,
+    /// Time spent waiting for the client, in all and since its last byte.
+    waited: Duration,
+    quiet: Duration,
+    refused: Refused,
 }
 
-impl BodyWatch {
-    /// Start the clock.
-    pub fn new(pace: BodyPace) -> Self {
+/// Why a [`BodyMeter`] ended its body: the readers in between only pass on text.
+#[derive(Debug, Clone, Default)]
+pub struct Refused(Arc<Mutex<Option<GatewayError>>>);
+
+impl Refused {
+    /// The meter's reason, or `other` when the body ended for another one.
+    pub fn or(&self, other: GatewayError) -> GatewayError {
+        let mut refused = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        refused.take().unwrap_or(other)
+    }
+}
+
+impl BodyMeter {
+    /// A meter that charges `room`.
+    pub fn new(pace: BodyPace, room: UploadReservation) -> Self {
         Self {
             pace,
-            start: Instant::now(),
-            received: Arc::default(),
-            last_ms: Arc::default(),
+            room,
+            received: 0,
+            waited: Duration::ZERO,
+            quiet: Duration::ZERO,
+            refused: Refused::default(),
         }
     }
 
-    /// `body`, with its bytes counted here.
-    pub fn follow(&self, body: Body) -> Body {
-        let watch = self.clone();
-        Body::new(
-            body.map_frame(move |frame| {
-                // An empty frame is no progress.
-                if let Some(data) = frame.data_ref().filter(|d| !d.is_empty()) {
-                    watch.arrived(data.len() as u64);
-                }
-                frame
-            })
-            // `Body::new` wraps the error again: unwrap it first, so that axum still
-            // recognises a body over the limit.
-            .map_err(axum::Error::into_inner),
-        )
+    /// Where to find why the body ended.
+    pub fn refused(&self) -> Refused {
+        self.refused.clone()
     }
 
-    fn arrived(&self, bytes: u64) {
-        self.received.fetch_add(bytes, Ordering::Relaxed);
-        let ms = u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX);
-        self.last_ms.store(ms, Ordering::Relaxed);
+    /// `body`, metered.
+    pub fn follow(self, body: Body) -> Body {
+        Body::from_stream(stream::try_unfold(
+            (self, body),
+            async |(mut meter, mut body)| {
+                let data = meter.next(&mut body).await?;
+                Ok::<_, axum::BoxError>(data.map(|data| (data, (meter, body))))
+            },
+        ))
     }
 
-    /// Run `read`, which consumes the followed body, and give up on it with a 408 when
-    /// the body does not keep the pace.
-    pub async fn run<T>(
-        &self,
-        read: impl Future<Output = Result<T, GatewayError>>,
-    ) -> Result<T, GatewayError> {
-        tokio::select! {
-            biased;
-            done = read => done,
-            slow = self.too_slow() => Err(slow),
-        }
-    }
-
-    /// Resolves once the body has fallen behind.
-    async fn too_slow(&self) -> GatewayError {
+    /// The next bytes of `body`, once there is room for them.
+    async fn next(&mut self, body: &mut Body) -> Result<Option<Bytes>, axum::BoxError> {
         loop {
-            let idle_at = self.pace.idle.map(|idle| {
-                let last = Duration::from_millis(self.last_ms.load(Ordering::Relaxed));
-                self.start + last + idle
-            });
-            // When the average would reach the minimum if nothing more came.
-            let slow_at = self.pace.min_rate.map(|rate| {
-                let received = self.received.load(Ordering::Relaxed);
-                self.start + Duration::from_secs(received / rate).max(RATE_GRACE)
-            });
-            let Some(deadline) = [idle_at, slow_at].into_iter().flatten().min() else {
-                return std::future::pending().await;
+            let (left, slow) = self.time_left();
+            let asked = Instant::now();
+            let Ok(frame) = tokio::time::timeout(left, body.frame()).await else {
+                return Err(self.refuse(self.too_slow(slow)));
             };
-            if Instant::now() < deadline {
-                tokio::time::sleep_until(deadline).await;
-                continue;
+            let took = asked.elapsed();
+            self.waited += took;
+            self.quiet += took;
+            let Some(frame) = frame else {
+                return Ok(None);
+            };
+            // `Body::from_stream` wraps the error again: unwrap it first, so that axum
+            // still recognises a body over the limit. Anything but data is trailers, and
+            // an empty frame is no progress.
+            let frame = frame.map_err(axum::Error::into_inner)?;
+            if let Ok(data) = frame.into_data()
+                && !data.is_empty()
+            {
+                self.quiet = Duration::ZERO;
+                self.received += data.len() as u64;
+                if let Err(e) = self.room.cover(self.received).await {
+                    return Err(self.refuse(e));
+                }
+                return Ok(Some(data));
             }
-            return GatewayError::RequestTimeout(match (idle_at, self.pace) {
-                (
-                    Some(at),
-                    BodyPace {
-                        idle: Some(idle), ..
-                    },
-                ) if at == deadline => format!(
-                    "no byte of the request body arrived for {} s \
-                     (UPLOAD_IDLE_TIMEOUT_SECS); send it again",
-                    idle.as_secs()
-                ),
-                _ => format!(
-                    "the request body arrives at less than {} KiB/s on average \
-                     (UPLOAD_MIN_RATE_KB); send it again over a faster connection, or \
-                     send a `url` or `s3` reference",
-                    self.pace.min_rate.unwrap_or_default() / 1024
-                ),
-            });
         }
     }
+
+    /// How long the client may still take to send something, and which bound says so.
+    fn time_left(&self) -> (Duration, Slow) {
+        let at_rate = |rate: u64| Duration::from_secs(self.received / rate);
+        let large = self.received >= LARGE_BODY_BYTES;
+        let idle = self.pace.idle.filter(|_| large);
+        let rate = self.pace.min_rate.filter(|_| large);
+        let total = self.pace.min_rate;
+        [
+            idle.map(|idle| (idle.saturating_sub(self.quiet), Slow::Idle)),
+            rate.map(|rate| (at_rate(rate).saturating_sub(self.waited), Slow::Rate)),
+            total.map(|rate| {
+                let most = TOTAL_GRACE + at_rate(rate.saturating_mul(TOTAL_RATE_FACTOR));
+                (most.saturating_sub(self.waited), Slow::Total)
+            }),
+        ]
+        .into_iter()
+        .flatten()
+        .min_by_key(|(left, _)| *left)
+        .unwrap_or((Duration::MAX, Slow::Idle))
+    }
+
+    fn too_slow(&self, slow: Slow) -> GatewayError {
+        const OR: &str = "send it again over a faster connection, or send a `url` or `s3` \
+                          reference";
+        GatewayError::RequestTimeout(match slow {
+            Slow::Idle => format!(
+                "no byte of the request body arrived for {} s (UPLOAD_IDLE_TIMEOUT_SECS); \
+                 send it again",
+                self.pace.idle.unwrap_or_default().as_secs()
+            ),
+            Slow::Rate => format!(
+                "the request body arrives at less than {} KiB/s on average \
+                 (UPLOAD_MIN_RATE_KB); {OR}",
+                self.pace.min_rate.unwrap_or_default() / 1024
+            ),
+            Slow::Total => format!(
+                "the request body is still not complete after {} minutes; {OR}",
+                self.waited.as_secs() / 60
+            ),
+        })
+    }
+
+    /// The error that ends the body, the original kept aside.
+    fn refuse(&self, e: GatewayError) -> axum::BoxError {
+        let text = e.to_string();
+        *(self.refused.0.lock()).unwrap_or_else(PoisonError::into_inner) = Some(e);
+        text.into()
+    }
+}
+
+/// Which bound a body is held to.
+#[derive(Debug, Clone, Copy)]
+enum Slow {
+    Idle,
+    Rate,
+    Total,
+}
+
+/// Read what a refused request still sends, within [`DRAIN_BYTES`] and [`DRAIN_TIME`],
+/// before the answer goes out. The connection closes after an answer that comes before
+/// the end of the body, and a client that is still writing then sees a broken pipe
+/// instead of the answer.
+///
+/// Not for a client that waits for a `100 Continue`: it has sent nothing, and reading
+/// would ask it to. Nor for one that stalled.
+pub async fn drain_refused(req: Request, next: Next) -> Response {
+    let declared = (req.headers().get(CONTENT_LENGTH))
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok());
+    if req.headers().contains_key(EXPECT)
+        || declared.is_some_and(|len| len > DRAIN_BYTES)
+        || req.body().is_end_stream()
+    {
+        return next.run(req).await;
+    }
+    let unread = Arc::default();
+    let req = req.map(|body| keep_unread(body, &unread));
+    let response = next.run(req).await;
+    let status = response.status();
+    if status.is_success() || status == StatusCode::REQUEST_TIMEOUT {
+        return response;
+    }
+    let body = (unread.lock())
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    if let Some(mut body) = body {
+        let drain = async {
+            let mut left = DRAIN_BYTES;
+            while let Some(Ok(frame)) = body.frame().await {
+                let len = frame.data_ref().map_or(0, |data| data.len() as u64);
+                match left.checked_sub(len) {
+                    Some(rest) => left = rest,
+                    None => break,
+                }
+            }
+        };
+        // Out of time: the client gets the answer if it looks for one.
+        let _ = tokio::time::timeout(DRAIN_TIME, drain).await;
+    }
+    response
+}
+
+type Unread = Arc<Mutex<Option<Body>>>;
+
+/// `body`, put in `unread` if it is dropped before its end.
+fn keep_unread(body: Body, unread: &Unread) -> Body {
+    struct Keep {
+        body: Option<Body>,
+        unread: Unread,
+    }
+    impl Drop for Keep {
+        fn drop(&mut self) {
+            *(self.unread.lock()).unwrap_or_else(PoisonError::into_inner) = self.body.take();
+        }
+    }
+    let keep = Keep {
+        body: Some(body),
+        unread: unread.clone(),
+    };
+    Body::from_stream(stream::unfold(keep, async |mut keep| {
+        loop {
+            let frame = keep.body.as_mut()?.frame().await;
+            match frame {
+                Some(Ok(frame)) => {
+                    if let Ok(data) = frame.into_data() {
+                        return Some((Ok(data), keep));
+                    }
+                }
+                Some(Err(e)) => {
+                    keep.body = None;
+                    return Some((Err(e.into_inner()), keep));
+                }
+                None => {
+                    keep.body = None;
+                    return None;
+                }
+            }
+        }
+    }))
 }
 
 /// Whether a body error is the body limit's.
@@ -221,9 +374,6 @@ pub async fn read_body(
 ) -> Result<Vec<u8>, GatewayError> {
     let declared = declared.and_then(|len| usize::try_from(len).ok());
     let mut buf = BodyBuffer::new(limit);
-    if let Some(len) = declared {
-        buf.reserve(len.min(limit))?;
-    }
     while let Some(frame) = body.frame().await {
         let frame = frame.map_err(|e| {
             if over_limit(&e) {
@@ -234,6 +384,10 @@ pub async fn read_body(
         })?;
         // Anything else is trailers.
         if let Some(data) = frame.data_ref() {
+            // Not before: a client that sends nothing costs nothing.
+            if let Some(len) = declared.filter(|_| buf.data.capacity() == 0) {
+                buf.reserve(len.min(limit))?;
+            }
             buf.push(data)?;
         }
     }
@@ -243,6 +397,7 @@ pub async fn read_body(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::budget::UploadBudget;
 
     const KIB: u64 = 1024;
 
@@ -285,62 +440,97 @@ mod tests {
         assert_eq!(buf.data.as_ptr(), ptr, "the buffer moved");
     }
 
-    /// Receive `chunk` bytes every `every`, `times` times, on a paused clock, and say
-    /// how the watch ended it, if it did.
-    async fn drip(chunk: u64, every: Duration, times: usize) -> Option<String> {
-        let watch = BodyWatch::new(BodyPace::from_config(&GatewayConfig::default()));
-        let sender = watch.clone();
-        watch
-            .run(async move {
-                for _ in 0..times {
-                    tokio::time::sleep(every).await;
-                    sender.arrived(chunk);
+    fn meter(config: &GatewayConfig) -> BodyMeter {
+        let budget = UploadBudget::new(None, 0, Duration::ZERO);
+        BodyMeter::new(
+            BodyPace::from_config(config),
+            budget.open(None, None, false),
+        )
+    }
+
+    /// Receive `chunk` bytes every `every`, `times` times, on a paused clock; how the
+    /// meter ended it, if it did, and when.
+    async fn drip(chunk: u64, every: Duration, times: usize) -> Option<(String, u64)> {
+        let started = Instant::now();
+        let meter = meter(&GatewayConfig::default());
+        let refused = meter.refused();
+        let data = Bytes::from(vec![0; usize::try_from(chunk).unwrap()]);
+        let body = Body::from_stream(stream::unfold(0, move |sent| {
+            let data = data.clone();
+            async move {
+                if sent == times {
+                    return None;
                 }
-                Ok(())
-            })
-            .await
-            .err()
-            .map(|e| {
-                assert_eq!(e.status(), axum::http::StatusCode::REQUEST_TIMEOUT);
+                tokio::time::sleep(every).await;
+                Some((Ok::<_, axum::BoxError>(data), sent + 1))
+            }
+        }));
+        let mut body = meter.follow(body);
+        while let Some(frame) = body.frame().await {
+            if let Err(e) = frame {
+                let e = refused.or(GatewayError::internal(e));
+                assert_eq!(e.status(), StatusCode::REQUEST_TIMEOUT);
                 assert_eq!(e.code(), "request_timeout");
-                e.to_string()
-            })
+                return Some((e.to_string(), started.elapsed().as_secs()));
+            }
+        }
+        None
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_stalled_or_dripping_body_is_given_up_and_a_slow_one_is_not() {
+    async fn a_large_body_that_stalls_or_drips_is_given_up() {
         let secs = Duration::from_secs;
-        // 200 kbit/s for 30 minutes, and a 25 s hole every 25 s that still averages out.
-        assert_eq!(drip(25 * KIB, secs(1), 1800).await, None);
-        assert_eq!(drip(1024 * KIB, secs(25), 100).await, None);
-        // Slow at first is fine: nothing is averaged before the grace.
-        assert_eq!(drip(1, secs(5), 5).await, None);
+        // 2 Mbit/s for 50 minutes, and 25 s holes that still average out.
+        assert_eq!(drip(256 * KIB, secs(1), 3000).await, None);
+        assert_eq!(drip(8 * 1024 * KIB, secs(25), 50).await, None);
 
-        let started = Instant::now();
-        let idle = drip(1024 * KIB, secs(31), 1).await.unwrap();
+        let (idle, after) = drip(LARGE_BODY_BYTES, secs(31), 2).await.unwrap();
         assert!(idle.contains("UPLOAD_IDLE_TIMEOUT_SECS"), "{idle}");
-        assert_eq!(started.elapsed().as_secs(), 30);
-        // One byte a second never idles.
-        let started = Instant::now();
-        let slow = drip(1, secs(1), 100_000).await.unwrap();
+        assert_eq!(after, 31 + 30);
+        // Never idle, but never done either.
+        let (slow, after) = drip(15 * KIB, secs(1), 100_000).await.unwrap();
         assert!(slow.contains("UPLOAD_MIN_RATE_KB"), "{slow}");
-        assert!(started.elapsed() <= RATE_GRACE + secs(1));
+        assert_eq!(after, 8 * 1024 / 15 + 1, "as soon as it is large");
+        // Above the minimum rate, 500 MiB would take almost 8 hours.
+        let (slow, after) = drip(17 * KIB, secs(1), 100_000).await.unwrap();
+        assert!(slow.contains("minutes"), "{slow}");
+        assert!((900..=1000).contains(&after), "{after}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_small_body_may_be_slow_or_wait_for_its_producer() {
+        let secs = Duration::from_secs;
+        // 12 KB/s, what the attack on the first version measured as cut at 30 s.
+        assert_eq!(drip(36_000, secs(3), 200).await, None);
+        assert_eq!(drip(3_000_000, secs(200), 2).await, None);
+        // But not for ever.
+        let (_, after) = drip(1, secs(1), 100_000).await.unwrap();
+        assert_eq!(after, 15 * 60);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_time_a_body_waits_for_the_budget_is_not_its_clients() {
+        let budget = UploadBudget::new(Some(16 << 20), 14 << 20, Duration::from_secs(3600));
+        let held = budget.open(None, Some(14 << 20), false);
+        held.cover(5 << 20).await.unwrap();
+        let room = budget.open(None, Some(10 << 20), false);
+        let meter = BodyMeter::new(BodyPace::from_config(&GatewayConfig::default()), room);
+        let chunks = (0..10).map(|_| Ok::<_, axum::BoxError>(Bytes::from(vec![0; 1 << 20])));
+        let body = meter.follow(Body::from_stream(stream::iter(chunks)));
+        let read = tokio::spawn(read_body(body, Some(10 << 20), 14 << 20));
+        tokio::time::sleep(Duration::from_secs(1200)).await;
+        assert!(!read.is_finished(), "it waits");
+        drop(held);
+        assert_eq!(read.await.unwrap().unwrap().len(), 10 << 20);
     }
 
     #[tokio::test(start_paused = true)]
     async fn zero_turns_the_pace_off() {
-        let watch = BodyWatch::new(BodyPace::from_config(&GatewayConfig {
+        let meter = meter(&GatewayConfig {
             upload_idle_timeout_secs: 0,
             upload_min_rate_kb: 0,
             ..GatewayConfig::default()
-        }));
-        let day = tokio::time::sleep(Duration::from_secs(86_400));
-        watch
-            .run(async {
-                day.await;
-                Ok(())
-            })
-            .await
-            .unwrap();
+        });
+        assert_eq!(meter.time_left().0, Duration::MAX);
     }
 }

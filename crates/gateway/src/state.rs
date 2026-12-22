@@ -24,6 +24,8 @@ use temporalio_common::data_converters::{
 };
 use uuid::Uuid;
 
+use crate::budget::SMALL_RESERVE_BYTES;
+pub use crate::budget::{OVERLOADED_RETRY_AFTER_SECS, UploadBudget, UploadReservation};
 use crate::error::GatewayError;
 
 /// Temporal task queue the `PipelineWorkflow` itself runs on (plan Decision 2).
@@ -112,17 +114,18 @@ pub struct GatewayConfig {
     pub default_index: String,
     /// Maximum upload size in MiB (`MAX_UPLOAD_MB`, default 500).
     pub max_upload_mb: usize,
-    /// Request body the ingest routes may hold in memory at once, in MiB
-    /// (`MAX_INFLIGHT_UPLOAD_MB`). `None` is twice `max_upload_mb`, `Some(0)` turns the
-    /// budget off. See [`UploadBudget`].
+    /// What the ingest routes may hold in memory at once, in MiB
+    /// (`MAX_INFLIGHT_UPLOAD_MB`): request bodies and what their JSON takes once parsed.
+    /// `Some(0)` turns the budget off, `None` is
+    /// [`GatewayConfig::inflight_upload_bytes`]'s default. See [`crate::budget`].
     pub max_inflight_upload_mb: Option<usize>,
     /// Memory the values and documents parsed from one JSON body may take, in MiB
     /// (`MAX_JSON_DECODED_MB`, default 768). See [`crate::json_body`].
     pub max_json_decoded_mb: usize,
-    /// Longest an ingest body may go without a new byte, in seconds
+    /// Longest a large ingest body may go without a new byte, in seconds
     /// (`UPLOAD_IDLE_TIMEOUT_SECS`, default 30, `0` = off). See [`crate::body`].
     pub upload_idle_timeout_secs: u64,
-    /// Lowest average rate an ingest body may arrive at, in KiB/s
+    /// Lowest average rate a large ingest body may arrive at, in KiB/s
     /// (`UPLOAD_MIN_RATE_KB`, default 16, `0` = off). See [`crate::body`].
     pub upload_min_rate_kb: u64,
     /// Shared secret that must be carried in `X-Meili-Envoy-Secret` for the `X-Meili-*`
@@ -316,186 +319,22 @@ impl GatewayConfig {
         self.max_upload_mb.saturating_mul(1024 * 1024)
     }
 
-    /// Bytes of request body the ingest routes may hold at once, or `None` when the
-    /// budget is off (`MAX_INFLIGHT_UPLOAD_MB=0`). Never less than one maximum-size
-    /// upload, so an idle gateway always admits any request it would accept.
+    /// Bytes the ingest routes may hold at once, or `None` when the budget is off
+    /// (`MAX_INFLIGHT_UPLOAD_MB=0`). By default, room for two maximum-size uploads or one
+    /// JSON body of `MAX_JSON_DECODED_MB`, plus the part kept for small bodies.
     pub fn inflight_upload_bytes(&self) -> Option<usize> {
-        let mb = self
-            .max_inflight_upload_mb
-            .unwrap_or_else(|| self.max_upload_mb.saturating_mul(2));
-        if mb == 0 {
-            return None;
+        match self.max_inflight_upload_mb {
+            Some(0) => None,
+            Some(mb) => Some(mb.max(self.max_upload_mb).saturating_mul(1024 * 1024)),
+            None => {
+                let mb = self
+                    .max_upload_mb
+                    .saturating_mul(2)
+                    .max(self.max_json_decoded_mb);
+                let bytes = mb.saturating_mul(1024 * 1024);
+                Some(bytes.saturating_add(SMALL_RESERVE_BYTES))
+            }
         }
-        Some(mb.max(self.max_upload_mb).saturating_mul(1024 * 1024))
-    }
-}
-
-// ---------------------------------------------------------------------------
-// In-flight upload budget
-// ---------------------------------------------------------------------------
-
-/// How long a request waits for room in the [`UploadBudget`] before a 503.
-pub const UPLOAD_BUDGET_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
-
-/// `Retry-After` of a 503 [`GatewayError::Overloaded`], in seconds.
-pub const OVERLOADED_RETRY_AFTER_SECS: u32 = 5;
-
-/// The budget is counted in KiB, so a `u32` permit count covers any body.
-const BUDGET_UNIT: usize = 1024;
-
-/// A byte-weighted bound on the request bodies the ingest routes hold at once.
-///
-/// The ingest routes buffer the whole body, so without a bound a few concurrent
-/// maximum-size uploads exhaust the gateway's memory. Each request is
-/// charged its declared `Content-Length`, or the whole upload limit when it declares
-/// none, before its body is read, and holds that charge until its response is built.
-/// One that does not fit waits up to [`UPLOAD_BUDGET_WAIT`] (in arrival order), then
-/// is refused with a 503. The budget is never smaller than the upload limit, so an
-/// idle gateway always admits one request.
-///
-/// A JSON body takes more once parsed than on the wire: its [`UploadReservation`] grows
-/// with what the parser holds.
-#[derive(Clone)]
-pub struct UploadBudget {
-    permits: Option<Arc<tokio::sync::Semaphore>>,
-    total_units: u32,
-    max_charge: usize,
-    wait: std::time::Duration,
-}
-
-impl std::fmt::Debug for UploadBudget {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("UploadBudget")
-            .field("enabled", &self.permits.is_some())
-            .field("total_kib", &self.total_units)
-            .field("max_charge", &self.max_charge)
-            .field("wait", &self.wait)
-            .finish()
-    }
-}
-
-fn budget_units(bytes: usize) -> u32 {
-    u32::try_from(bytes.div_ceil(BUDGET_UNIT)).unwrap_or(u32::MAX)
-}
-
-impl UploadBudget {
-    /// A budget of `total` bytes (`None`: unbounded) for bodies of at most `max_charge`
-    /// bytes. `total` is raised to `max_charge` if it is smaller.
-    pub fn new(total: Option<usize>, max_charge: usize, wait: std::time::Duration) -> Self {
-        let total_units = total.map_or(0, |t| budget_units(t.max(max_charge)));
-        Self {
-            permits: total.map(|_| Arc::new(tokio::sync::Semaphore::new(total_units as usize))),
-            total_units,
-            max_charge,
-            wait,
-        }
-    }
-
-    /// The budget [`GatewayConfig`] asks for.
-    pub fn from_config(config: &GatewayConfig) -> Self {
-        if let Some(mb) = config.max_inflight_upload_mb
-            && mb != 0
-            && mb < config.max_upload_mb
-        {
-            tracing::warn!(
-                max_inflight_upload_mb = mb,
-                max_upload_mb = config.max_upload_mb,
-                "MAX_INFLIGHT_UPLOAD_MB is below MAX_UPLOAD_MB; raised to it so one \
-                 maximum-size upload always fits"
-            );
-        }
-        Self::new(
-            config.inflight_upload_bytes(),
-            config.max_upload_bytes(),
-            UPLOAD_BUDGET_WAIT,
-        )
-    }
-
-    /// The same budget with another wait, for tests.
-    pub fn with_wait(mut self, wait: std::time::Duration) -> Self {
-        self.wait = wait;
-        self
-    }
-
-    /// Reserve room for a body that declares `declared` bytes (`None`: unknown, charged
-    /// the whole upload limit). The reservation is released when the guard drops.
-    pub async fn admit(&self, declared: Option<u64>) -> Result<UploadReservation, GatewayError> {
-        let bytes = declared.map_or(self.max_charge, |d| {
-            usize::try_from(d).map_or(self.max_charge, |d| d.min(self.max_charge))
-        });
-        let units = budget_units(bytes).min(self.total_units);
-        Ok(UploadReservation {
-            permit: self.acquire(units).await?,
-            units,
-            budget: self.clone(),
-        })
-    }
-
-    /// Take `units` more, waiting up to the budget's wait. `None`: the budget is off.
-    async fn acquire(
-        &self,
-        units: u32,
-    ) -> Result<Option<tokio::sync::OwnedSemaphorePermit>, GatewayError> {
-        let Some(permits) = &self.permits else {
-            return Ok(None);
-        };
-        match tokio::time::timeout(self.wait, permits.clone().acquire_many_owned(units)).await {
-            Ok(Ok(permit)) => Ok(Some(permit)),
-            // The semaphore is never closed.
-            Ok(Err(e)) => Err(GatewayError::Internal(format!("upload budget: {e}"))),
-            Err(_) => Err(GatewayError::Overloaded(
-                "the gateway is holding as many uploads as it can; retry later".into(),
-            )),
-        }
-    }
-}
-
-/// A reservation grows by about this much at a time (1 MiB), so a parser does not take
-/// the semaphore for every value.
-const RESERVATION_STEP_UNITS: u32 = 1024;
-
-/// One request's share of the [`UploadBudget`], given back when it drops.
-#[derive(Debug)]
-pub struct UploadReservation {
-    budget: UploadBudget,
-    permit: Option<tokio::sync::OwnedSemaphorePermit>,
-    units: u32,
-}
-
-impl UploadReservation {
-    /// Grow the reservation until it covers `bytes`; it never shrinks. Waits like
-    /// [`UploadBudget::admit`] when other requests hold the room, then fails with a 503.
-    /// What could not fit an idle gateway is a 413 at once. Blocks: call it from the
-    /// blocking pool.
-    pub fn cover_blocking(&mut self, bytes: u64) -> Result<(), GatewayError> {
-        if self.permit.is_none() {
-            return Ok(());
-        }
-        let wanted = budget_units(usize::try_from(bytes).unwrap_or(usize::MAX));
-        if wanted <= self.units {
-            return Ok(());
-        }
-        let total = self.budget.total_units;
-        if wanted > total {
-            return Err(GatewayError::TooLarge(format!(
-                "the JSON body takes more memory once parsed than the {} MiB the gateway \
-                 may hold for uploads (MAX_INFLIGHT_UPLOAD_MB); nothing was ingested. Send \
-                 the documents in several requests, or upload them as a file (multipart \
-                 `file` field)",
-                total / 1024
-            )));
-        }
-        // Ahead of the need, by a share of what is held, so a small body takes little.
-        let ahead = self
-            .units
-            .saturating_add((self.units / 2).min(RESERVATION_STEP_UNITS));
-        let more = wanted.max(ahead).min(total) - self.units;
-        let extra = tokio::runtime::Handle::current().block_on(self.budget.acquire(more))?;
-        if let (Some(held), Some(extra)) = (self.permit.as_mut(), extra) {
-            held.merge(extra);
-        }
-        self.units += more;
-        Ok(())
     }
 }
 
@@ -1381,77 +1220,21 @@ mod tests {
     }
 
     #[test]
-    fn the_inflight_budget_defaults_to_twice_the_upload_limit_and_never_below_it() {
+    fn the_inflight_budget_defaults_to_what_two_uploads_or_one_json_body_need() {
         const MIB: usize = 1024 * 1024;
         let with = |max_upload_mb, max_inflight_upload_mb| GatewayConfig {
             max_upload_mb,
             max_inflight_upload_mb,
             ..Default::default()
         };
-        assert_eq!(
-            GatewayConfig::default().inflight_upload_bytes(),
-            Some(1000 * MIB)
-        );
-        assert_eq!(with(10, Some(64)).inflight_upload_bytes(), Some(64 * MIB));
-        assert_eq!(
-            with(10, Some(3)).inflight_upload_bytes(),
-            Some(10 * MIB),
-            "raised so one maximum-size upload always fits"
-        );
-        assert_eq!(with(10, Some(0)).inflight_upload_bytes(), None, "off");
-    }
-
-    #[tokio::test]
-    async fn the_upload_budget_admits_what_fits_and_refuses_the_rest() {
-        use std::time::Duration;
-        const MIB: usize = 1024 * 1024;
-        let wait = Duration::from_millis(20);
-        // Configured below the upload limit: an idle gateway still admits a maximum one.
-        let budget = UploadBudget::new(Some(MIB / 2), MIB, wait);
-        let full = budget
-            .admit(Some(MIB as u64))
-            .await
-            .expect("idle admits the max");
-        let err = budget.admit(Some(1)).await.expect_err("nothing left");
-        assert_eq!(err.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(err.code(), "overloaded");
-        drop(full);
-        budget
-            .admit(Some(1))
-            .await
-            .expect("room again once released");
-
-        // A body that declares no length is charged the whole limit.
-        let budget = UploadBudget::new(Some(2 * MIB), MIB, wait);
-        let unknown = budget.admit(None).await.expect("first");
-        let small = budget
-            .admit(Some(1000))
-            .await
-            .expect("small fits beside it");
-        budget
-            .admit(None)
-            .await
-            .expect_err("a second unknown does not");
-        drop((unknown, small));
-
-        // A declared length over the limit (refused with 413 before this) is capped.
-        UploadBudget::new(Some(MIB), MIB, wait)
-            .admit(Some(u64::MAX))
-            .await
-            .expect("capped at the limit");
-
-        // Off: everything is admitted.
-        let off = UploadBudget::new(None, MIB, wait);
-        let held: Vec<_> = admit_unbounded(&off, 8).await;
-        assert!(held.iter().all(|r| r.permit.is_none()));
-    }
-
-    async fn admit_unbounded(budget: &UploadBudget, n: usize) -> Vec<UploadReservation> {
-        let mut held = Vec::new();
-        for _ in 0..n {
-            held.push(budget.admit(None).await.expect("unbounded"));
-        }
-        held
+        let of = |config: GatewayConfig| config.inflight_upload_bytes().map(|b| b / MIB);
+        assert_eq!(of(GatewayConfig::default()), Some(2 * 500 + 64));
+        // A small upload limit still leaves room for MAX_JSON_DECODED_MB.
+        assert_eq!(of(with(50, None)), Some(768 + 64));
+        assert_eq!(of(with(10, Some(64))), Some(64));
+        // Raised so one maximum-size upload always fits.
+        assert_eq!(of(with(10, Some(3))), Some(10));
+        assert_eq!(of(with(10, Some(0))), None, "off");
     }
 
     #[test]

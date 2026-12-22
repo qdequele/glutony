@@ -13,6 +13,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::body::BodyBuffer;
+use crate::budget::UploadReservation;
 use crate::error::GatewayError;
 use crate::json_body::{JsonBudget, serialized_len};
 
@@ -201,12 +202,25 @@ pub async fn extract_payload(
     ))
 }
 
-/// Run `parse` on the blocking pool: it burns CPU and may wait for the budget.
+/// Run `parse` on the blocking pool, since it burns CPU and may wait for the budget, once
+/// it is this body's turn.
 async fn parse_blocking<T: Send + 'static>(
     mut budget: JsonBudget,
     parse: impl FnOnce(&mut JsonBudget) -> Result<T, GatewayError> + Send + 'static,
 ) -> Result<(T, JsonBudget), GatewayError> {
-    tokio::task::spawn_blocking(move || parse(&mut budget).map(|parsed| (parsed, budget)))
+    budget.start().await?;
+    blocking(move || {
+        let parsed = parse(&mut budget)?;
+        budget.finish();
+        Ok((parsed, budget))
+    })
+    .await
+}
+
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, GatewayError> + Send + 'static,
+) -> Result<T, GatewayError> {
+    tokio::task::spawn_blocking(work)
         .await
         .map_err(|e| GatewayError::Internal(format!("reading the payload failed: {e}")))?
 }
@@ -226,8 +240,9 @@ async fn detect_file_payload(
     }
     let filename = filename.map(str::to_owned);
     let hint = content_type_hint.map(str::to_owned);
-    parse_blocking(budget, move |_| {
-        Ok(file_payload(data, filename.as_deref(), hint.as_deref()))
+    blocking(move || {
+        let payload = file_payload(data, filename.as_deref(), hint.as_deref());
+        Ok((payload, budget))
     })
     .await
 }
@@ -267,13 +282,18 @@ pub struct UploadForm {
 /// name or index uid.
 const MAX_TEXT_FIELD_BYTES: usize = 1024 * 1024;
 
-/// Largest form whose text fields may be in another charset than UTF-8: such a field is
-/// held twice, or more, while it is converted.
-const MAX_CONVERTED_FORM_BYTES: usize = 16 * 1024 * 1024;
+/// Largest text field that is converted from another charset than UTF-8, or repaired: it
+/// is held up to four times meanwhile.
+const MAX_CONVERTED_FIELD_BYTES: usize = 16 * 1024 * 1024;
 
 /// Read a multipart form of at most `most` bytes to its end (`file`, `url`, `s3`,
-/// `documents`, `index`, `pipeline`, `filename` and `content_type` fields).
-pub async fn read_form(mut mp: Multipart, most: usize) -> Result<UploadForm, GatewayError> {
+/// `documents`, `index`, `pipeline`, `filename` and `content_type` fields). `room` is the
+/// request's share of the upload budget, which already covers the bytes that arrive.
+pub async fn read_form(
+    mut mp: Multipart,
+    most: usize,
+    room: &UploadReservation,
+) -> Result<UploadForm, GatewayError> {
     let mut form = UploadForm::default();
     while let Some(mut field) = mp.next_field().await? {
         let name = field.name().unwrap_or("").to_string();
@@ -289,17 +309,18 @@ pub async fn read_form(mut mp: Multipart, most: usize) -> Result<UploadForm, Gat
                 }
                 form.file = Some((data.into_vec(), filename, ct));
             }
-            "url" => form.url = form_text(field, MAX_TEXT_FIELD_BYTES, most).await?,
-            "s3" => form.s3 = form_text(field, MAX_TEXT_FIELD_BYTES, most).await?,
+            "url" => form.url = form_text(field, MAX_TEXT_FIELD_BYTES, room).await?,
+            "s3" => form.s3 = form_text(field, MAX_TEXT_FIELD_BYTES, room).await?,
             "documents" => {
                 form.documents = None;
-                form.documents = form_text(field, most, most).await?;
+                room.expect_json().await?;
+                form.documents = form_text(field, most, room).await?;
             }
-            "index" => form.index = form_text(field, MAX_TEXT_FIELD_BYTES, most).await?,
-            "pipeline" => form.pipeline = form_text(field, MAX_TEXT_FIELD_BYTES, most).await?,
-            "filename" => form.filename = form_text(field, MAX_TEXT_FIELD_BYTES, most).await?,
+            "index" => form.index = form_text(field, MAX_TEXT_FIELD_BYTES, room).await?,
+            "pipeline" => form.pipeline = form_text(field, MAX_TEXT_FIELD_BYTES, room).await?,
+            "filename" => form.filename = form_text(field, MAX_TEXT_FIELD_BYTES, room).await?,
             "content_type" => {
-                form.content_type = form_text(field, MAX_TEXT_FIELD_BYTES, most).await?
+                form.content_type = form_text(field, MAX_TEXT_FIELD_BYTES, room).await?
             }
             other => {
                 tracing::debug!(field = other, "ignoring unknown multipart field");
@@ -370,21 +391,14 @@ pub async fn payload_from_form(
     ))
 }
 
-/// The text of a form field of at most `max` bytes, trimmed; `None` when blank. `form`
-/// bounds the whole form.
+/// The text of a form field of at most `max` bytes, trimmed; `None` when blank.
 async fn form_text(
     mut field: Field<'_>,
     max: usize,
-    form: usize,
+    room: &UploadReservation,
 ) -> Result<Option<String>, GatewayError> {
     let name = field.name().unwrap_or("").to_string();
-    let converted = field.content_type().is_some_and(|ct| {
-        let ct = ct.to_ascii_lowercase();
-        ct.contains("charset=") && !ct.contains("utf-8") && !ct.contains("utf8")
-    });
-    if converted && form <= MAX_CONVERTED_FORM_BYTES {
-        return Ok(trimmed(field.text().await?));
-    }
+    let charset = field.content_type().and_then(other_charset);
     let mut data = BodyBuffer::new(max);
     while let Some(chunk) = field.chunk().await? {
         data.push(&chunk).map_err(|e| match e {
@@ -395,15 +409,24 @@ async fn form_text(
         })?;
     }
     let mut data = data.into_vec();
-    // ASCII reads the same in the charsets a client labels a text field with. A large
-    // field is not repaired either: that can make it three times as long.
-    if (converted && !data.is_ascii())
-        || (data.len() > MAX_CONVERTED_FORM_BYTES && std::str::from_utf8(&data).is_err())
-    {
-        return Err(GatewayError::BadRequest(format!(
-            "form field `{name}` must be valid UTF-8 in a form over {} MiB",
-            MAX_CONVERTED_FORM_BYTES / (1024 * 1024)
-        )));
+    // ASCII reads the same in most charsets, so a large field may still be only that.
+    let large = data.len() > MAX_CONVERTED_FIELD_BYTES;
+    let as_is = match charset {
+        Some(encoding) => large && encoding.is_ascii_compatible() && data.is_ascii(),
+        None => std::str::from_utf8(&data).is_ok(),
+    };
+    if !as_is {
+        if large {
+            return Err(GatewayError::BadRequest(format!(
+                "form field `{name}` must be valid UTF-8 over {} MiB",
+                MAX_CONVERTED_FIELD_BYTES / (1024 * 1024)
+            )));
+        }
+        // A byte becomes up to three.
+        room.cover_more(3 * data.len() as u64).await?;
+    }
+    if let Some(encoding) = charset.filter(|_| !as_is) {
+        return Ok(trimmed(encoding.decode(&data).0.into_owned()));
     }
     if data.starts_with(b"\xef\xbb\xbf") {
         data.drain(..3);
@@ -412,6 +435,17 @@ async fn form_text(
     let text = String::from_utf8(data)
         .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
     Ok(trimmed(text))
+}
+
+/// The charset a part names, unless it is UTF-8. An unknown one is read as UTF-8.
+fn other_charset(content_type: &str) -> Option<&'static encoding_rs::Encoding> {
+    let label = content_type.split(';').skip(1).find_map(|param| {
+        let (key, value) = param.split_once('=')?;
+        key.trim()
+            .eq_ignore_ascii_case("charset")
+            .then(|| value.trim().trim_matches('"'))
+    })?;
+    encoding_rs::Encoding::for_label(label.as_bytes()).filter(|e| *e != encoding_rs::UTF_8)
 }
 
 /// `s` trimmed in place, since it can be most of the body; `None` when blank.
@@ -653,6 +687,10 @@ mod tests {
     use axum::http::{Request, header};
     use serde_json::json;
 
+    fn room() -> UploadReservation {
+        crate::budget::UploadBudget::new(None, 0, std::time::Duration::ZERO).open(None, None, false)
+    }
+
     fn budget() -> JsonBudget {
         JsonBudget::new(u64::MAX, None)
     }
@@ -665,7 +703,7 @@ mod tests {
         filename_hint: Option<&str>,
     ) -> Result<Extracted, GatewayError> {
         let done = match multipart {
-            Some(mp) => payload_from_form(read_form(mp, 1 << 24).await?, budget()).await,
+            Some(mp) => payload_from_form(read_form(mp, 1 << 24, &room()).await?, budget()).await,
             None => super::extract_payload(content_type, body, filename_hint, budget()).await,
         };
         done.map(|(extracted, _)| extracted)
@@ -1373,48 +1411,76 @@ mod tests {
 
     #[tokio::test]
     async fn multipart_text_fields_are_bounded_and_keep_their_charset() {
-        async fn text(
+        async fn read(
+            name: &str,
             charset: &str,
             value: &[u8],
-            form: usize,
-        ) -> Result<UploadForm, GatewayError> {
+            room: &UploadReservation,
+        ) -> Result<Option<String>, GatewayError> {
             let mut body = format!(
-                "--B\r\nContent-Disposition: form-data; name=\"index\"\r\n\
+                "--B\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\
                  Content-Type: text/plain{charset}\r\n\r\n"
             )
             .into_bytes();
             body.extend_from_slice(value);
             body.extend_from_slice(b"\r\n--B--\r\n");
-            let req = Request::builder()
+            let mut req = Request::builder()
                 .method("POST")
                 .header(header::CONTENT_TYPE, "multipart/form-data; boundary=B")
                 .body(Body::from(body))
                 .unwrap();
-            read_form(Multipart::from_request(req, &()).await.unwrap(), form).await
+            axum::extract::DefaultBodyLimit::disable().apply(&mut req);
+            // What a form sent without a length may take: how much of it came decides.
+            let most = 500 << 20;
+            let mp = Multipart::from_request(req, &()).await.unwrap();
+            let form = read_form(mp, most, room).await?;
+            Ok(form.documents.or(form.index))
         }
         let latin1 = "; charset=ISO-8859-1";
-        let small = 1024;
-        let large = MAX_CONVERTED_FORM_BYTES + 1;
-        for (charset, value, form, expected) in [
-            ("", &b" plain "[..], small, "plain"),
+        for (charset, value, expected) in [
+            ("", &b" plain "[..], "plain"),
             (
                 "; charset=UTF-8",
                 "\u{feff}\u{e9}t\u{e9}".as_bytes(),
-                large,
                 "\u{e9}t\u{e9}",
             ),
-            ("", b"a\xffb", small, "a\u{fffd}b"),
-            (latin1, b"\xe9t\xe9", small, "\u{e9}t\u{e9}"),
-            (latin1, b"ascii", large, "ascii"),
+            ("; charset=made-up", "\u{e9}".as_bytes(), "\u{e9}"),
+            ("", b"a\xffb", "a\u{fffd}b"),
+            (latin1, b"\xe9t\xe9", "\u{e9}t\u{e9}"),
+            ("; Charset=\"utf-16le\"", b"\xe9\0t\0", "\u{e9}t"),
         ] {
-            let form = text(charset, value, form).await.unwrap();
-            assert_eq!(form.index.as_deref(), Some(expected), "{charset}");
+            for name in ["index", "documents"] {
+                let text = read(name, charset, value, &room()).await.unwrap();
+                assert_eq!(text.as_deref(), Some(expected), "{name} {charset}");
+            }
         }
-        let err = text(latin1, b"\xe9", large).await.unwrap_err();
-        assert!(matches!(err, GatewayError::BadRequest(m) if m.contains("UTF-8")));
         let long = vec![b'a'; MAX_TEXT_FIELD_BYTES + 1];
-        let err = text("", &long, large).await.unwrap_err();
+        let err = read("index", "", &long, &room()).await.unwrap_err();
         assert!(matches!(err, GatewayError::TooLarge(m) if m.contains("`index`")));
+
+        // A large field is not converted, unless there is nothing to convert.
+        let mut large = vec![b'a'; MAX_CONVERTED_FIELD_BYTES + 1];
+        let text = read("documents", latin1, &large, &room()).await.unwrap();
+        assert_eq!(text.unwrap().len(), large.len());
+        let err = read("documents", "; charset=utf-16le", &large, &room()).await;
+        assert!(matches!(err, Err(GatewayError::BadRequest(_))));
+        large[0] = b'\xe9';
+        let err = read("documents", latin1, &large, &room())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, GatewayError::BadRequest(m) if m.contains("UTF-8")));
+
+        // The memory a conversion takes is counted.
+        let budget = crate::budget::UploadBudget::new(
+            Some(8 << 20),
+            1 << 20,
+            std::time::Duration::from_millis(20),
+        );
+        let share = budget.open(None, None, false);
+        let err = read("documents", latin1, &vec![b'\xe9'; 4 << 20], &share)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, GatewayError::TooLarge(_)), "{err:?}");
     }
 
     #[tokio::test]

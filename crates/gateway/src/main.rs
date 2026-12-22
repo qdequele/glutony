@@ -68,8 +68,14 @@ async fn shutdown_signal() {
     tracing::info!("shutdown signal received");
 }
 
+fn main() -> anyhow::Result<()> {
+    // Before the runtime: each of its threads would get an arena.
+    meili_ingest_gateway::malloc::limit_arenas();
+    run()
+}
+
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn run() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .json()
         .with_env_filter(
