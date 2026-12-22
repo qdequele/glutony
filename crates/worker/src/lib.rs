@@ -18,6 +18,7 @@ pub mod malloc;
 pub mod registry;
 pub mod source_activity;
 pub mod source_workflow;
+pub mod tries;
 pub mod workflow;
 
 pub use activity::StepActivities;

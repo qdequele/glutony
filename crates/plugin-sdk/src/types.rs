@@ -1915,6 +1915,20 @@ pub struct StepActivityInput {
     /// Tenant id for logging / scoping.
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "project_id")]
     pub tenant_id: Option<String>,
+    /// The tries the activity counts itself; `None` when the limit is Temporal's, as in
+    /// the activities scheduled before this field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tries: Option<StepTries>,
+}
+
+/// How often a step is tried, and how long each try may take. A step that only waited for
+/// the worker's memory was not tried, which Temporal cannot tell from a failed attempt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepTries {
+    /// The step's retry policy.
+    pub retry: RetryConfig,
+    /// Longest one try may take, in seconds.
+    pub timeout_secs: u64,
 }
 
 /// Output of the `execute_step` activity.
@@ -3118,6 +3132,7 @@ steps:
             branch_total: None,
             merge_total: None,
             tenant_id: Some("acme".into()),
+            tries: None,
         };
         let back: StepActivityInput =
             serde_json::from_value(with_old_key(serde_json::to_value(&step).unwrap())).unwrap();

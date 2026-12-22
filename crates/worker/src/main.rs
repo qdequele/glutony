@@ -5,6 +5,7 @@
 
 use std::str::FromStr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Context;
 use meili_ingest_blob::BlobStore;
@@ -239,8 +240,11 @@ async fn run() -> anyhow::Result<()> {
         }
     }
 
+    let stopping = Arc::new(AtomicBool::new(false));
     let activities = StepActivities::new(registry, blob, config.payload_spill_bytes)
         .with_memory(memory)
+        .with_concurrency(config.max_concurrent_activities)
+        .with_shutdown(stopping.clone())
         .with_usage(usage)
         .with_lab_events(config.lab_events_enabled)
         .with_lab_ai_gateway(config.lab_ai_gateway)
@@ -282,6 +286,7 @@ async fn run() -> anyhow::Result<()> {
             grace_secs = grace.as_secs(),
             "shutdown signal received, draining worker"
         );
+        stopping.store(true, Ordering::Relaxed);
         shutdown();
         // Backstop: an activity that never returns would hold `worker.run()` until the
         // orchestrator's SIGKILL. Exit first; Temporal retries what it had once its
