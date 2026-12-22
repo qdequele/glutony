@@ -51,7 +51,8 @@
 //!
 //! Steps of a minute or two that overlap look the same as memory held for good, and could
 //! keep a step out for hours. So one that has waited for ten minutes gets a long turn, of up
-//! to four, for which only memory held for longer than that is taken to be held for good.
+//! to four, for which only memory held for twice as long when it starts is taken to be held
+//! for good.
 //! After one in vain, nobody gets another long turn for five times as long.
 //!
 //! The numbers are estimates, not allocator truth.
@@ -275,15 +276,25 @@ impl Shared {
         }
     }
 
-    /// How long a turn may last, and how old a lease is taken to last in one.
+    /// How long a turn may last.
     fn length(&self, long: bool) -> Duration {
         if long { self.turn * LONG } else { self.turn }
     }
 
+    /// From what age a lease is taken to last, in a `long` turn or not.
+    fn lasting(&self, long: bool) -> Duration {
+        if long {
+            self.turn * LONG * 2
+        } else {
+            self.turn
+        }
+    }
+
     /// Whether `turn` would find room, in a `long` turn or not, once the steps that do not
-    /// last are over.
+    /// last are over. For a long one, `now` is when it starts: what it waits for gets old
+    /// meanwhile.
     fn has_hope(&self, state: &State, turn: &Turn, long: bool, now: Instant) -> bool {
-        let lasts = |h: &&Held| h.key != turn.key && now >= h.since + self.length(long);
+        let lasts = |h: &&Held| h.key != turn.key && now >= h.since + self.lasting(long);
         let lasting = self.sum(state.held.iter().filter(lasts));
         self.has_room(turn.need, lasting)
     }
@@ -304,7 +315,8 @@ impl Shared {
             let first = &state.line[place];
             let lasted = now.saturating_duration_since(since);
             let over = lasted >= self.length(long);
-            if !over && first.is_near(now) && self.has_hope(state, first, long, now) {
+            let judged = if long { since } else { now };
+            if !over && first.is_near(now) && self.has_hope(state, first, long, judged) {
                 return;
             }
             state.turn = None;
@@ -353,7 +365,8 @@ impl Shared {
         }
         // Those that run since before are waited for, unless they last.
         let stays = |h: &&Held| {
-            let ends = h.since < began && now < h.since + self.length(current.long);
+            let judged = if current.long { began } else { now };
+            let ends = h.since < began && judged < h.since + self.lasting(current.long);
             !(ends || own(h) || h.key == current.key)
         };
         let others = self.sum(state.held.iter().filter(stays));
@@ -1244,6 +1257,30 @@ mod tests {
     }
 
     #[test]
+    fn a_long_turn_waits_for_what_gets_old_meanwhile() {
+        let pool = production(TURN);
+        let holder = pool.lease(flag());
+        holder.grow_blocking(330 * MIB).unwrap();
+        let stuck = pool.lease_waiting(flag(), Duration::ZERO);
+        stuck.grow_blocking(727 * MIB).unwrap_err();
+        let mut state = pool.shared.state();
+        let long = PATIENCE * TURN + REST * TURN;
+        // Seconds the holder has run for when the turn starts.
+        for (age, given) in [(60, true), (300, true), (500, false)] {
+            state.turn = None;
+            (state.rest, state.long_rest) = (None, None);
+            let start = Instant::now() + long;
+            for seconds in 0..230 {
+                let now = start + Duration::from_secs(seconds);
+                state.refused.values_mut().for_each(|r| r.last = now);
+                state.held[0].since = start - Duration::from_secs(age);
+                pool.shared.pass_turns(&mut state, now);
+                assert_eq!(state.turn.is_some_and(|t| t.long), given, "{age} {seconds}");
+            }
+        }
+    }
+
+    #[test]
     fn long_turns_in_vain_are_late_and_far_apart() {
         // The seconds of two hours a step has a turn next to one that never ends, or to
         // steps that `follow` each other every so many seconds.
@@ -1266,7 +1303,7 @@ mod tests {
             });
             turns.collect()
         };
-        // Waiting for one that lasts longer than the longest turn would help nobody.
+        // Waiting for one that has lasted that long would help nobody.
         assert_eq!(turns(None), [0; 0]);
         let turns = turns(Some(100));
         // Once the rest after a short one is over.
