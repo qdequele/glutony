@@ -17,6 +17,8 @@ pdf-extract.workspace = true
 # Loads the file before pdf-extract does, with limits. Without `rayon`: the loader's
 # filter counts on the thread that called it.
 lopdf = { version = "0.47", default-features = false }
+# Measures the cross-reference streams before the loader inflates them.
+flate2.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt"] }

@@ -54,6 +54,98 @@ fn deflated(entries: &str, content: &[u8], layers: usize) -> Vec<u8> {
     stream(&format!("{entries}/Filter[{filters}]"), &content)
 }
 
+/// The page of [`page`], in a file whose tables are cross-reference streams: one of
+/// `entries` entries, then `saves` of one, each followed by the next.
+fn saved(entries: usize, saves: usize) -> Vec<u8> {
+    let mut out = page(FONT, stream("", TEXT), &[]);
+    let offset = |line: String| {
+        let line = format!("\n{line}");
+        1 + out
+            .windows(line.len())
+            .position(|w| w == line.as_bytes())
+            .unwrap()
+    };
+    let table = offset("xref\n".into());
+    let offsets: Vec<usize> = (1..6).map(|id| offset(format!("{id} 0 obj"))).collect();
+    out.truncate(table);
+    let entry = |at: usize| [&[1][..], &(at as u32).to_be_bytes(), &[0, 0]].concat();
+    let mut previous = String::new();
+    for save in 0..=saves {
+        let at = out.len();
+        let (index, rows) = if save == 0 {
+            let mut rows = [0; 7].to_vec();
+            rows.extend(offsets.iter().flat_map(|at| entry(*at)));
+            rows.resize(entries * 7, 0);
+            (format!("0 {entries}"), rows)
+        } else {
+            // Another copy of the page.
+            ("3 1".to_string(), entry(offsets[2]))
+        };
+        let dict = format!(
+            "/Type/XRef/Size {}/Root 1 0 R/W[1 4 2]/Index[{index}]{previous}",
+            entries + saves + 1
+        );
+        out.extend(format!("{} 0 obj\n", entries + save).as_bytes());
+        let table = match save {
+            0 => deflated(&dict, &rows, 1),
+            _ => stream(&dict, &rows),
+        };
+        out.extend(table);
+        out.extend(b"\nendobj\n");
+        previous = format!("/Prev {at}");
+        out.extend(format!("startxref\n{at}\n%%EOF\n").as_bytes());
+    }
+    out
+}
+
+#[test]
+fn a_large_table_saved_many_times_is_read() {
+    // 700 KB of table, then tables of 7 bytes that are not even compressed.
+    let mut pdf = saved(100_000, 60);
+    assert_eq!(text(&pdf, limits(64)).unwrap(), "Hello");
+    // The loader can find plain objects without the table, but not compressed ones.
+    assert!(load::prepare(&mut pdf).unwrap() >= 700_000);
+}
+
+#[test]
+fn tables_past_the_limits_are_refused_by_name() {
+    let message = refused(&saved(1_300_000, 0), limits(64));
+    assert!(message.contains("cross-reference tables"), "{message}");
+}
+
+#[test]
+fn tables_that_cannot_be_measured_share_the_limit() {
+    let table = |dict: &str| {
+        let mut out = b"%PDF-1.7\n".to_vec();
+        for id in 0..64 {
+            let deflate = dict.contains("DEFLATED");
+            let dict = dict.replace("DEFLATED", "/Filter/FlateDecode");
+            let mut content = Stream::new(lopdf::Dictionary::new(), vec![0; 7000]);
+            if deflate {
+                content.compress().unwrap();
+            }
+            out.extend(format!("{id} 0 obj\n").as_bytes());
+            out.extend(stream(&dict, &content.content));
+            out.extend(b"\nendobj\n");
+        }
+        load::prepare(&mut out).unwrap()
+    };
+    let whole = 8 * MIB as usize;
+    let share = 32 * MIB as usize / 64;
+    assert_eq!(table("/W[1 4 2]DEFLATED"), whole);
+    assert_eq!(table("/W[1 4 2]"), whole);
+    // What the loader reads could differ from what was measured.
+    for dict in [
+        "/W[1 4 2]/Filter[/FlateDecode/FlateDecode]",
+        "/Filter[/FlateDecode/FlateDecode]/X(\n1 0 obj<<)/W[1 4 2]DEFLATED",
+        "/Filter[/FlateDecode/FlateDecode]%1 0 obj<<\n/W[1 4 2]DEFLATED",
+        "/W[1 4 2]/X(>>stream\n)DEFLATED",
+        "/W[1 4 2]/#46ilter/FlateDecode",
+    ] {
+        assert_eq!(table(dict), share, "{dict}");
+    }
+}
+
 /// One page (object 3) with the resources and content stream given, a Helvetica font as
 /// object 5, and more objects.
 fn page(resources: &str, content: Vec<u8>, more: &[(u32, Vec<u8>)]) -> Vec<u8> {
