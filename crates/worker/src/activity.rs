@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use meili_ingest_blob::{BlobError, BlobStore, FetchPace};
+use meili_ingest_blob::{BlobError, BlobStore};
 use meili_ingest_plugin_sdk::{
     ActivityContext as PluginContext, JobStatus, MemoryLease, MemoryPool, PluginError, PluginInput,
     PluginOutput, RetryConfig, StepActivityInput, StepActivityOutput, memory::DEFAULT_WAIT,
@@ -24,7 +24,6 @@ use tokio::sync::{Semaphore, mpsc};
 use uuid::Uuid;
 
 use crate::ai_target::{LAB_AI_PLUGINS, fetch_ai_target};
-use crate::archive_activity::DOWNLOAD_PACE;
 use crate::connection::{
     CONTROL_PLANE_TIMEOUT, ConnectionSettings, ControlPlane, authed_within, resolve_connection,
 };
@@ -170,8 +169,6 @@ pub struct StepActivities {
     pub control_plane_token: Option<String>,
     /// Deadline of each control plane request ([`CONTROL_PLANE_TIMEOUT`]).
     pub control_plane_timeout: Duration,
-    /// Slowest download of a URL or object input ([`DOWNLOAD_PACE`]).
-    pub fetch_pace: FetchPace,
     /// Interval of the activity's own heartbeats ([`KEEPALIVE_HEARTBEAT`]).
     pub keepalive: Duration,
     /// Key and host policy for resolving an indexer step's Meilisearch connection.
@@ -200,7 +197,6 @@ impl StepActivities {
             control_plane_url: None,
             control_plane_token: None,
             control_plane_timeout: CONTROL_PLANE_TIMEOUT,
-            fetch_pace: DOWNLOAD_PACE,
             keepalive: KEEPALIVE_HEARTBEAT,
             connections: ConnectionSettings::default(),
             lab_events: false,
@@ -522,9 +518,7 @@ impl StepActivities {
             .blob
             // A tenant's job is not told the fetch allowlist; a standalone one is.
             .with_guard_disclosure(input.tenant_id.is_none())
-            .with_memory(plugin_ctx.memory().clone())
-            // The step has a slot while it downloads: a slow host must not keep it.
-            .with_fetch_pace(self.fetch_pace);
+            .with_memory(plugin_ctx.memory().clone());
         let (job_id, name) = (input.job_id, step_key(&input));
         // Room is taken after the download: what a slow host sends goes to the blob store.
         let resolved = async {
@@ -3326,37 +3320,32 @@ mod tests {
         assert!(attempts.sent.len() >= 4, "{:?}", attempts.sent);
     }
 
-    #[tokio::test]
-    async fn a_url_input_is_held_to_the_pace_of_an_archive() {
-        use tokio::io::AsyncWriteExt;
-        // A byte now and then: no single wait is long enough for a read timeout.
+    /// The clock only moves when everybody waits.
+    #[tokio::test(start_paused = true)]
+    async fn a_small_file_from_a_slow_server_is_read_to_the_end() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/a.csv", listener.local_addr().unwrap());
         tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
-            let head = b"HTTP/1.1 200 OK\r\ncontent-length: 1000000\r\n\r\na,b\n";
-            let _ = socket.write_all(head).await;
-            while socket.write_all(b"x").await.is_ok() {
-                tokio::time::sleep(Duration::from_millis(50)).await;
+            let _ = socket.read(&mut [0; 4096]).await;
+            let head = b"HTTP/1.1 200 OK\r\ncontent-length: 40\r\n\r\na,b\n";
+            socket.write_all(head).await.unwrap();
+            for _ in 0..9 {
+                tokio::time::sleep(Duration::from_secs(40)).await;
+                socket.write_all(b"1,2\n").await.unwrap();
             }
         });
         let input = PluginInput::Ref(meili_ingest_plugin_sdk::ContentRef::Url {
             url,
             mime: None,
-            filename: None,
+            filename: Some("a.csv".into()),
         });
-        let mut a = csv_step(&MemoryPool::new(1 << 20));
-        assert_eq!(a.fetch_pace, DOWNLOAD_PACE);
-        a.fetch_pace.window = Duration::from_millis(300);
+        let a = csv_step(&MemoryPool::new(1 << 20));
+        let started = tokio::time::Instant::now();
         let ctx = PluginContext::noop();
-        let run = a.run_step(&ctx, step_input("csv_parser", input));
-        let err = tokio::time::timeout(Duration::from_secs(10), run)
-            .await
-            .expect("given up after one window")
-            .unwrap_err();
-        assert!(
-            err.is_retryable() && err.to_string().contains("too slow"),
-            "{err}"
-        );
+        let out = a.run_step(&ctx, step_input("csv_parser", input)).await;
+        out.unwrap();
+        assert!(started.elapsed() >= Duration::from_secs(300));
     }
 }
