@@ -415,9 +415,11 @@ fn equal_arrays(
     }
     for (a, b) in a.iter_mut().zip(b) {
         let equal = equal(ctx, meter, a, b).or_else(|e| match *e {
-            // Nothing compares values of two types: they differ.
+            // Nothing compares values of two types: they differ. Rhai says the same of
+            // two arrays or two maps when nothing compares what is in them.
             EvalAltResult::ErrorFunctionNotFound(ref name, _)
-                if name.starts_with("==") && a.type_id() != b.type_id() =>
+                if name.starts_with("==")
+                    && (a.type_id() != b.type_id() || a.is_array() || a.is_map()) =>
             {
                 Ok(false)
             }

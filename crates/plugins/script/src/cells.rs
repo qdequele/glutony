@@ -18,6 +18,7 @@
 //!
 //! Freed or not, nothing goes through a chain of them but `switch`: see [`crate::switch`].
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, TryLockError};
 
@@ -130,9 +131,9 @@ pub(crate) fn install(engine: &mut Engine, captured: Vec<String>, meter: &Arc<Me
 }
 
 /// Names of the variables anonymous functions read, and where each `switch` is.
-pub(crate) fn captured(ast: &AST) -> (Vec<String>, Vec<Position>) {
-    let (mut names, mut switches) = (Vec::new(), Vec::new());
-    fn visit(path: &[ASTNode], names: &mut Vec<String>, switches: &mut Vec<Position>) -> bool {
+pub(crate) fn captured(ast: &AST) -> (Vec<String>, HashSet<Position>) {
+    let (mut names, mut switches) = (Vec::new(), HashSet::new());
+    fn visit(path: &[ASTNode], names: &mut Vec<String>, switches: &mut HashSet<Position>) -> bool {
         match path.last() {
             Some(ASTNode::Stmt(Stmt::Share(variables))) => {
                 for (variable, _) in variables.iter() {
@@ -141,7 +142,10 @@ pub(crate) fn captured(ast: &AST) -> (Vec<String>, Vec<Position>) {
                     }
                 }
             }
-            Some(ASTNode::Stmt(Stmt::Switch(_, at))) => switches.push(*at),
+            // `AST::walk` goes through a case once per value it has.
+            Some(ASTNode::Stmt(Stmt::Switch(_, at))) => {
+                switches.insert(*at);
+            }
             // `AST::walk` leaves this one out.
             Some(ASTNode::Stmt(Stmt::BreakLoop(Some(value), ..))) => {
                 value.walk(&mut Vec::new(), &mut |path| visit(path, names, switches));

@@ -1966,12 +1966,25 @@ mod tests {
             "try { switch k { 1 => throw 5, _ => 0 } } catch (e) { switch e { 5 => 6, _ => 7 } }",
             "switch true { true if k > 1 => 1, true if k == 1 => 2, _ => 3 }",
             "const C = 1; switch C { 1 => 2, _ => 3 }",
+            // Rhai goes through a case once per value it has.
+            "switch k { 1 | 2 => switch k { 1 => 'a', _ => 'b' }, _ => 'c' }",
+            "switch k { 0..5 => switch k { 7 | 0..=3 => switch f { 1 => 'a', _ => 'b' }, _ => 'c' }, _ => 'd' }",
+            "switch k { 1 | 2 | 3..9 if switch k { 1 => true, _ => false } => 'a', _ => 'b' }",
+            "fn g(v) { switch v { \"a\" | \"b\" => switch v { \"a\" => 1, _ => 2 }, _ => 3 } } [g(\"a\"), g(\"b\"), g(1)]",
             "switch k { 1 => 2 }\n+ missing",
             "f.call(switch k { 1 => 2, _ => 3 }); k = switch k { 1 => 9, _ => 3 }; k",
             "k += switch k { 1 => 9, _ => 3 }; do { k += 1; } while switch k { 11 => true, _ => false }; k",
         ] {
             assert_as_in_rhai(&format!("{F} {src}"));
         }
+    }
+
+    #[tokio::test]
+    async fn the_error_of_a_switch_names_a_function_as_rhai_does() {
+        let src = "let k = 1; let f = |v| v + k; switch f || true { true => 1, _ => 2 }";
+        let error = try_run(vec![tags()], script(src)).await.unwrap_err();
+        let error = error.to_string();
+        assert!(error.contains("Fn (expecting bool)"), "{error}");
     }
 
     /// Rhai does not tell positions past 65,535.
@@ -2032,6 +2045,16 @@ mod tests {
             "[true]",
             "[0..2]",
             "[blob(2)]",
+            // What nothing compares, further down.
+            "[[Fn(\"f\")]]",
+            "[[0..2]]",
+            "[[0..=2]]",
+            "[#{a: 0..2}]",
+            "[#{a: 0..=2}]",
+            "#{a: [0..2]}",
+            "#{a: [[0..=2]]}",
+            "#{a: [[0..2]]}",
+            "[#{a: [Fn(\"f\")]}]",
         ];
         for a in values {
             for b in values {
