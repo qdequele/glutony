@@ -246,7 +246,7 @@ impl Read for BoundedRecords<'_> {
         if self.seen.get() > self.max {
             return Err(io::Error::other(format!(
                 "one record holds more than {} cells, the most this worker decodes in one \
-                 (PARSER_MAX_DECODED_MB); nothing was indexed. Check the delimiter, split \
+                 (set by PARSER_MAX_DECODED_MB); nothing was indexed. Check the delimiter, split \
                  the file, or ask the operator to raise the limit",
                 self.max
             )));
@@ -587,14 +587,14 @@ fn parse_csv(
             data: &data,
             delimiter,
             seen: &seen,
-            max: limits.max_decoded_bytes / FIELD_BYTES,
+            max: limits.max_memory() / FIELD_BYTES,
         });
 
     let raw_headers: Vec<String> = if cfg.has_headers {
         let headers = reader
             .headers()
             .map_err(|e| PluginError::InvalidInput(format!("{NAME}: invalid CSV header: {e}")))?;
-        budget.add_bytes(
+        budget.hold(
             headers.len() as u64 * COLUMN_BYTES + headers.as_slice().len() as u64 * COLUMN_COPIES,
         )?;
         headers.iter().map(str::to_owned).collect()
