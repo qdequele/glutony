@@ -53,10 +53,10 @@
 //! ([`DecodeLimits::max_decoded_bytes`], `PARSER_MAX_DECODED_MB`), and all of it is
 //! drawn from the memory the worker's steps share.
 //!
-//! Some of rhai is left out. An anonymous function (`|x| x + 1`) only sees its own
-//! parameters: captured variables are reference-counted, and two that point at each
-//! other would never be freed. Use a `for` loop, which sees every variable. `curry`,
-//! `eval` and `sleep` are not available.
+//! Some of rhai is left out. An anonymous function may read the variables around it only
+//! when it is written directly as the argument of a built-in that calls it, such as
+//! `tags.filter(|t| t != skip)` ([`captures`]): kept anywhere else, those variables could
+//! point at each other and never be freed. `curry`, `eval` and `sleep` are not available.
 //!
 //! Configuration:
 //!
@@ -72,9 +72,10 @@
 //! and fails the step whatever `on_error` says. Scripts run on a blocking thread,
 //! never on the async runtime.
 
+use std::fmt::Write;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
 use meili_ingest_plugin_sdk::limits::document_size;
 use meili_ingest_plugin_sdk::prelude::*;
@@ -83,10 +84,13 @@ use rhai::{AST, Dynamic, Engine, Map, Scope};
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::bounded::Size;
+use crate::bounded::{Size, error_text, prefix};
+use crate::clock::Clock;
 use crate::meter::{Meter, Stop};
 
 mod bounded;
+mod captures;
+mod clock;
 mod meter;
 
 /// Plugin name referenced by `steps[].plugin`.
@@ -114,8 +118,6 @@ const MAX_OUTPUT_DEPTH: usize = 128;
 /// recursively, and a script can nest them as deep as an array may be long.
 /// Only the part that is used takes memory.
 const SCRIPT_STACK: usize = 128 * 1024 * 1024;
-/// Operations between two wall-clock checks in `on_progress`.
-const PROGRESS_EVERY: u64 = 1_000;
 /// Highest `max_ops` honoured; larger values are clamped to it.
 const MAX_OPS_CEILING: u64 = 100_000_000;
 /// Highest `timeout_ms` honoured; larger values are clamped to it.
@@ -217,30 +219,24 @@ impl Config {
 /// The engine is built once and reused for every document: compiling and installing
 /// the sandbox per document would dominate the cost of a small script. Rhai's only
 /// abort hook is `on_progress`, and an `Engine` cannot be cloned, so the per-document
-/// wall-clock budget is carried in a shared deadline the closure reads and
-/// [`Runner::run`] rewrites before each document.
+/// wall-clock budget is carried in a shared [`Clock`] the closure reads and
+/// [`Runner::run`] sets again before each document.
 ///
 /// Three things stop a running script from the same closure: the document's own
-/// deadline, the whole step's budget, and the activity's cancellation flag. The
-/// closure is the only place that can, because the script runs on a blocking thread
-/// that cannot be aborted from outside.
+/// deadline, the whole step's budget, and the activity's cancellation flag. Only the
+/// closure and the native functions that take long can, because the script runs on a
+/// blocking thread that cannot be aborted from outside.
 ///
 /// The closure also stops a script that takes too much memory ([`Meter`]), which is
 /// measured per thread: a runner is built and used on one.
 struct Runner {
     engine: Engine,
     ast: AST,
-    /// Start of the step; both the deadline and the progress closure measure from it.
-    base: Instant,
-    /// Nanoseconds after `base` at which the current document must stop.
-    deadline: Arc<AtomicU64>,
     /// Per-document wall-clock budget, after clamping to [`MAX_TIMEOUT_MS`].
     timeout_ms: u64,
-    /// The whole step's wall-clock budget, measured from `base`.
+    /// The whole step's wall-clock budget.
     step_budget: Duration,
-    /// The activity's cancellation flag.
-    cancelled: Arc<AtomicBool>,
-    /// What the scripts take of the worker's memory.
+    /// What the scripts take of the worker's memory and time.
     meter: Arc<Meter>,
 }
 
@@ -279,7 +275,11 @@ impl Runner {
         limits: DecodeLimits,
         memory: MemoryLease,
     ) -> Result<Self, PluginError> {
-        let meter = Arc::new(Meter::new(limits, memory));
+        let meter = Arc::new(Meter::new(
+            Clock::new(step_budget, cancelled),
+            limits,
+            memory,
+        ));
         let max_ops = cfg.max_ops.min(MAX_OPS_CEILING);
         let timeout_ms = cfg.timeout_ms.min(MAX_TIMEOUT_MS);
 
@@ -297,45 +297,20 @@ impl Runner {
         engine.set_max_map_size(MAX_MAP_SIZE);
         bounded::install(&mut engine, &meter);
 
-        let base = Instant::now();
-        let deadline = Arc::new(AtomicU64::new(u64::MAX));
-        let watch = Arc::clone(&deadline);
-        let stop = Arc::clone(&cancelled);
-        let step_deadline = nanos(step_budget);
-        let memory = Arc::clone(&meter);
-        engine.on_progress(move |ops| {
-            let paused = |waited| {
-                watch.fetch_add(nanos(waited), Ordering::Relaxed);
-            };
-            if !memory.tick(paused) {
-                return Some(Dynamic::UNIT);
-            }
-            if ops % PROGRESS_EVERY != 0 {
-                return None;
-            }
-            let elapsed = nanos(base.elapsed());
-            if elapsed >= watch.load(Ordering::Relaxed).min(step_deadline)
-                || stop.load(Ordering::Relaxed)
-            {
-                // Any `Some` aborts the script; the value is discarded by rhai.
-                Some(Dynamic::UNIT)
-            } else {
-                None
-            }
-        });
+        let watch = Arc::clone(&meter);
+        // Any `Some` aborts the script; the value is discarded by rhai.
+        engine.on_progress(move |_| (!watch.tick()).then_some(Dynamic::UNIT));
 
         let ast = engine.compile(&cfg.script).map_err(|e| {
             PluginError::InvalidConfig(format!("{NAME}: script does not compile: {e}"))
         })?;
+        captures::check(&ast).map_err(|e| PluginError::InvalidConfig(format!("{NAME}: {e}")))?;
 
         Ok(Self {
             engine,
             ast,
-            base,
-            deadline,
             timeout_ms,
             step_budget,
-            cancelled,
             meter,
         })
     }
@@ -346,10 +321,10 @@ impl Runner {
     /// script aborted for one of these reasons fails the step instead of going
     /// through `on_error` (which would skip or keep every remaining document).
     fn check_step(&self) -> Result<(), PluginError> {
-        if self.cancelled.load(Ordering::Relaxed) {
+        if self.meter.clock.is_cancelled() {
             return Err(PluginError::Cancelled);
         }
-        if self.base.elapsed() >= self.step_budget {
+        if self.meter.clock.step_is_over() {
             return Err(PluginError::NonRetryable(format!(
                 "{NAME}: the step ran past its step budget of {}s",
                 self.step_budget.as_secs()
@@ -360,10 +335,7 @@ impl Runner {
 
     /// Give the next document a fresh wall-clock budget.
     fn arm_deadline(&self) {
-        let now = nanos(self.base.elapsed());
-        let budget = self.timeout_ms.saturating_mul(1_000_000);
-        self.deadline
-            .store(now.saturating_add(budget), Ordering::Relaxed);
+        self.meter.clock.arm(Duration::from_millis(self.timeout_ms));
     }
 
     /// Size the string, array and map caps for one document.
@@ -410,26 +382,20 @@ impl Runner {
         let result: Dynamic =
             Meter::guard(|| self.engine.eval_ast_with_scope(&mut scope, &self.ast))
                 .ok_or_else(|| Stop::Document("the script was stopped".into()))?
-                .map_err(|e| failed(PluginError::InvalidInput(format!("{e}"))))?;
+                .map_err(|e| failed(PluginError::InvalidInput(error_text(e))))?;
 
         let map = scope.get_value::<Map>("doc").ok_or_else(|| {
             failed(PluginError::InvalidInput(format!(
                 "{NAME}: the script replaced `doc` with a non-map value"
             )))
         })?;
-        self.meter.check_result(Size::of_map(&map).bytes() as u64)?;
-        from_scope_map(&map, doc).map_err(failed)?;
+        from_scope_map(&map, doc, &self.meter)?;
 
         if result.as_bool() == Ok(false) {
             return Ok(Verdict::Drop);
         }
         Ok(Verdict::Keep)
     }
-}
-
-/// A duration in nanoseconds, saturating at `u64::MAX` (about 584 years).
-fn nanos(d: Duration) -> u64 {
-    d.as_nanos().min(u128::from(u64::MAX)) as u64
 }
 
 /// Run the script over every document, applying `on_error`.
@@ -576,29 +542,53 @@ fn json_to_dynamic(value: &Value) -> Result<Dynamic, PluginError> {
 /// onto `null`. Left alone that writes a null field into the index and reports
 /// success, so the conversion refuses instead and the step's `on_error` policy
 /// decides what happens to the document.
-fn reject_unwritable(value: &Dynamic, path: &str, depth: usize) -> Result<(), PluginError> {
+fn reject_unwritable(value: &Dynamic, name: &str) -> Result<(), PluginError> {
+    unwritable(value, 0).map_or(Ok(()), |(path, why)| {
+        let place = prefix(MAX_PATH, |out| write!(out, "{name}{path}"));
+        Err(PluginError::NonRetryable(match why {
+            Unwritable::TooDeep => {
+                format!("{NAME}: the document is nested more than {MAX_OUTPUT_DEPTH} levels deep")
+            }
+            Unwritable::NotFinite(f) => {
+                format!("{NAME}: `{place}` is not a finite number ({f})")
+            }
+        }))
+    })
+}
+
+/// Longest path to a value in an error.
+const MAX_PATH: usize = 500;
+
+/// Why a value cannot be written.
+enum Unwritable {
+    TooDeep,
+    NotFinite(f64),
+}
+
+/// The first value inside `value` that cannot be written, and the path to it.
+fn unwritable(value: &Dynamic, depth: usize) -> Option<(String, Unwritable)> {
     if depth > MAX_OUTPUT_DEPTH {
-        return Err(PluginError::NonRetryable(format!(
-            "{NAME}: the document is nested more than {MAX_OUTPUT_DEPTH} levels deep"
-        )));
+        return Some((String::new(), Unwritable::TooDeep));
     }
     if value.is_float() {
         let f = value.as_float().unwrap_or(0.0);
-        if !f.is_finite() {
-            return Err(PluginError::NonRetryable(format!(
-                "{NAME}: `{path}` is not a finite number ({f})"
-            )));
-        }
-    } else if let Some(map) = value.read_lock::<Map>() {
-        for (k, v) in map.iter() {
-            reject_unwritable(v, &format!("{path}.{k}"), depth + 1)?;
-        }
-    } else if let Some(array) = value.read_lock::<rhai::Array>() {
-        for (i, v) in array.iter().enumerate() {
-            reject_unwritable(v, &format!("{path}[{i}]"), depth + 1)?;
-        }
+        return (!f.is_finite()).then(|| (String::new(), Unwritable::NotFinite(f)));
     }
-    Ok(())
+    if let Some(map) = value.read_lock::<Map>() {
+        return map.iter().find_map(|(k, v)| {
+            let (path, why) = unwritable(v, depth + 1)?;
+            let path = prefix(MAX_PATH, |out| write!(out, ".{k}{path}"));
+            Some((path, why))
+        });
+    }
+    if let Some(array) = value.read_lock::<rhai::Array>() {
+        return array.iter().enumerate().find_map(|(i, v)| {
+            let (path, why) = unwritable(v, depth + 1)?;
+            let path = prefix(MAX_PATH, |out| write!(out, "[{i}]{path}"));
+            Some((path, why))
+        });
+    }
+    None
 }
 
 /// Convert rhai values back into JSON.
@@ -617,42 +607,64 @@ fn dynamic_to_json(value: &Dynamic) -> Result<Value, PluginError> {
 ///
 /// Every value is converted before any is written, so a failure leaves `doc` exactly
 /// as it was: `on_error: keep` promises the document untouched.
-fn from_scope_map(map: &Map, doc: &mut Document) -> Result<(), PluginError> {
+fn from_scope_map(map: &Map, doc: &mut Document, meter: &Meter) -> Result<(), Stop> {
+    let failed = |e: PluginError| Stop::Document(e.to_string());
+    // First of all, it also bounds how deep the next lines go.
     for key in ["id", "title", "content", "fields"] {
         if let Some(v) = map.get(key) {
-            reject_unwritable(v, &format!("doc.{key}"), 0)?;
+            reject_unwritable(v, &format!("doc.{key}")).map_err(failed)?;
         }
     }
+    let mut size = Size::of_map(map).bytes() as u64;
+    meter.check_result(size)?;
+    let convert = |value: &Dynamic| dynamic_to_json(value).map_err(failed);
+    // A value written where a string goes becomes its JSON text, in which a character
+    // can take six bytes: measured and leased before it is built.
+    let mut json_text = |value: Value| {
+        let mut length = Length {
+            bytes: 0,
+            max: meter.allowance().saturating_sub(size),
+        };
+        // Fails past `max` only, and so does the next check.
+        let _ = serde_json::to_writer(&mut length, &value);
+        size = size.saturating_add(length.bytes);
+        meter.check_result(size)?;
+        let mut text = Vec::with_capacity(length.bytes as usize);
+        serde_json::to_writer(&mut text, &value).map_err(|e| failed(e.into()))?;
+        String::from_utf8(text).map_err(|e| Stop::Document(e.utf8_error().to_string()))
+    };
+
     let id = match map.get("id") {
-        Some(id) => Some(match dynamic_to_json(id)? {
-            Value::String(s) => sanitize_id(&s),
-            other => sanitize_id(&other.to_string()),
+        Some(id) => Some(match convert(id)? {
+            Value::String(s) => sanitize_id(prefix_of_id(&s)),
+            other => sanitize_id(&prefix(MAX_ID_TEXT, |out| write!(out, "{other}"))),
         }),
         None => None,
     };
     let title = match map.get("title") {
         None => None,
         Some(t) if t.is_unit() => None,
-        Some(t) => Some(match dynamic_to_json(t)? {
+        Some(t) => Some(match convert(t)? {
             Value::String(s) => s,
-            other => other.to_string(),
+            other => json_text(other)?,
         }),
     };
     let content = match map.get("content") {
-        Some(content) => Some(match dynamic_to_json(content)? {
+        Some(content) => Some(match convert(content)? {
             Value::String(s) => s,
             Value::Null => String::new(),
-            other => other.to_string(),
+            other => json_text(other)?,
         }),
         None => None,
     };
     let fields = match map.get("fields") {
-        Some(f) => match dynamic_to_json(f)? {
+        Some(f) => match convert(f)? {
             Value::Object(o) => o,
             other => {
-                return Err(PluginError::InvalidInput(format!(
-                    "{NAME}: `doc.fields` must stay a map, got {other}"
-                )));
+                return Err(failed(PluginError::InvalidInput(format!(
+                    "{NAME}: `doc.fields` must stay a map, got {}",
+                    json_type(&other)
+                ))));
             }
         },
         None => Default::default(),
@@ -674,6 +686,46 @@ fn from_scope_map(map: &Map, doc: &mut Document) -> Result<(), PluginError> {
     }
     doc.fields = fields;
     Ok(())
+}
+
+/// Bytes of an id worth reading: [`sanitize_id`] makes one byte of each character and
+/// keeps 511.
+const MAX_ID_TEXT: usize = 511 * 4;
+
+fn prefix_of_id(id: &str) -> &str {
+    &id[..id.floor_char_boundary(MAX_ID_TEXT)]
+}
+
+/// Counts what is written to it, until it is more than `max`.
+struct Length {
+    bytes: u64,
+    max: u64,
+}
+
+impl std::io::Write for Length {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.bytes += bytes.len() as u64;
+        if self.bytes > self.max {
+            return Err(std::io::ErrorKind::FileTooLarge.into());
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// What a value is, for an error: never what it holds.
+fn json_type(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "nothing",
+        Value::Bool(_) => "a boolean",
+        Value::Number(_) => "a number",
+        Value::String(_) => "a string",
+        Value::Array(_) => "an array",
+        Value::Object(_) => "a map",
+    }
 }
 
 /// Put back the integers above `i64::MAX` the script left alone.
@@ -795,6 +847,7 @@ impl Plugin for DocumentScriptPlugin {
 mod tests {
     use super::*;
     use serde_json::{Value, json};
+    use std::sync::atomic::Ordering;
 
     fn doc(id: &str, content: &str) -> Document {
         Document::with_id(id, content)
@@ -1120,10 +1173,10 @@ mod tests {
             Runner::new(&Config::parse(json!({"script": "1", "timeout_ms": 50})).unwrap()).unwrap();
 
         runner.arm_deadline();
-        let first = runner.deadline.load(Ordering::Relaxed);
+        let first = runner.meter.clock.deadline();
         std::thread::sleep(std::time::Duration::from_millis(20));
         runner.arm_deadline();
-        let second = runner.deadline.load(Ordering::Relaxed);
+        let second = runner.meter.clock.deadline();
 
         assert!(
             second > first,
@@ -1541,6 +1594,23 @@ mod tests {
             r#"let s = "a"; s += [1]; s"#.into(),
             r#"[1, "a"] + "b""#.into(),
             r#"#{b: "x\n", a: [1, #{c: ()}], f: 1.5}.to_json()"#.into(),
+            r#"let s = "a\"b\n\u0001é\\"; s.to_debug() + [s].to_debug() + #{s: [s]}.to_json()"#
+                .into(),
+            r#"debug("a"); "".to_debug()"#.into(),
+            r#"#{a: #{b: [[], #{}, 'c', true, (), 1.0, 1e30, -2]}, "k\"": Fn("f")}.to_json()"#
+                .into(),
+            r#"let b = blob(3, 7); [b].to_debug() + #{b: b}.to_json()"#.into(),
+            r#"[Fn("f"), 1..3].to_string()"#.into(),
+            r#"[1, 2, 3].map(|v| v * 2)"#.into(),
+            r#"[1, 2, 3].map(|v, i| v * i)"#.into(),
+            r#"[1, 2, 3].map(|| this + 1)"#.into(),
+            r#"["ab", "c"].map(Fn("len"))"#.into(),
+            r#"[1].map(|a, b, c, d| 1)"#.into(),
+            r#"[].map(|v| v)"#.into(),
+            r#"#{a: 1, b: 2}.map(|k, v| k + v)"#.into(),
+            r#"#{a: 1, b: 2}.map(|k| this + k)"#.into(),
+            r#"[1, 2, 3].zip([4, 5], |a, b| a * b)"#.into(),
+            r#"[1, 2].zip([4, 5], |a, b, i| a * b + i)"#.into(),
             r#"parse_json("{\"a\": [1, {\"b\": \"x,[{\"}], \"c\": null, \"d\": 1.5}")"#.into(),
             r#"parse_json("{\"a\": ")"#.into(),
             r#""a b  c".split()"#.into(),
@@ -1686,5 +1756,249 @@ mod tests {
         )
         .await;
         assert_eq!(out[0].fields.get("n"), Some(&json!([4, 6])));
+    }
+
+    fn tags() -> Document {
+        let mut d = doc("a", "x");
+        d.fields.insert("tags".into(), json!(["a", "b"]));
+        d
+    }
+
+    #[tokio::test]
+    async fn a_callback_may_read_the_variables_around_it() {
+        for (src, field, expected) in [
+            (
+                r#"let bad = "b"; doc.fields.t = doc.fields.tags.filter(|t| t != bad);"#,
+                "t",
+                json!(["a"]),
+            ),
+            (
+                r#"let pre = "p-"; doc.fields.t = doc.fields.tags.map(|t| pre + t);"#,
+                "t",
+                json!(["p-a", "p-b"]),
+            ),
+            (
+                r#"let ban = ["a"]; doc.fields.tags.retain(|t| !(t in ban));"#,
+                "tags",
+                json!(["b"]),
+            ),
+            (
+                "let sum = 0; doc.fields.tags.for_each(|| sum += 1); doc.fields.n = sum;",
+                "n",
+                json!(2),
+            ),
+            (
+                // Nested, and a captured variable in the document.
+                r#"let all = [["a", "c"], ["b"]]; let seen = [];
+                   doc.fields.t = all.map(|l| l.filter(|t| { seen.push(t); t != "c" }));
+                   doc.fields.seen = seen;"#,
+                "seen",
+                json!(["a", "c", "b"]),
+            ),
+            (
+                // A function kept in a variable is fine as long as it is only called.
+                r#"let mark = |t| t + "!"; let end = "?";
+                   doc.fields.t = doc.fields.tags.map(|t| mark.call(t) + end);"#,
+                "t",
+                json!(["a!?", "b!?"]),
+            ),
+            (
+                r#"fn mark(t) { t + "!" } let end = "?";
+                   doc.fields.t = doc.fields.tags.map(|t| switch t { "a" => end, _ => mark(t) });"#,
+                "t",
+                json!(["?", "b!"]),
+            ),
+            (
+                // Reads nothing: may be kept anywhere, as before.
+                "let f = #{up: |v| v + 1}; doc.fields.n = f.up(1);",
+                "n",
+                json!(2),
+            ),
+        ] {
+            let out = run(vec![tags()], script(src)).await;
+            assert_eq!(out[0].fields.get(field), Some(&expected), "{src}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_function_that_reads_variables_may_not_be_kept() {
+        const WRITE_IT: &str = "`tags.filter(|t| t != skip)`";
+        const NAME_IT: &str = "Define `fn name(..)`";
+        for (src, expected) in [
+            ("let x = 1; let f = || x;", WRITE_IT),
+            ("let x = #{}; x.f = || x;", WRITE_IT),
+            ("let x = []; x.push(|| x);", WRITE_IT),
+            ("let x = []; let y = [|| x];", WRITE_IT),
+            ("let x = 1; let f = #{f: || x};", WRITE_IT),
+            ("let x = 1; loop { break || x; }", WRITE_IT),
+            ("let x = 1; loop { break [1].map(|| [|| x]); }", WRITE_IT),
+            ("let x = 1; return || x;", WRITE_IT),
+            ("let x = 1; [1].map(|v| { return || x; });", WRITE_IT),
+            (
+                "let x = 1; [1].filter(if x == 1 { || x } else { 2 });",
+                WRITE_IT,
+            ),
+            ("fn keep(f) { f } let x = 1; keep(|| x);", WRITE_IT),
+            ("fn make(x) { || x } make(1);", WRITE_IT),
+            ("let x = 1; [1].map(|v| || x);", WRITE_IT),
+            ("let x = 1; let f = |v| v; f.call(|| x);", WRITE_IT),
+            (
+                "fn map(f) { this.f = f; } let m = #{}; m.map(|| m);",
+                WRITE_IT,
+            ),
+            (
+                "let m = #{}; m.filter = |f| { this.f = f; }; m.filter(|| m);",
+                NAME_IT,
+            ),
+            (
+                "let m = #{filter: |f| { this.f = f; }}; m.filter(|| m);",
+                NAME_IT,
+            ),
+            (
+                "let f = |f| { this.f = f; }; let m = #{}; m.filter = f; m.filter(|| m);",
+                NAME_IT,
+            ),
+            (
+                r#"let m = #{}; m.filter = Fn("set"); m.filter(|| m); fn set(f) { this.f = f; }"#,
+                NAME_IT,
+            ),
+            (
+                "let m = #{}; m.filter = set; m.filter(|| m); fn set(f) { this.f = f; }",
+                NAME_IT,
+            ),
+        ] {
+            // Not the document's fault: `on_error` does not hide it.
+            let err = try_run(vec![tags()], json!({"script": src, "on_error": "keep"}))
+                .await
+                .expect_err(src);
+            assert!(
+                matches!(&err, PluginError::InvalidConfig(m) if m.contains(expected) && m.contains("line 1")),
+                "{src}: {err:?}"
+            );
+        }
+    }
+
+    /// Runs `src` on one document until it has nothing left to cache, then 200 times
+    /// more, and returns what those left on the heap.
+    fn left_behind(src: &str) -> i64 {
+        let cfg = Config::parse(json!({"script": src, "on_error": "keep"})).unwrap();
+        let mut runner = Runner::new(&cfg).unwrap();
+        let mut run = |times| {
+            for _ in 0..times {
+                // The scripts that fail must leave nothing either.
+                let _ = runner.run(&mut tags());
+            }
+            meter::heap()
+        };
+        let before = run(3);
+        run(200) - before
+    }
+
+    #[test]
+    fn captured_variables_are_freed() {
+        // Ways a function can return the cell of a captured variable, not its value.
+        let cells = [
+            "x",
+            "switch 1 { 1 => x, _ => 2 }",
+            "loop { break x; }",
+            "{ [1].for_each(|| x); while true { break x; } }",
+            "[1].reduce(|a, i| switch 1 { 1 => x, _ => 2 }, 0)",
+            "[1].find_map(|t| switch 1 { 1 => x, _ => 2 })",
+            "cell(x)",
+        ];
+        // Ways to store it.
+        let stores = [
+            "y = [CELL];",
+            "y = #{k: CELL};",
+            "y.push(CELL);",
+            "y += CELL;",
+            "y = [0]; y[0] = CELL;",
+            "y = #{}; y.k = CELL;",
+            "y = [1].map(|t| CELL);",
+            "y = #{a: 1}.map(|k, v| CELL);",
+            "y = [1].zip([1], |a, b| CELL);",
+            "y = [1].reduce(|a, i| a, CELL);",
+            "try { throw CELL; } catch (e) { y = [e]; }",
+            "let o = [[1]]; o.for_each(|| { this.push(CELL); }); y = o;",
+            "let o = [1]; o.for_each(|| { this = CELL; }); y = o;",
+        ];
+        let mut scripts = vec![
+            r#"let bad = "b"; doc.fields.tags.filter(|t| t != bad);"#.to_string(),
+            "let sum = 0; doc.fields.tags.for_each(|| sum += 1); doc.fields.n = sum;".into(),
+            "let s = doc; [1].for_each(|| s.fields.tags.push(s.id)); doc.fields.s = s.fields;"
+                .into(),
+            "let x = []; x.for_each(|| x.push(x)); x.push(1); x.for_each(|| x.push(x));".into(),
+        ];
+        for cell in cells {
+            for store in stores {
+                let store = store.replace("CELL", cell);
+                scripts.push(format!(
+                    "let x = [1]; let y = []; [1].for_each(|| [x, y]); {store} x = y; x = [y]; \
+                     fn cell(a) {{ [1].for_each(|| a); switch 1 {{ 1 => a, _ => 2 }} }}"
+                ));
+            }
+        }
+        std::thread::Builder::new()
+            .stack_size(SCRIPT_STACK)
+            .spawn(move || {
+                for src in scripts {
+                    assert_eq!(left_behind(&src), 0, "{src}");
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn errors_do_not_print_values() {
+        for src in [
+            "doc.fields = [doc.content];",
+            "doc.fields = doc.content;",
+            "throw doc;",
+            "throw [doc.content];",
+            "fn f(d) { throw #{a: d.content}; } f(doc);",
+            "doc[doc.fields.tags]; doc.fields.tags[doc.content];",
+        ] {
+            let mut d = tags();
+            d.content = "s3cret".into();
+            let err = try_run(vec![d], script(src)).await.unwrap_err();
+            assert!(!format!("{err:?}").contains("s3cret"), "{src}: {err:?}");
+        }
+        // What the script says itself stays, up to a point.
+        let err = try_run(vec![tags()], script(r#"throw "no price";"#))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("no price"), "{err:?}");
+        let err = try_run(
+            vec![tags()],
+            script(r#"let s = "é"; s.pad(100000, 'é'); throw s;"#),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().len() < 1_200, "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn a_value_written_where_a_string_goes_becomes_its_json() {
+        let out = run(
+            vec![tags()],
+            script(
+                "let v = [\"a\\\"\\u0001\", 1.5, #{b: ()}]; \
+                 doc.id = v; doc.title = v; doc.content = v;",
+            ),
+        )
+        .await;
+        let text = json!(["a\"\u{1}", 1.5, {"b": null}]).to_string();
+        assert_eq!(out[0].content, text);
+        assert_eq!(out[0].title.as_deref(), Some(text.as_str()));
+        assert_eq!(out[0].id, sanitize_id(&text));
+        // An id is cut the same whatever its length.
+        let out = run(
+            vec![tags()],
+            script(r#"let s = "é"; s.pad(5000, 'a'); doc.id = [s];"#),
+        )
+        .await;
+        assert_eq!(out[0].id, format!("___{}", "a".repeat(508)));
     }
 }

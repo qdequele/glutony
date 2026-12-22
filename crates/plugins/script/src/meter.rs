@@ -13,13 +13,14 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::panic::AssertUnwindSafe;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use meili_ingest_plugin_sdk::{DecodeLimits, MemoryLease, PluginError};
 
 use crate::NAME;
+use crate::clock::Clock;
 
 const MIB: i64 = 1024 * 1024;
 
@@ -37,6 +38,10 @@ const LEASE_AHEAD: i64 = MIB;
 
 /// The lease grows by at least this much at a time, so it is not touched per operation.
 const LEASE_STEP: i64 = 4 * MIB;
+
+/// Operations between two looks at the clock. One operation can take as long as going
+/// through the whole document, a few milliseconds per MB.
+const CLOCK_EVERY: u32 = 16;
 
 thread_local! {
     /// Bytes this thread allocated minus bytes it freed. Negative on a thread that frees
@@ -89,7 +94,7 @@ unsafe impl GlobalAlloc for Metered {
 }
 
 /// Bytes the current thread holds, up to a constant.
-fn heap() -> i64 {
+pub(crate) fn heap() -> i64 {
     HEAP.with(Cell::get)
 }
 
@@ -108,6 +113,8 @@ pub(crate) enum Stop {
 /// Measures one step. Built and used on the thread that runs its scripts.
 #[derive(Debug)]
 pub(crate) struct Meter {
+    /// When the running script must stop.
+    pub(crate) clock: Clock,
     memory: MemoryLease,
     /// Most memory the documents of the step may gain.
     max_growth: i64,
@@ -122,6 +129,8 @@ pub(crate) struct Meter {
     /// Growth kept by finished documents. Leased twice: once serialized, the output of
     /// the step takes as much again.
     kept: AtomicI64,
+    /// Operations left before the clock is read again.
+    unclocked: AtomicU32,
     /// Whether `stop` is set, readable on every operation.
     stopped: AtomicBool,
     stop: Mutex<Option<Stop>>,
@@ -129,8 +138,9 @@ pub(crate) struct Meter {
 
 impl Meter {
     /// Start measuring a step on this thread.
-    pub(crate) fn new(limits: DecodeLimits, memory: MemoryLease) -> Self {
+    pub(crate) fn new(clock: Clock, limits: DecodeLimits, memory: MemoryLease) -> Self {
         Self {
+            clock,
             memory,
             max_growth: i64::try_from(limits.max_decoded_bytes).unwrap_or(i64::MAX),
             start: heap(),
@@ -138,6 +148,7 @@ impl Meter {
             allowance: AtomicI64::new(i64::MAX),
             leased: AtomicI64::new(0),
             kept: AtomicI64::new(0),
+            unclocked: AtomicU32::new(0),
             stopped: AtomicBool::new(false),
             stop: Mutex::new(None),
         }
@@ -168,6 +179,17 @@ impl Meter {
         }
     }
 
+    /// Leave the running script if it is out of time, from inside a native function that
+    /// takes long.
+    pub(crate) fn check_clock(&self) {
+        if self.clock.is_over() {
+            self.stop(Stop::Document(
+                "Script terminated: it ran out of time".into(),
+            ));
+            self.abort();
+        }
+    }
+
     /// Stop the document for taking more than it may.
     pub(crate) fn stop_document(&self) {
         let mib = self.allowance.load(Ordering::Relaxed) / MIB;
@@ -194,7 +216,7 @@ impl Meter {
         self.cover(heap(), size.saturating_mul(3)).map(|_| ())
     }
 
-    /// Lease room for a result of about `size` bytes, before it is converted. Strings are
+    /// Lease room for a result of about `size` bytes, before it is built. Strings are
     /// shared while the script runs and copied out here, so the heap says nothing of it.
     pub(crate) fn check_result(&self, size: u64) -> Result<(), Stop> {
         let size = i64::try_from(size).unwrap_or(i64::MAX);
@@ -205,6 +227,11 @@ impl Meter {
                 .unwrap_or_else(|| Stop::Document("the result is too large".into())));
         }
         self.cover(heap(), size).map(|_| ()).map_err(Stop::Step)
+    }
+
+    /// Most memory the current document may take, in bytes.
+    pub(crate) fn allowance(&self) -> u64 {
+        self.allowance.load(Ordering::Relaxed).unsigned_abs()
     }
 
     /// Whether the document may still take `more` bytes.
@@ -228,9 +255,9 @@ impl Meter {
         self.cover(heap(), 0).map(|_| ())
     }
 
-    /// Check the memory after an operation. `false` stops the script. Returns through
-    /// `waited` the time spent waiting for other steps, which is not the script's.
-    pub(crate) fn tick(&self, waited: impl FnOnce(Duration)) -> bool {
+    /// Check the memory after an operation, and the time after a few. `false` stops the
+    /// script. The time spent waiting for other steps is not the script's.
+    pub(crate) fn tick(&self) -> bool {
         if self.stopped.load(Ordering::Relaxed) {
             return false;
         }
@@ -240,16 +267,20 @@ impl Meter {
             return false;
         }
         match self.cover(heap, 0) {
-            Ok(None) => true,
-            Ok(Some(time)) => {
-                waited(time);
-                true
-            }
+            Ok(None) => {}
+            Ok(Some(waited)) => self.clock.pause(waited),
             Err(e) => {
                 self.stop(Stop::Step(e));
-                false
+                return false;
             }
         }
+        let left = self.unclocked.load(Ordering::Relaxed);
+        if left > 0 {
+            self.unclocked.store(left - 1, Ordering::Relaxed);
+            return true;
+        }
+        self.unclocked.store(CLOCK_EVERY - 1, Ordering::Relaxed);
+        !self.clock.is_over()
     }
 
     /// Grow the lease to `heap` plus `more`, if it does not cover that yet. Returns how

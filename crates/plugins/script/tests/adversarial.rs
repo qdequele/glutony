@@ -5,13 +5,13 @@
 
 use std::io::Read;
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use meili_ingest_plugin_script::DocumentScriptPlugin;
-use meili_ingest_plugin_sdk::DecodeLimits;
 use meili_ingest_plugin_sdk::prelude::*;
+use meili_ingest_plugin_sdk::{DecodeLimits, MemoryPool};
 use serde_json::json;
 
 const CASE: &str = "DOCUMENT_SCRIPT_ADVERSARIAL_CASE";
@@ -19,8 +19,15 @@ const CASE: &str = "DOCUMENT_SCRIPT_ADVERSARIAL_CASE";
 const TIMEOUT: &str = "DOCUMENT_SCRIPT_ADVERSARIAL_TIMEOUT_MS";
 const KILL_AT: u64 = 1024 * 1024 * 1024;
 const MAX_RSS: u64 = 400 * 1024 * 1024;
+/// Memory of a child that has nothing to do: the test binary, its runtime, a thread.
+const IDLE_RSS: u64 = 60 * 1024 * 1024;
+/// How long a script stopped by its time budget may go on, its process included.
+const OVERRUN: Duration = Duration::from_millis(1_500);
 /// A child still running then has escaped its time budget.
 const HUNG_AFTER: Duration = Duration::from_secs(90);
+
+/// A 512 KiB string in `c` whose every byte takes six as JSON.
+const ESCAPED: &str = r#"let c = "\x01"; c.pad(500000, '\x01'); "#;
 
 /// A 512 KiB string in `s`.
 const BIG: &str = r#"let s = "x"; s.pad(500000, 'x'); "#;
@@ -28,13 +35,37 @@ const BIG: &str = r#"let s = "x"; s.pad(500000, 'x'); "#;
 struct Case {
     name: &'static str,
     script: String,
-    docs: Vec<Document>,
+    /// Built by the child only, so that its memory is the script's.
+    docs: Box<dyn Fn() -> Vec<Document> + Sync>,
     /// Part of the error. Empty: the script may also just run out of time.
     expect: &'static str,
+    /// Its `timeout_ms`, when it has to be stopped by it, and soon after.
+    timeout_ms: Option<u64>,
+    /// Steps running it at once, on one memory pool.
+    steps: usize,
+}
+
+impl Default for Case {
+    fn default() -> Self {
+        Self {
+            name: "",
+            script: String::new(),
+            docs: Box::new(|| doc("hello".into())),
+            expect: "",
+            timeout_ms: None,
+            steps: 1,
+        }
+    }
 }
 
 fn doc(content: String) -> Vec<Document> {
     vec![Document::with_id("a", content)]
+}
+
+/// Lines of ordinary JSON: a quote or a backslash every few characters.
+fn json_lines(bytes: usize) -> String {
+    let line = "{\"id\": 1, \"name\": \"a \\\"quoted\\\" name\"}\n";
+    line.repeat(bytes / line.len())
 }
 
 fn cases() -> Vec<Case> {
@@ -42,8 +73,25 @@ fn cases() -> Vec<Case> {
     let case = |name, script: String, expect| Case {
         name,
         script,
-        docs: doc("hello".into()),
         expect,
+        ..Case::default()
+    };
+    // Stopped by its time budget, on a document of its own.
+    let slow = |name, script: &str, content: fn() -> String| Case {
+        name,
+        script: script.into(),
+        docs: Box::new(move || doc(content())),
+        expect: "Script terminated",
+        timeout_ms: Some(1_000),
+        ..Case::default()
+    };
+    // 125 references to one string: 62 MB, within what a document may take, and six
+    // times that as JSON.
+    let escaped = |to: &str| {
+        format!(
+            "{ESCAPED} {to} = []; for i in 0..125 {{ {to}.push([]); }} \
+             for i in 0..125 {{ {to}[i].push(c); }}"
+        )
     };
     // 1,000 arrays of references to one string: 500 MB of text or more, though each array
     // is within the limits and the string is stored once.
@@ -67,7 +115,7 @@ fn cases() -> Vec<Case> {
         case(
             "captured_variable",
             format!("{BIG} let keep = []; loop {{ let t = s + \"x\"; keep.push(|| t.len); }}"),
-            "",
+            "reads the variable `t`",
         ),
         case(
             "curry",
@@ -85,7 +133,7 @@ fn cases() -> Vec<Case> {
             "fn f(x) { let s = \"x\"; s.pad(500000, 'x'); s } \
              let a = []; a.pad(9000, 1); a.map(|x| f(x));"
                 .into(),
-            MEMORY,
+            "",
         ),
         case(
             "nested_containers",
@@ -106,12 +154,13 @@ fn cases() -> Vec<Case> {
         Case {
             name: "deep_nesting_in_a_large_document",
             script: "let a = []; loop { let t = []; t.push(take(a)); a = take(t); }".into(),
-            docs: {
+            docs: Box::new(|| {
                 let mut d = Document::with_id("a", "x");
                 d.fields.insert("a".into(), json!(vec![0; 500_000]));
                 vec![d]
-            },
+            }),
             expect: "",
+            ..Case::default()
         },
         case(
             "deep_nesting",
@@ -161,39 +210,161 @@ fn cases() -> Vec<Case> {
         Case {
             name: "split_a_large_text",
             script: "let parts = doc.content.split(\"\");".into(),
-            docs: doc("a".repeat(20_000_000)),
+            docs: Box::new(|| doc("a".repeat(20_000_000))),
             expect: "too large",
+            ..Case::default()
         },
         Case {
             name: "characters_of_a_large_text",
             script: "let parts = doc.content.to_chars();".into(),
-            docs: doc("a".repeat(20_000_000)),
+            docs: Box::new(|| doc("a".repeat(20_000_000))),
             expect: "too large",
+            ..Case::default()
         },
         Case {
             name: "parse_a_large_json",
             script: "let v = parse_json(doc.content);".into(),
-            docs: doc({
+            docs: Box::new(|| doc({
                 // Within the caps one array at a time, 16 million values in all.
                 let row = format!("[{}0],", "0,".repeat(7_999));
                 format!("{{\"a\":[{}0]}}", row.repeat(2_000))
-            }),
+            })),
             expect: "too large",
+            ..Case::default()
         },
         Case {
             name: "growth_across_documents",
             script: format!("{BIG} doc.content = s + doc.id;"),
-            docs: (0..5_000)
+            docs: Box::new(|| (0..5_000)
                 .map(|i| Document::with_id(format!("d{i}"), "x"))
-                .collect(),
+                .collect()),
             expect: "PARSER_MAX_DECODED_MB",
+            ..Case::default()
         },
+        case(
+            "fields_replaced_by_text_that_escapes",
+            escaped("doc.fields"),
+            "must stay a map, got an array",
+        ),
+        case("id_that_escapes", escaped("doc.id"), "ok"),
+        case("title_that_escapes", escaped("doc.title"), MEMORY),
+        case("content_that_escapes", escaped("doc.content"), MEMORY),
+        case(
+            "content_map_that_escapes",
+            format!("doc.content = #{{}}; {}", escaped("doc.content.k")),
+            MEMORY,
+        ),
+        Case {
+            name: "content_of_a_large_document_that_escapes",
+            script: "let c = doc.content; doc.content = []; \
+                     for i in 0..8 { doc.content.push([]); } \
+                     for i in 0..8 { doc.content[i].push(c); }"
+                .into(),
+            docs: Box::new(|| doc("\u{1}".repeat(10_000_000))),
+            expect: MEMORY,
+            ..Case::default()
+        },
+        Case {
+            name: "steps_side_by_side",
+            script: escaped("doc.fields"),
+            expect: "must stay a map, got an array",
+            steps: 3,
+            ..Case::default()
+        },
+        Case {
+            name: "contents_side_by_side",
+            // 7 MB each, 42 MB as text.
+            script: format!(
+                "{ESCAPED} doc.content = []; for i in 0..14 {{ doc.content.push([]); }} \
+                 for i in 0..14 {{ doc.content[i].push(c); }}"
+            ),
+            expect: "ok",
+            steps: 3,
+            ..Case::default()
+        },
+        case(
+            "thrown_shared_strings",
+            format!("let t = 0; {} throw t;", escaped("t")),
+            "Runtime error",
+        ),
+        case(
+            "long_keys_all_the_way_down",
+            format!(
+                "{BIG} let m = 1; for i in 0..110 {{ let n = #{{}}; n[s + i] = take(m); m = take(n); }} \
+                 doc.fields = m;"
+            ),
+            "",
+        ),
+        Case {
+            name: "text_of_a_quoted_document",
+            script: "doc.content = [doc.content].to_string();".into(),
+            docs: Box::new(|| doc(json_lines(3_000_000))),
+            expect: "too large",
+            ..Case::default()
+        },
+        Case {
+            name: "interpolated_quoted_document",
+            script: "doc.content = `${#{raw: doc.content}}`;".into(),
+            docs: Box::new(|| doc(json_lines(3_000_000))),
+            expect: "too large",
+            ..Case::default()
+        },
+        Case {
+            name: "json_of_a_quoted_document",
+            script: "doc.content = #{raw: doc.content}.to_json();".into(),
+            docs: Box::new(|| doc(json_lines(3_000_000))),
+            expect: "too large",
+            ..Case::default()
+        },
+        Case {
+            name: "debug_text_of_a_large_document",
+            script: "let t = doc.content.to_debug();".into(),
+            docs: Box::new(|| doc("\u{1}".repeat(40_000_000))),
+            expect: "too large",
+            ..Case::default()
+        },
+        slow(
+            "text_in_a_loop",
+            "let c = [doc.content.sub_string(0, 1500000)]; loop { c.to_debug(); }",
+            || json_lines(3_000_000),
+        ),
+        slow(
+            "escaped_text_in_a_loop",
+            "let c = [doc.content.sub_string(0, 1000000)]; loop { c.to_debug(); }",
+            || "\u{1}".repeat(5_000_000),
+        ),
+        Case {
+            expect: "too large",
+            ..slow(
+            "refused_text_in_a_loop",
+            "let c = [doc.content]; loop { c.to_debug(); }",
+            || "\u{1}".repeat(5_000_000),
+        )
+        },
+        slow(
+            "replace_in_a_loop",
+            "let c = doc.content; loop { c.replace(\"a\", \"b\"); c.replace(\"b\", \"a\"); }",
+            || "a".repeat(5_000_000),
+        ),
+        slow(
+            "case_in_a_loop",
+            "let c = doc.content; loop { c.make_upper(); c.make_lower(); }",
+            || "é".repeat(2_500_000),
+        ),
+        slow(
+            "comparing_shared_strings",
+            // Two arrays of 3,000 times 5 MB: one operation, 15 GB to compare.
+            "let s = doc.content; let t = s + \"\"; doc.fields.a = []; doc.fields.b = []; \
+             for i in 0..3000 { doc.fields.a.push([]); doc.fields.b.push([]); } \
+             for i in 0..3000 { doc.fields.a[i].push(s); doc.fields.b[i].push(t); } loop { doc.fields.a == doc.fields.b; }",
+            || "a".repeat(5_000_000),
+        ),
     ]
 }
 
 /// Runs the case named by the environment and prints how it ended. Does nothing in an
 /// ordinary run of the suite.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn child() {
     let Ok(name) = std::env::var(CASE) else {
         return;
@@ -202,24 +373,46 @@ async fn child() {
         .into_iter()
         .find(|c| c.name == name)
         .expect("a known case");
-    let timeout_ms: u64 = std::env::var(TIMEOUT)
-        .ok()
-        .and_then(|ms| ms.parse().ok())
-        .unwrap_or(4_000);
-    let result = DocumentScriptPlugin::new()
-        .with_limits(DecodeLimits {
-            max_decoded_bytes: 48 * 1024 * 1024,
-            ..Default::default()
+    let timeout_ms: u64 = case.timeout_ms.unwrap_or_else(|| {
+        std::env::var(TIMEOUT)
+            .ok()
+            .and_then(|ms| ms.parse().ok())
+            .unwrap_or(4_000)
+    });
+    let pool = MemoryPool::new(1024 * 1024 * 1024);
+    let steps: Vec<_> = (0..case.steps)
+        .map(|_| {
+            let ctx = ActivityContext::noop().with_memory(pool.lease(Arc::default()));
+            let docs = PluginInput::Documents((case.docs)());
+            let config = json!({
+                "script": case.script, "max_ops": 100_000_000, "timeout_ms": timeout_ms
+            });
+            tokio::spawn(async move {
+                DocumentScriptPlugin::new()
+                    .with_limits(DecodeLimits {
+                        max_decoded_bytes: 48 * 1024 * 1024,
+                        ..Default::default()
+                    })
+                    .execute(&ctx, docs, config)
+                    .await
+            })
         })
-        .execute(
-            &ActivityContext::noop(),
-            PluginInput::Documents(case.docs),
-            json!({"script": case.script, "max_ops": 100_000_000, "timeout_ms": timeout_ms}),
-        )
-        .await;
-    match result {
-        Ok(_) => println!("RESULT: ok"),
-        Err(e) => println!("RESULT: {}", e.to_string().replace('\n', " ")),
+        .collect();
+    let mut leased = 0;
+    while !steps.iter().all(|s| s.is_finished()) {
+        leased = leased.max(pool.used());
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    println!("LEASED: {leased}");
+    for step in steps {
+        match step.await.expect("step") {
+            Ok(_) => println!("RESULT: ok"),
+            Err(e) => {
+                let e = e.to_string();
+                assert!(e.len() < 2_000, "an error of {} bytes", e.len());
+                println!("RESULT: {}", e.replace('\n', " "));
+            }
+        }
     }
 }
 
@@ -236,8 +429,9 @@ fn rss(pid: u32) -> u64 {
     kib * 1024
 }
 
-/// Run one case, returning its output and the most memory it was seen to hold.
-fn run(name: &str) -> (String, u64) {
+/// Run one case, returning its output, the most memory it was seen to hold and the most
+/// it had leased.
+fn run(name: &str) -> (String, u64, u64) {
     let exe = std::env::current_exe().expect("test binary");
     let mut child = Command::new(exe)
         .args(["--exact", "child", "--nocapture"])
@@ -270,13 +464,18 @@ fn run(name: &str) -> (String, u64) {
     if killed {
         out.push_str("RESULT: killed for its memory or its time");
     }
+    let leased = out
+        .split("LEASED: ")
+        .nth(1)
+        .and_then(|r| r.lines().next()?.parse().ok())
+        .unwrap_or(0);
     let result = out
         .split("RESULT: ")
         .nth(1)
         .and_then(|r| r.lines().next())
         .unwrap_or("crashed")
         .to_string();
-    (result, peak)
+    (result, peak, leased)
 }
 
 #[test]
@@ -291,15 +490,28 @@ fn hostile_scripts_stay_within_the_memory_of_a_step() {
             scope.spawn(|| {
                 while let Some(case) = cases.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let started = Instant::now();
-                    let (result, peak) = run(case.name);
+                    let (result, peak, leased) = run(case.name);
+                    let elapsed = started.elapsed();
+                    let late = case
+                        .timeout_ms
+                        .is_some_and(|ms| elapsed > Duration::from_millis(ms) + OVERRUN);
+                    let max_rss = match case.steps {
+                        1 => MAX_RSS,
+                        _ => IDLE_RSS + leased,
+                    };
                     let line = format!(
-                        "{}: {} MiB, {:.1}s: {result:.200}",
+                        "{}: {} MiB ({} leased), {:.1}s: {result:.200}",
                         case.name,
                         peak / (1024 * 1024),
-                        started.elapsed().as_secs_f32()
+                        leased / (1024 * 1024),
+                        elapsed.as_secs_f32()
                     );
                     println!("{line}");
-                    if peak > MAX_RSS || result == "crashed" || !result.contains(case.expect) {
+                    if peak > max_rss
+                        || late
+                        || result == "crashed"
+                        || !result.contains(case.expect)
+                    {
                         failures.lock().expect("failures").push(line);
                     }
                 }

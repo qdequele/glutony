@@ -6,10 +6,12 @@
 //! replacements compute the size of the result first and refuse what rhai would have
 //! refused afterwards, with the same error, so no script that worked stops working.
 
+use std::fmt::{self, Write};
 use std::sync::Arc;
 
 use rhai::{
-    Array, Dynamic, Engine, EvalAltResult, INT, ImmutableString, Map, NativeCallContext, Position,
+    Array, Dynamic, Engine, EvalAltResult, FnPtr, INT, ImmutableString, Map, NativeCallContext,
+    Position,
 };
 use serde::de::IgnoredAny;
 
@@ -39,6 +41,7 @@ pub(crate) fn install(engine: &mut Engine, meter: &Arc<Meter>) {
     split(engine);
     engine.register_fn("parse_json", parse_json);
     text(engine, meter);
+    map(engine);
 }
 
 fn no_sleep() -> Result<()> {
@@ -187,67 +190,301 @@ fn parse_json(ctx: NativeCallContext, json: ImmutableString) -> Result<Dynamic> 
     engine.parse_json(&json, true).map(Dynamic::from)
 }
 
-/// Turning a container into text copies its strings, which a script can share between
-/// thousands of elements at no cost.
+/// The functions that turn a value into text. A script can share one string between
+/// thousands of elements at no cost, and a character can take several times its size once
+/// escaped, so the text is measured before any of it is built.
 fn text(engine: &mut Engine, meter: &Arc<Meter>) {
-    /// The text `build` makes of a value whose size is `size`.
-    ///
-    /// Rhai's string functions and interpolation answer an error by building the text
-    /// anyway, so a refusal unwinds out of the script instead ([`Meter::abort`]).
-    fn bounded(
-        ctx: &NativeCallContext,
-        meter: &Meter,
-        size: Size,
-        build: impl FnOnce() -> String,
-    ) -> ImmutableString {
-        if size.strings > ctx.engine().max_string_size() {
-            meter.stop(Stop::Document(
-                "Length of string too large: the text of an array or a map".into(),
-            ));
-            meter.abort();
-        }
-        if !meter.has_room_for(size.bytes()) {
-            meter.stop_document();
-            meter.abort();
-        }
-        build().into()
-    }
-    /// The text of an element, as rhai prints it inside a container.
-    fn element(ctx: &NativeCallContext, value: &mut Dynamic) -> String {
-        match ctx.call_native_fn_raw("to_debug", true, &mut [value]) {
-            Ok(text) => text.to_string(),
-            // Only when the script is being stopped; the size was checked.
-            Err(_) => String::new(),
-        }
-    }
-    fn array(ctx: &NativeCallContext, value: &mut Array) -> String {
-        let parts: Vec<_> = value.iter_mut().map(|v| element(ctx, v)).collect();
-        format!("[{}]", parts.join(", "))
-    }
-    fn map(ctx: &NativeCallContext, value: &mut Map) -> String {
-        let parts: Vec<_> = value
-            .iter_mut()
-            .map(|(k, v)| format!("{k:?}: {}", element(ctx, v)))
-            .collect();
-        format!("#{{{}}}", parts.join(", "))
-    }
     for name in ["print", "to_string", "debug", "to_debug"] {
         let watch = Arc::clone(meter);
         engine.register_fn(name, move |ctx: NativeCallContext, value: &mut Array| {
-            bounded(&ctx, &watch, Size::of_array(value), || array(&ctx, value))
+            build(&ctx, &watch, |out| write_array(out, value))
         });
         let watch = Arc::clone(meter);
         engine.register_fn(name, move |ctx: NativeCallContext, value: &mut Map| {
-            bounded(&ctx, &watch, Size::of_map(value), || map(&ctx, value))
+            build(&ctx, &watch, |out| write_map(out, value))
         });
     }
-
-    let meter = Arc::clone(meter);
+    for name in ["debug", "to_debug"] {
+        let watch = Arc::clone(meter);
+        engine.register_fn(name, move |ctx: NativeCallContext, s: ImmutableString| {
+            build(&ctx, &watch, |out| write!(out, "{:?}", s.as_str()))
+        });
+    }
+    let watch = Arc::clone(meter);
     engine.register_fn("to_json", move |ctx: NativeCallContext, map: &mut Map| {
-        bounded(&ctx, &meter, Size::of_map(map), || {
-            rhai::format_map_as_json(map)
-        })
+        build(&ctx, &watch, |out| write_json_map(out, map))
     });
+}
+
+/// Bytes of text between two looks at the clock.
+const CLOCK_EVERY_BYTES: usize = 64 * 1024;
+
+/// A text being measured, then built.
+struct Text<'a> {
+    ctx: &'a NativeCallContext<'a>,
+    meter: &'a Meter,
+    /// The text so far. `None`: only measure it.
+    built: Option<String>,
+    len: usize,
+    /// Longest it may be.
+    max: usize,
+    /// Length at which the clock is read next.
+    clock_at: usize,
+}
+
+impl fmt::Write for Text<'_> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        self.len = self.len.saturating_add(s.len());
+        if self.len > self.max {
+            return Err(fmt::Error);
+        }
+        if self.len >= self.clock_at {
+            self.clock_at = self.len + CLOCK_EVERY_BYTES;
+            self.meter.check_clock();
+        }
+        if let Some(built) = &mut self.built {
+            built.push_str(s);
+        }
+        Ok(())
+    }
+}
+
+/// The text `write` writes, if it is not longer than a string may be.
+///
+/// Rhai's string functions and interpolation answer an error by building the text
+/// anyway, so a refusal leaves the script instead ([`Meter::abort`]).
+fn build(
+    ctx: &NativeCallContext,
+    meter: &Meter,
+    mut write: impl FnMut(&mut Text) -> fmt::Result,
+) -> ImmutableString {
+    let mut out = Text {
+        ctx,
+        meter,
+        built: None,
+        len: 0,
+        max: ctx.engine().max_string_size(),
+        clock_at: CLOCK_EVERY_BYTES,
+    };
+    let mut fits = write(&mut out).is_ok();
+    if fits {
+        if !meter.has_room_for(out.len) {
+            meter.stop_document();
+            meter.abort();
+        }
+        out.built = Some(String::with_capacity(out.len));
+        (out.len, out.clock_at) = (0, CLOCK_EVERY_BYTES);
+        fits = write(&mut out).is_ok();
+    }
+    if !fits {
+        meter.stop(Stop::Document(
+            "Length of string too large: the text of a value".into(),
+        ));
+        meter.abort();
+    }
+    out.built.unwrap_or_default().into()
+}
+
+/// The text of an element, as rhai prints it inside a container.
+fn write_element(out: &mut Text, value: &mut Dynamic) -> fmt::Result {
+    if let Ok(s) = value.as_immutable_string_ref() {
+        return write!(out, "{:?}", s.as_str());
+    }
+    if let Some(mut array) = value.write_lock::<Array>() {
+        return write_array(out, &mut array);
+    }
+    if let Some(mut map) = value.write_lock::<Map>() {
+        return write_map(out, &mut map);
+    }
+    if out.built.is_none() {
+        // A number, a boolean: at least one character, and never many.
+        return out.write_str("0");
+    }
+    match out.ctx.call_native_fn_raw("to_debug", true, &mut [value]) {
+        Ok(text) => write!(out, "{text}"),
+        // The script is being stopped. An empty text would hide it.
+        Err(e) => {
+            out.meter.stop(Stop::Document(error_text(e)));
+            out.meter.abort()
+        }
+    }
+}
+
+fn write_array(out: &mut Text, array: &mut Array) -> fmt::Result {
+    out.write_str("[")?;
+    for (i, value) in array.iter_mut().enumerate() {
+        if i > 0 {
+            out.write_str(", ")?;
+        }
+        write_element(out, value)?;
+    }
+    out.write_str("]")
+}
+
+fn write_map(out: &mut Text, map: &mut Map) -> fmt::Result {
+    out.write_str("#{")?;
+    for (i, (key, value)) in map.iter_mut().enumerate() {
+        if i > 0 {
+            out.write_str(", ")?;
+        }
+        write!(out, "{key:?}: ")?;
+        write_element(out, value)?;
+    }
+    out.write_str("}")
+}
+
+/// What [`rhai::format_map_as_json`] writes, which copies the text of every nested map
+/// once per level.
+fn write_json_map(out: &mut Text, map: &Map) -> fmt::Result {
+    out.write_str("{")?;
+    for (i, (key, value)) in map.iter().enumerate() {
+        if i > 0 {
+            out.write_str(",")?;
+        }
+        write!(out, "{key:?}:")?;
+        write_json(out, value)?;
+    }
+    out.write_str("}")
+}
+
+fn write_json(out: &mut Text, value: &Dynamic) -> fmt::Result {
+    fn list<T>(
+        out: &mut Text,
+        items: impl IntoIterator<Item = T>,
+        item: impl Fn(&mut Text, T) -> fmt::Result,
+    ) -> fmt::Result {
+        out.write_str("[")?;
+        for (i, value) in items.into_iter().enumerate() {
+            if i > 0 {
+                out.write_str(",")?;
+            }
+            item(out, value)?;
+        }
+        out.write_str("]")
+    }
+    if value.is_unit() {
+        out.write_str("null")
+    } else if let Ok(map) = value.as_map_ref() {
+        write_json_map(out, &map)
+    } else if let Ok(array) = value.as_array_ref() {
+        list(out, array.iter(), write_json)
+    } else if let Ok(blob) = value.as_blob_ref() {
+        list(out, blob.iter(), |out, byte| write!(out, "{byte}"))
+    } else if let Some(f) = value.read_lock::<FnPtr>() {
+        write!(out, "{:?}", f.fn_name())
+    } else {
+        write!(out, "{value:?}")
+    }
+}
+
+/// `map` and `zip` store what the script's function returns, which can be the cell a
+/// captured variable lives in rather than its value ([`crate::captures`]).
+fn map(engine: &mut Engine) {
+    fn value(returned: Dynamic) -> Result<Dynamic> {
+        let value = returned.flatten();
+        if value.is_shared() {
+            return Err("the function returns a variable that is being changed".into());
+        }
+        Ok(value)
+    }
+    fn index(i: usize) -> [Dynamic; 1] {
+        [INT::try_from(i).unwrap_or(INT::MAX).into()]
+    }
+    engine.register_fn(
+        "map",
+        |ctx: NativeCallContext, array: &mut Array, f: FnPtr| -> Result<Array> {
+            let items = array.iter_mut().enumerate();
+            items
+                .map(|(i, v)| {
+                    value(f.call_raw_with_extra_args(
+                        "map",
+                        &ctx,
+                        Some(v),
+                        [],
+                        index(i),
+                        Some(0),
+                    )?)
+                })
+                .collect()
+        },
+    );
+    engine.register_fn(
+        "map",
+        |ctx: NativeCallContext, map: &mut Map, f: FnPtr| -> Result<Map> {
+            map.iter_mut()
+                .map(|(k, v)| {
+                    let key = [k.into()];
+                    let new = f.call_raw_with_extra_args("map", &ctx, Some(v), key, [], Some(1))?;
+                    Ok((k.clone(), value(new)?))
+                })
+                .collect()
+        },
+    );
+    engine.register_fn(
+        "zip",
+        |ctx: NativeCallContext, left: &mut Array, right: Array, f: FnPtr| -> Result<Array> {
+            let pairs = left.iter().zip(right).enumerate();
+            pairs
+                .map(|(i, (x, y))| {
+                    let pair = [x.clone(), y];
+                    value(f.call_raw_with_extra_args("zip", &ctx, None, pair, index(i), None)?)
+                })
+                .collect()
+        },
+    );
+}
+
+/// Longest error of a script passed on.
+const MAX_ERROR: usize = 1_000;
+
+/// The text of a script's error, without the values it carries: what the script throws
+/// as a string is its own message, the rest comes from the document.
+pub(crate) fn error_text(mut error: Box<EvalAltResult>) -> String {
+    let mut inner = &mut *error;
+    loop {
+        match inner {
+            EvalAltResult::ErrorInFunctionCall(.., cause, _) => inner = &mut **cause,
+            EvalAltResult::ErrorRuntime(value, _) if !value.is_string() && !value.is_unit() => {
+                *value = format!("the script threw a value of type {}", value.type_name()).into();
+                break;
+            }
+            EvalAltResult::ErrorIndexNotFound(value, _) => {
+                *value = format!("a value of type {}", value.type_name()).into();
+                break;
+            }
+            _ => break,
+        }
+    }
+    prefix(MAX_ERROR, |out| write!(out, "{error}"))
+}
+
+/// The first `max` bytes of what `write` writes. The rest is never built.
+pub(crate) fn prefix(max: usize, write: impl FnOnce(&mut Prefix) -> fmt::Result) -> String {
+    let mut out = Prefix {
+        text: String::new(),
+        max,
+    };
+    // It only fails to end a text that is too long.
+    let _ = write(&mut out);
+    out.text
+}
+
+pub(crate) struct Prefix {
+    text: String,
+    max: usize,
+}
+
+impl fmt::Write for Prefix {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let left = self.max - self.text.len();
+        if s.len() <= left {
+            self.text.push_str(s);
+            return Ok(());
+        }
+        self.text.push_str(&s[..s.floor_char_boundary(left)]);
+        self.max = self.text.len();
+        Err(fmt::Error)
+    }
 }
 
 /// What a value holds once nothing in it is shared.
@@ -263,12 +500,6 @@ impl Size {
     pub(crate) fn of_map(map: &Map) -> Self {
         let mut size = Self::default();
         size.add_map(map);
-        size
-    }
-
-    fn of_array(array: &Array) -> Self {
-        let mut size = Self::default();
-        array.iter().for_each(|v| size.add(v));
         size
     }
 

@@ -3369,6 +3369,8 @@ dependencies = [
  "axum",
  "bytes",
  "chrono",
+ "encoding_rs",
+ "futures",
  "http-body-util",
  "jsonschema",
  "meili-ingest-blob",
@@ -3452,6 +3454,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
