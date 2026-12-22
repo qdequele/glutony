@@ -92,8 +92,7 @@ fn extract_text(
     limits: DecodeLimits,
     budget: DecodeBudget,
 ) -> Result<(Vec<String>, u64, DecodeBudget), PluginError> {
-    let memory = ctx.memory().clone();
-    let (document, budget) = load::load(data, limits, budget, &memory)?;
+    let (document, budget) = load::load(data, limits, budget, ctx.memory())?;
     let budget = RefCell::new(budget);
     let apart = cfg.per_page || cfg.max_pages.is_some();
     let ids = document
@@ -114,7 +113,7 @@ fn extract_text(
                 ctx.heartbeat(format!("page {number}"));
             }
             budget.borrow_mut().add_rows(1)?;
-            let builder = PageBuilder::new(&document, &budget, limits, &memory);
+            let builder = PageBuilder::new(&document, &budget, limits, ctx);
             if apart {
                 let mut text = Text::new(&budget);
                 let rendered = {

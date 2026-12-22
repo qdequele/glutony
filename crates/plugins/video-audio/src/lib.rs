@@ -132,6 +132,10 @@ const MAX_FRAMES_HINT: u64 = 65_536;
 /// of them, under 2 MiB in all; a few KB of header can declare 256 of 16 MiB.
 const MAX_VORBIS_CODEBOOK_BYTES: u64 = 32 * 1024 * 1024;
 
+/// Most codec private data a track may carry. A Vorbis setup header, the largest of them,
+/// takes some 4 KiB.
+const MAX_CODEC_DATA_BYTES: usize = 1024 * 1024;
+
 /// Memory a Vorbis codebook entry takes next to its vector: lookup table and builder.
 const VORBIS_ENTRY_BYTES: u64 = 64;
 
@@ -440,7 +444,7 @@ fn extract(
         }
     };
 
-    check_codec_params(&mut audio_params)?;
+    check_codec_params(&mut audio_params, cancelled)?;
 
     let mut decoder = symphonia::default::get_codecs()
         .make_audio_decoder(&audio_params, &AudioDecoderOptions::default())
@@ -616,7 +620,10 @@ fn check_packet(len: usize) -> Result<(), PluginError> {
 }
 
 /// Check the container's claims about the track before a decoder allocates from them.
-fn check_codec_params(params: &mut AudioCodecParameters) -> Result<(), PluginError> {
+fn check_codec_params(
+    params: &mut AudioCodecParameters,
+    cancelled: &AtomicBool,
+) -> Result<(), PluginError> {
     // The rate is only checked on the first packet: an MP4 entry cannot hold one above
     // 65,535 Hz, so its codec carries the real one.
     if let Some(channels) = &params.channels {
@@ -625,10 +632,17 @@ fn check_codec_params(params: &mut AudioCodecParameters) -> Result<(), PluginErr
     params.max_frames_per_packet = params
         .max_frames_per_packet
         .map(|frames| frames.min(MAX_FRAMES_HINT));
-    if params.codec == CODEC_ID_VORBIS
-        && let Some(headers) = &params.extra_data
-    {
-        check_vorbis_codebooks(headers)?;
+    if let Some(data) = &params.extra_data {
+        if data.len() > MAX_CODEC_DATA_BYTES {
+            return Err(PluginError::non_retryable(format!(
+                "the audio track declares {} bytes of codec data; {NAME} reads at most \
+                 {MAX_CODEC_DATA_BYTES}. Check that the file is not corrupt, or re-encode it",
+                data.len()
+            )));
+        }
+        if params.codec == CODEC_ID_VORBIS {
+            check_vorbis_codebooks(data, cancelled)?;
+        }
     }
     Ok(())
 }
@@ -638,9 +652,11 @@ fn check_codec_params(params: &mut AudioCodecParameters) -> Result<(), PluginErr
 /// The decoder caps one codebook at 16 MiB but not their sum, and a codebook costs a
 /// few bytes to declare. The setup header follows the identification header, with or
 /// without lacing around them, so it is looked up by its signature; every match is
-/// measured, since only the decoder knows which one it reads.
-fn check_vorbis_codebooks(headers: &[u8]) -> Result<(), PluginError> {
+/// measured, since only the decoder knows which one it reads. All of them share one
+/// limit, which bounds the time this takes as well: an encoder writes the signature once.
+fn check_vorbis_codebooks(headers: &[u8], cancelled: &AtomicBool) -> Result<(), PluginError> {
     const SETUP: &[u8] = b"\x05vorbis";
+    let mut total = 0u64;
     for at in 0..headers.len().saturating_sub(SETUP.len()) {
         if !headers[at..].starts_with(SETUP) {
             continue;
@@ -649,8 +665,10 @@ fn check_vorbis_codebooks(headers: &[u8]) -> Result<(), PluginError> {
         // A header that ends early or breaks the format fails the same way in the
         // decoder, having allocated no more than what was counted here.
         let count = bits.read_bits_leq32(8).map_or(0, |n| n + 1);
-        let mut total = 0u64;
         for _ in 0..count {
+            if cancelled.load(Ordering::Relaxed) {
+                return Err(PluginError::Cancelled);
+            }
             let (bytes, complete) = vorbis_codebook_size(&mut bits);
             total += bytes;
             if total > MAX_VORBIS_CODEBOOK_BYTES {
@@ -1781,7 +1799,7 @@ mod tests {
         let declared = |channels| {
             let mut params = AudioCodecParameters::new();
             params.with_channels(symphonia::core::audio::Channels::Discrete(channels));
-            check_codec_params(&mut params)
+            check_codec_params(&mut params, &AtomicBool::new(false))
         };
         let err = declared(65_000).expect_err("65,000 channels");
         assert!(
@@ -1891,7 +1909,7 @@ mod tests {
     fn declared_codec_parameters_do_not_size_buffers() {
         let mut params = AudioCodecParameters::new();
         params.with_max_frames_per_packet(u64::from(u32::MAX));
-        check_codec_params(&mut params).expect("only a hint");
+        check_codec_params(&mut params, &AtomicBool::new(false)).expect("only a hint");
         assert_eq!(params.max_frames_per_packet, Some(MAX_FRAMES_HINT));
     }
 
@@ -1949,27 +1967,66 @@ mod tests {
         out
     }
 
+    fn vorbis_params(headers: Vec<u8>) -> AudioCodecParameters {
+        let mut params = AudioCodecParameters::new();
+        params
+            .for_codec(CODEC_ID_VORBIS)
+            .with_extra_data(headers.into_boxed_slice());
+        params
+    }
+
+    /// Each of these signatures starts a parse that reads 131,072 entries from what
+    /// follows: 28 seconds for a megabyte when every one had a limit of its own.
+    #[test]
+    fn repeated_vorbis_setup_signatures_share_one_limit() {
+        let unit = b"\x05vorbis\x00BCV\x01\x00\x00\x00\x02\x02";
+        let mut params = vorbis_params(unit.repeat(MAX_CODEC_DATA_BYTES / unit.len()));
+        let started = std::time::Instant::now();
+        let err = check_codec_params(&mut params, &AtomicBool::new(false))
+            .expect_err("thousands of codebooks");
+        assert!(
+            matches!(&err, PluginError::NonRetryable(m) if m.contains("codebooks")),
+            "{err:?}"
+        );
+        assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn oversized_codec_data_is_refused_and_cancellation_is_seen() {
+        let running = AtomicBool::new(false);
+        let mut params = AudioCodecParameters::new();
+        params.with_extra_data(vec![0; MAX_CODEC_DATA_BYTES].into_boxed_slice());
+        check_codec_params(&mut params, &running).expect("at the limit");
+        params.with_extra_data(vec![0; MAX_CODEC_DATA_BYTES + 1].into_boxed_slice());
+        let err = check_codec_params(&mut params, &running).expect_err("a giant header");
+        assert!(
+            matches!(&err, PluginError::NonRetryable(m) if m.contains("codec data")),
+            "{err:?}"
+        );
+        let err = check_codec_params(
+            &mut vorbis_params(vorbis_headers(2, 13, 8)),
+            &AtomicBool::new(true),
+        )
+        .expect_err("cancelled");
+        assert!(matches!(err, PluginError::Cancelled), "{err:?}");
+    }
+
     /// The decoder caps one codebook at 16 MiB but reads up to 256 of them, each
     /// costing some 30 bytes of header.
     #[test]
     fn a_vorbis_header_declaring_gigabytes_of_codebooks_is_refused() {
-        let params = |headers: Vec<u8>| {
-            let mut params = AudioCodecParameters::new();
-            params
-                .for_codec(CODEC_ID_VORBIS)
-                .with_extra_data(headers.into_boxed_slice());
-            params
-        };
+        let params = vorbis_params;
+        let check = |params: &mut _| check_codec_params(params, &AtomicBool::new(false));
         let hostile = vorbis_headers(256, 17, 32);
         assert!(hostile.len() < 16 * 1024, "{} bytes", hostile.len());
-        let err = check_codec_params(&mut params(hostile)).expect_err("4 GiB of codebooks");
+        let err = check(&mut params(hostile)).expect_err("4 GiB of codebooks");
         assert!(
             matches!(&err, PluginError::NonRetryable(m) if m.contains("codebooks")),
             "{err:?}"
         );
         // Every codebook is read, not only the first: the size adds up over them.
-        check_codec_params(&mut params(vorbis_headers(2, 13, 8))).expect("ordinary codebooks");
-        assert!(check_codec_params(&mut params(vorbis_headers(200, 13, 8))).is_err());
+        check(&mut params(vorbis_headers(2, 13, 8))).expect("ordinary codebooks");
+        assert!(check(&mut params(vorbis_headers(200, 13, 8))).is_err());
         // The decoder agrees on where codebooks end: it gets past them, to the missing
         // rest of the header.
         let mut ordinary = params(vorbis_headers(2, 13, 8));

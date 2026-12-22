@@ -332,6 +332,22 @@ fn many_references_to_one_object_are_counted() {
     assert!(message.contains("PARSER_MAX_DECODED_MB"), "{message}");
 }
 
+#[test]
+fn the_cross_reference_table_is_counted() {
+    let mut pdf = page(FONT, stream("", TEXT), &[]);
+    let first = pdf.windows(5).position(|w| w == b"\nxref").unwrap() + 1;
+    let start = pdf.len();
+    pdf.extend_from_slice(b"xref\n10 200000\n");
+    pdf.extend_from_slice(&b"0000000009 00000 f \n".repeat(200_000));
+    pdf.extend_from_slice(
+        format!("trailer\n<</Size 200010/Root 1 0 R/Prev {first}>>\nstartxref\n{start}\n%%EOF\n")
+            .as_bytes(),
+    );
+    let message = refused(&pdf, limits(8));
+    assert!(message.contains("PARSER_MAX_DECODED_MB"), "{message}");
+    assert_eq!(text(&pdf, limits(16)).unwrap(), "Hello");
+}
+
 /// A length kept in an object stream makes the loader expand that stream by itself.
 #[test]
 fn an_indirect_length_does_not_expand_object_streams_unbounded() {
@@ -472,4 +488,280 @@ fn type1_encodings_are_read_from_the_font_program() {
         &[(6, font.into()), (7, stream("", program))],
     );
     assert_eq!(text(&pdf, limits(8)).unwrap(), "Hi");
+}
+
+/// The decryption writes the length of what it decrypts, zero for a stream not read yet.
+#[test]
+fn an_indirect_length_in_an_object_stream_survives_decryption() {
+    use lopdf::encryption::crypt_filters::{Aes128CryptFilter, CryptFilter};
+    let id = Object::string_literal("0123456789abcdef");
+    let aes: std::sync::Arc<dyn CryptFilter> = std::sync::Arc::new(Aes128CryptFilter);
+    let permissions = Permissions::all();
+    let (owner_password, user_password) = ("owner", "");
+    for cipher in ["RC4 40", "RC4 128", "AES 128"] {
+        // AES adds an initialisation vector and pads.
+        let length = match cipher {
+            "AES 128" => 16 + (TEXT.len() / 16 + 1) * 16,
+            _ => TEXT.len(),
+        };
+        let mut document = ordinary();
+        // Not named an object stream yet: the writer would leave it out.
+        let entries = dictionary! { "Type" => "ObjLater", "N" => 1, "First" => 4 };
+        let members = format!("6 0 {length}").into_bytes();
+        document
+            .objects
+            .insert((7, 0), Object::Stream(Stream::new(entries, members)));
+        document.max_id = 7;
+        document.trailer.set("ID", vec![id.clone(), id.clone()]);
+        let version = match cipher {
+            "RC4 40" => EncryptionVersion::V1 {
+                document: &document,
+                owner_password,
+                user_password,
+                permissions,
+            },
+            "RC4 128" => EncryptionVersion::V2 {
+                document: &document,
+                owner_password,
+                user_password,
+                key_length: 128,
+                permissions,
+            },
+            _ => EncryptionVersion::V4 {
+                document: &document,
+                encrypt_metadata: true,
+                crypt_filters: [(b"StdCF".to_vec(), aes.clone())].into(),
+                stream_filter: b"StdCF".to_vec(),
+                string_filter: b"StdCF".to_vec(),
+                owner_password,
+                user_password,
+                permissions,
+            },
+        };
+        let state = EncryptionState::try_from(version).unwrap();
+        document.encrypt(&state).unwrap();
+        let Some(Object::Stream(content)) = document.objects.get_mut(&(4, 0)) else {
+            panic!("content stream");
+        };
+        assert_eq!(content.content.len(), length);
+        content.dict.set("Length", Object::Reference((6, 0)));
+        let mut pdf = Vec::new();
+        document.save_to(&mut pdf).unwrap();
+        let at = pdf.windows(8).position(|w| w == b"ObjLater").unwrap();
+        pdf[at..at + 8].copy_from_slice(b"ObjStm  ");
+        assert_eq!(text(&pdf, limits(8)).unwrap(), "Hello", "{cipher}");
+    }
+}
+
+/// Generators write one width per glyph past the 256 codes a simple font has.
+#[test]
+fn widths_past_the_codes_of_a_simple_font_are_not_counted() {
+    let font = |first: i32, count: i32| {
+        format!(
+            "<</Type/Font/Subtype/TrueType/BaseFont/A/FirstChar {first}/LastChar {}/Widths[{}]>>",
+            first + count - 1,
+            "500 ".repeat(count as usize)
+        )
+    };
+    let read = |font: String| {
+        let content = stream("", b"BT /F1 12 Tf 72 700 Td (A B) Tj ET");
+        let pdf = page("/Font<</F1 6 0 R>>", content, &[(6, font.into_bytes())]);
+        assert_eq!(
+            text(&pdf, limits(8)).unwrap(),
+            pdf_extract::extract_text_from_mem(&pdf).unwrap().trim()
+        );
+    };
+    for (first, count) in [(0, 20_000), (32, 95), (-3, 300), (300, 5), (0, 256)] {
+        read(font(first, count));
+    }
+}
+
+/// Maps draw one symbol thousands of times. Each drawing is freed before the next.
+#[test]
+fn a_form_drawn_many_times_is_read() {
+    let symbol = b"q 1 0 0 1 2 3 cm Q\n".repeat(100);
+    let content = [&b"/X Do ".repeat(1000)[..], TEXT].concat();
+    let pdf = page(
+        &format!("{FONT}/XObject<</X 6 0 R>>"),
+        stream("", &content),
+        &[(6, form("", &symbol))],
+    );
+    assert_eq!(text(&pdf, limits(32)).unwrap(), "Hello");
+}
+
+#[test]
+fn many_fonts_with_whole_character_maps_are_read() {
+    let mut fonts = String::new();
+    let mut shown = String::from("BT 72 700 Td ");
+    let map = b"1 beginbfrange <0000> <0fff> <0000> endbfrange";
+    let mut objects = vec![(6, stream("", map))];
+    for i in 0..20 {
+        fonts.push_str(&format!("/T{i} {} 0 R", 7 + i));
+        shown.push_str(&format!("/T{i} 12 Tf <0041> Tj "));
+        let font = "<</Type/Font/Subtype/Type0/BaseFont/A/Encoding/Identity-H/ToUnicode 6 0 R\
+                    /DescendantFonts[<</Subtype/CIDFontType2/BaseFont/A/FontDescriptor<<>>>>]>>";
+        objects.push((7 + i, font.into()));
+    }
+    shown.push_str("ET");
+    let pdf = page(
+        &format!("/Font<<{fonts}>>"),
+        stream("", shown.as_bytes()),
+        &objects,
+    );
+    // 80,000 mappings.
+    assert_eq!(text(&pdf, limits(20)).unwrap(), "A".repeat(20));
+}
+
+/// An attached PDF that is not compressed holds object headers.
+#[test]
+fn an_attached_pdf_does_not_make_the_rest_of_the_file_one_object() {
+    let attached = page(FONT, stream("", TEXT), &[]);
+    // Reads as 200,000 objects.
+    let picture = b"1 ".repeat(200_000);
+    let pdf = page(
+        FONT,
+        stream("", TEXT),
+        &[
+            (6, stream("/Type/EmbeddedFile", &attached)),
+            (7, stream("/Subtype/Image/Width 1/Height 1", &picture)),
+            (8, b"(As in 5 0 obj)".to_vec()),
+        ],
+    );
+    assert_eq!(text(&pdf, limits(8)).unwrap(), "Hello");
+}
+
+#[test]
+fn objects_hidden_in_streams_strings_and_comments_are_measured() {
+    let array = [b"8 0 obj[", &b"1 ".repeat(200_000)[..], b"]"].concat();
+    let split = [b"8 0%\nobj[", &b"1 ".repeat(200_000)[..], b"]"].concat();
+    let trailer = [b"xref\n0 0\ntrailer<</A", &array[7..], b">>"].concat();
+    for hidden in [&array, &split, &trailer] {
+        for body in [
+            stream("/Type/EmbeddedFile", hidden),
+            [b"(", &hidden[..], b")"].concat(),
+            [b"%", &hidden[..], b"\n1"].concat(),
+            // Closed far into the objects that follow.
+            [b"((", &hidden[..], b")"].concat(),
+        ] {
+            let pdf = page(FONT, stream("", TEXT), &[(6, body)]);
+            let message = refused(&pdf, limits(8));
+            assert!(message.contains("PARSER_MAX_DECODED_MB"), "{message}");
+        }
+    }
+}
+
+/// Each of these once read the rest of the file again.
+#[test]
+fn malformed_structure_is_measured_in_linear_time() {
+    let started = std::time::Instant::now();
+    let endless = page(
+        FONT,
+        stream("", TEXT),
+        &[(6, b"<<>>stream ".repeat(100_000))],
+    );
+    let _ = text(&endless, limits(64));
+    let strings = page(FONT, stream("", TEXT), &[(6, b"1 0 obj((".repeat(200_000))]);
+    let read = text(&strings, limits(64));
+    assert!(
+        matches!(read, Err(PluginError::NonRetryable(_))),
+        "{read:?}"
+    );
+    // 100,000 objects that all are the last one of their stream.
+    let header: String = (0..100_000).map(|i| format!("{} 0 ", 1000 + i)).collect();
+    let entries = format!("/Type/ObjStm/N 100000/First {}", header.len());
+    let same = page(
+        FONT,
+        stream("", TEXT),
+        &[(6, stream(&entries, format!("{header}0 ").as_bytes()))],
+    );
+    assert_eq!(text(&same, limits(64)).unwrap(), "Hello");
+    assert!(started.elapsed().as_secs() < 20, "{:?}", started.elapsed());
+}
+
+/// `/First` and `/Encrypt` are disguised for the loader, but may name anything.
+#[test]
+fn resources_may_have_the_names_of_structural_keys() {
+    for name in ["First", "Encrypt"] {
+        let content = format!("BT /{name} 12 Tf 72 700 Td (Hello) Tj ET /{name} Do");
+        let pdf = page(
+            &format!("/Font<</{name} 5 0 R>>/XObject<</{name} 6 0 R>>"),
+            stream("", content.as_bytes()),
+            &[(
+                6,
+                form("", format!("BT /{name} 9 Tf (form) Tj ET").as_bytes()),
+            )],
+        );
+        let read = text(&pdf, limits(8)).unwrap();
+        assert!(read.contains("Hello") && read.contains("form"), "{read}");
+    }
+}
+
+/// Takes characters, and cancels the step at the first one.
+struct Cancelling {
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    characters: usize,
+}
+
+impl pdf_extract::OutputDev for Cancelling {
+    fn begin_page(
+        &mut self,
+        _: u32,
+        _: &pdf_extract::MediaBox,
+        _: Option<(f64, f64, f64, f64)>,
+    ) -> Result<(), pdf_extract::OutputError> {
+        Ok(())
+    }
+    fn end_page(&mut self) -> Result<(), pdf_extract::OutputError> {
+        Ok(())
+    }
+    fn output_character(
+        &mut self,
+        _: &pdf_extract::Transform,
+        _: f64,
+        _: f64,
+        _: f64,
+        _: &str,
+    ) -> Result<(), pdf_extract::OutputError> {
+        self.characters += 1;
+        self.cancelled
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+    fn begin_word(&mut self) -> Result<(), pdf_extract::OutputError> {
+        Ok(())
+    }
+    fn end_word(&mut self) -> Result<(), pdf_extract::OutputError> {
+        Ok(())
+    }
+    fn end_line(&mut self) -> Result<(), pdf_extract::OutputError> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_cancelled_step_stops_inside_a_page() {
+    let mut output = Cancelling {
+        cancelled: std::sync::Arc::default(),
+        characters: 0,
+    };
+    let (heartbeats, _receiver) = tokio::sync::mpsc::unbounded_channel();
+    let ctx = ActivityContext::new(
+        ActivityContext::noop().job_id(),
+        "test",
+        1,
+        heartbeats,
+        output.cancelled.clone(),
+    );
+    let document = ordinary();
+    let budget = RefCell::new(DecodeBudget::new(limits(8), NAME));
+    // While it is rendered, then while it is copied.
+    for characters in [1, 1] {
+        let builder = PageBuilder::new(&document, &budget, limits(8), &ctx);
+        let rendered = page::render(builder, (3, 0), 1, &mut output);
+        assert!(
+            matches!(rendered, Err(PluginError::Cancelled)),
+            "{rendered:?}"
+        );
+        assert_eq!(output.characters, characters);
+    }
 }

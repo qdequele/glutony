@@ -84,6 +84,7 @@ impl Tally {
             }
             reveal(&mut stream.content);
         }
+        reveal_names(object);
         self.budget.add_bytes(object_size(object))?;
         Ok(true)
     }
@@ -171,74 +172,96 @@ fn find(data: &[u8], needle: &[u8]) -> Option<usize> {
     None
 }
 
-/// Whether `data` holds the header of an object (`5 0 obj`).
-fn has_object_header(data: &[u8]) -> bool {
-    let mut from = 0;
-    while let Some(at) = find(&data[from..], b"obj") {
-        let before = &data[..from + at];
-        let trimmed = before.iter().rposition(|b| !is_space(*b));
-        if trimmed.is_some_and(|last| before[last].is_ascii_digit()) {
-            return true;
+/// Whether what comes before an `obj` ends like the start of an object header (`5 0 `).
+/// A comment may stand there too; its line is not read, so this can say yes too often.
+fn is_object_header(before: &[u8]) -> bool {
+    let end = before
+        .iter()
+        .rposition(|b| !is_space(*b))
+        .map_or(0, |last| last + 1);
+    let (text, spaces) = before.split_at(end);
+    text.last().is_some_and(u8::is_ascii_digit)
+        || spaces.iter().any(|b| matches!(b, b'\r' | b'\n'))
+            && text
+                .rsplit(|b| matches!(b, b'\r' | b'\n'))
+                .next()
+                .is_some_and(|line| line.contains(&b'%'))
+}
+
+/// The most memory parsing the object `data` starts with can take, and how far that reads.
+/// Like the parser, it gives up at a word no object starts with.
+fn object_cost(data: &[u8]) -> (u64, usize) {
+    const TOKEN: u64 = 2 * size_of::<Object>() as u64;
+    let mut lexer = Lexer::new(data);
+    let mut nesting = 0usize;
+    let mut cost = 0u64;
+    loop {
+        let from = lexer.pos();
+        let Some(token) = lexer.next() else {
+            return (cost, data.len());
+        };
+        let read = &data[from..lexer.pos()];
+        cost += match token {
+            // With what the lexer stepped over, which the parser may understand.
+            Token::Literal(string) | Token::Hex(string) => {
+                parse_cost(&read[..read.len() - string.len()]) + TOKEN + 2 * string.len() as u64
+            }
+            _ => parse_cost(read),
+        };
+        match token {
+            Token::ArrayOpen | Token::DictOpen => nesting += 1,
+            Token::ArrayClose | Token::DictClose => nesting = nesting.saturating_sub(1),
+            // `1 0 R`, and `truefalse` is two objects.
+            Token::Word(word) if !matches!(word[0], b'R' | b't' | b'f' | b'n') => nesting = 0,
+            _ => {}
         }
-        from += at + 3;
+        if nesting == 0 {
+            return (cost, lexer.pos());
+        }
     }
-    false
 }
 
 /// Refuse a file one of whose plain objects would alone take more memory than a step may
 /// use: the filter only sees an object once it is parsed.
 ///
-/// Objects are measured between their `endobj`s, stream bodies left out. The parser may
-/// start anywhere, though, so once an object header shows up inside a string, a comment
-/// or a stream, the boundaries mean nothing and the rest of the file counts as one object.
-fn check_plain_objects(raw: &[u8], budget: &DecodeBudget) -> Result<(), PluginError> {
-    let mut lexer = Lexer::new(raw);
-    let mut start = 0;
-    let mut cost = 0u64;
-    let mut trusted = true;
-    let mut after_dict = false;
-    loop {
-        let from = lexer.pos();
-        let token = lexer.next();
-        let to = lexer.pos();
-        if trusted {
-            let hidden = match token {
-                Some(Token::Literal(string)) => has_object_header(string),
-                _ => {
-                    // Comments and what the lexer stepped over.
-                    let skipped = &raw[from..to];
-                    skipped.contains(&b'%') && has_object_header(skipped)
-                        || token.is_none() && has_object_header(skipped)
-                }
-            };
-            trusted = !hidden;
-        }
-        match token {
-            None => {
-                let cost = cost.saturating_add(parse_cost(&raw[start..]));
-                return budget.check_bytes(cost);
-            }
-            Some(Token::Word(b"endobj")) if trusted => {
-                budget.check_bytes(cost.saturating_add(parse_cost(&raw[start..to])))?;
-                start = to;
-                cost = 0;
-            }
-            Some(Token::Word(b"stream")) if after_dict && trusted => {
-                let Some(len) = find(&raw[to..], b"endstream") else {
-                    continue;
-                };
-                if has_object_header(&raw[to..to + len]) {
-                    trusted = false;
-                    continue;
-                }
-                cost = cost.saturating_add(parse_cost(&raw[start..to]));
-                start = to + len;
-                lexer.seek(start);
-            }
-            _ => {}
-        }
-        after_dict = token == Some(Token::DictClose);
+/// The cross-reference table can send the parser anywhere, so every object header counts,
+/// and every trailer, whether it stands in a string, a comment, the data of a stream (an
+/// attached PDF that is not compressed has many) or between objects. The tables themselves
+/// stay in memory, and are counted for good.
+fn check_plain_objects(raw: &[u8], budget: &mut DecodeBudget) -> Result<(), PluginError> {
+    /// Memory of a table by the byte it is written in: 60 for an entry of 20.
+    const TABLE_FACTOR: u64 = 3;
+    let mut from = 0;
+    while let Some(at) = find(&raw[from..], b"xref") {
+        from += at + 4;
+        let len = raw[from..]
+            .iter()
+            .position(|b| !(b.is_ascii_digit() || is_space(*b) || matches!(b, b'n' | b'f')))
+            .unwrap_or(raw.len() - from);
+        budget.add_bytes(TABLE_FACTOR * len as u64)?;
+        from += len;
     }
+
+    /// How many times the file may be read over by objects that start inside others.
+    const MAX_OVERLAP: usize = 8;
+    let mut left = raw.len().saturating_mul(MAX_OVERLAP);
+    for keyword in [&b"obj"[..], b"trailer"] {
+        let mut from = 0;
+        while let Some(at) = find(&raw[from..], keyword) {
+            let start = from + at + keyword.len();
+            let before = &raw[..from + at];
+            from = start;
+            if keyword == b"obj" && !is_object_header(before) {
+                continue;
+            }
+            let (cost, len) = object_cost(&raw[start..]);
+            budget.check_bytes(cost)?;
+            left = left
+                .checked_sub(len)
+                .ok_or_else(|| pdf_error("its objects start inside each other"))?;
+        }
+    }
+    Ok(())
 }
 
 /// Whether what follows a `/W` is the three field widths of a cross-reference stream, and
@@ -303,6 +326,31 @@ fn reveal(content: &mut [u8]) {
             }
         }
     }
+}
+
+/// Undo [`prepare`] in the names and the strings of an object: a font may be called `/First`.
+fn reveal_names(object: &mut Object) {
+    let dict = match object {
+        Object::Name(name) => {
+            for (plain, disguise) in DISGUISED {
+                if *name == disguise[1..] {
+                    *name = plain[1..].to_vec();
+                }
+            }
+            return;
+        }
+        Object::String(string, _) => return reveal(string),
+        Object::Array(items) => return items.iter_mut().for_each(reveal_names),
+        Object::Dictionary(dict) => dict,
+        Object::Stream(stream) => &mut stream.dict,
+        _ => return,
+    };
+    for (plain, disguise) in DISGUISED {
+        if let Some(value) = dict.remove(&disguise[1..]) {
+            dict.set(&plain[1..], value);
+        }
+    }
+    dict.iter_mut().for_each(|(_, value)| reveal_names(value));
 }
 
 thread_local! {
@@ -452,12 +500,9 @@ fn expand_object_streams(
         let Some(Object::Stream(mut stream)) = document.objects.remove(&id) else {
             continue;
         };
-        // The filter saw the disguised key.
-        let first = stream
+        let Some(first) = stream
             .dict
-            .get(&DISGUISED[0].1[1..])
-            .or_else(|_| stream.dict.get(b"First"));
-        let Some(first) = first
+            .get(b"First")
             .ok()
             .and_then(|first| document.dereference(first).ok())
             .and_then(|(_, first)| first.as_i64().ok())
@@ -487,7 +532,8 @@ fn expand_object_streams(
             members.push((offset as usize, number));
         }
         members.sort_unstable();
-        for (index, &(offset, number)) in members.iter().enumerate() {
+        let mut next = 0;
+        for &(offset, number) in &members {
             let member = (number, 0);
             let stale = match document.reference_table.entries.get(&number) {
                 Some(XrefEntry::Compressed { container, .. }) => *container != id.0,
@@ -497,16 +543,17 @@ fn expand_object_streams(
             if stale || document.objects.contains_key(&member) {
                 continue;
             }
-            let end = members[index + 1..]
-                .iter()
-                .map(|(next, _)| *next)
-                .find(|next| *next > offset)
-                .unwrap_or(body.len());
+            while members.get(next).is_some_and(|(start, _)| *start <= offset) {
+                next += 1;
+            }
+            let end = members.get(next).map_or(body.len(), |(start, _)| *start);
             let Some(text) = body.get(offset..end.min(body.len())) else {
                 continue;
             };
             let cost = parse_cost(text) + text.len() as u64;
             tally.budget.check_bytes(cost)?;
+            // Members may share their text, which is read again for each.
+            tally.parsed = tally.parsed.saturating_add(text.len() as u64);
             let mut parsing = Held::new(memory);
             if cost > 64 * 1024 {
                 parsing.at_least(cost)?;
@@ -582,7 +629,7 @@ fn read_late_streams(
 pub(crate) fn load(
     mut raw: Vec<u8>,
     limits: DecodeLimits,
-    budget: DecodeBudget,
+    mut budget: DecodeBudget,
     memory: &MemoryLease,
 ) -> Result<(Document, DecodeBudget), PluginError> {
     // The loader does the same, and stream positions count from there.
@@ -590,7 +637,7 @@ pub(crate) fn load(
         raw.drain(..start);
     }
     let max_xref = prepare(&mut raw)?;
-    check_plain_objects(&raw, &budget)?;
+    check_plain_objects(&raw, &mut budget)?;
     let tally = Tally {
         budget,
         parsed: 0,
@@ -599,11 +646,26 @@ pub(crate) fn load(
     let (mut document, mut tally) = load_plain(&raw, max_xref, tally)?;
     if let Some(encryption) = document.trailer.remove(&DISGUISED[1].1[1..]) {
         document.trailer.set("Encrypt", encryption);
+        // Decrypting a stream writes its length, and these are not read yet.
+        let unread: Vec<(ObjectId, Object)> = document
+            .objects
+            .iter()
+            .filter_map(|(id, object)| {
+                let stream = object.as_stream().ok()?;
+                let length = stream.dict.get(b"Length").ok()?;
+                stream.content.is_empty().then(|| (*id, length.clone()))
+            })
+            .collect();
         let decrypted = document.decrypt("");
         // Once the password is accepted, an object that cannot be decrypted is only
         // unreadable itself.
         if let (Err(e), None) = (decrypted, &document.encryption_state) {
             return Err(pdf_error(e));
+        }
+        for (id, length) in unread {
+            if let Some(Object::Stream(stream)) = document.objects.get_mut(&id) {
+                stream.dict.set("Length", length);
+            }
         }
     }
     expand_object_streams(&mut document, &mut tally, limits, memory)?;

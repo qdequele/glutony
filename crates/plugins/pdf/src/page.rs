@@ -11,9 +11,8 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream};
-use meili_ingest_plugin_sdk::PluginError;
 use meili_ingest_plugin_sdk::limits::{DecodeBudget, DecodeLimits};
-use meili_ingest_plugin_sdk::memory::MemoryLease;
+use meili_ingest_plugin_sdk::{ActivityContext, PluginError};
 use pdf_extract as out;
 
 use crate::lex::{Lexer, Token, unescape_name};
@@ -35,11 +34,24 @@ const OPERAND_BYTES: u64 = size_of::<out::Object>() as u64;
 /// Memory of one saved graphics state, in a vector that doubles as it grows.
 const STATE_BYTES: u64 = 2 * 512;
 
+/// How many times the decoded-size limit the operations of one page may take, when forms
+/// drawn again are decoded again. Each is freed before the next, so it bounds time, not
+/// memory: about 10 million operations by default, where a dense map has one million.
+const MAX_REDRAWN: u64 = 16;
+
+/// What rendering a content stream takes, with the forms it draws.
+#[derive(Debug, Clone, Copy, Default)]
+struct Drawing {
+    /// Memory of its operations and of the forms open at once.
+    memory: u64,
+    /// Size of all the operations decoded, one form after the other.
+    work: u64,
+}
+
 /// A form copied for this page.
 struct Form {
     name: String,
-    /// What drawing it once costs.
-    cost: u64,
+    drawing: Drawing,
 }
 
 /// The copy of one page, and what rendering it will cost.
@@ -47,16 +59,21 @@ pub(crate) struct PageBuilder<'a> {
     document: &'a Document,
     budget: &'a RefCell<DecodeBudget>,
     limits: DecodeLimits,
-    memory: MemoryLease,
+    ctx: &'a ActivityContext,
     held: Held,
-    cost: u64,
+    /// Memory the copy takes until the page is rendered.
+    kept: u64,
+    /// Memory parsing the font being copied takes, then the largest of them: they are
+    /// parsed one at a time.
+    parsing: u64,
+    most_parsing: u64,
     /// Names given to the fonts, by the address of their dictionary: one form can call
     /// `F1` a font that is not the `F1` of the page.
     fonts: HashMap<usize, String>,
     /// By the address of their stream and of the resources they inherit.
     forms: HashMap<(usize, usize), Form>,
     /// Forms being copied, outermost first.
-    drawing: Vec<usize>,
+    open: Vec<usize>,
     font_dict: out::Dictionary,
     form_dict: out::Dictionary,
 }
@@ -70,18 +87,20 @@ impl<'a> PageBuilder<'a> {
         document: &'a Document,
         budget: &'a RefCell<DecodeBudget>,
         limits: DecodeLimits,
-        memory: &MemoryLease,
+        ctx: &'a ActivityContext,
     ) -> Self {
         Self {
             document,
             budget,
             limits,
-            memory: memory.clone(),
-            held: Held::new(memory),
-            cost: 0,
+            ctx,
+            held: Held::new(ctx.memory()),
+            kept: 0,
+            parsing: 0,
+            most_parsing: 0,
             fonts: HashMap::new(),
             forms: HashMap::new(),
-            drawing: Vec::new(),
+            open: Vec::new(),
             font_dict: out::Dictionary::new(),
             form_dict: out::Dictionary::new(),
         }
@@ -89,15 +108,31 @@ impl<'a> PageBuilder<'a> {
 
     /// Count `bytes` more for this page, and hold them until it is rendered.
     pub(crate) fn charge(&mut self, bytes: u64) -> Result<(), PluginError> {
-        self.cost = self.cost.saturating_add(bytes);
-        self.budget.borrow().check_bytes(self.cost)?;
-        self.held.at_least(self.cost)
+        self.kept = self.kept.saturating_add(bytes);
+        self.check(0)
+    }
+
+    /// Count `bytes` for the time the font being copied is parsed.
+    pub(crate) fn charge_parsing(&mut self, bytes: u64) -> Result<(), PluginError> {
+        self.parsing = self.parsing.saturating_add(bytes);
+        self.check(0)
+    }
+
+    /// Hold what the page takes while `drawing` more bytes of operations are in memory.
+    fn check(&mut self, drawing: u64) -> Result<(), PluginError> {
+        self.ctx.check_cancelled()?;
+        let bytes = self
+            .kept
+            .saturating_add(self.parsing.max(self.most_parsing))
+            .saturating_add(drawing);
+        self.budget.borrow().check_bytes(bytes)?;
+        self.held.at_least(bytes)
     }
 
     pub(crate) fn inflate(&mut self, stream: &Stream) -> Result<(Vec<u8>, Held), PluginError> {
-        let used = self.budget.borrow().bytes().saturating_add(self.cost);
+        let used = self.budget.borrow().bytes().saturating_add(self.kept);
         let left = self.limits.max_decoded_bytes.saturating_sub(used).max(1);
-        let (content, held) = inflate(stream, left, &self.memory)?;
+        let (content, held) = inflate(stream, left, self.ctx.memory())?;
         // It is freed once copied, but counting it bounds the work of a page too.
         self.charge(content.len() as u64)?;
         Ok((content, held))
@@ -142,30 +177,31 @@ impl<'a> PageBuilder<'a> {
         }
         let name = format!("F{}", self.fonts.len());
         let rebuilt = font::rebuild(self, font)?;
+        self.most_parsing = self.most_parsing.max(std::mem::take(&mut self.parsing));
         self.charge(1024)?;
         self.font_dict.set(name.as_str(), rebuilt);
         self.fonts.insert(address(font), name.clone());
         Ok(name)
     }
 
-    /// The name of a copy of the form, whose cost is counted for one more use.
+    /// The name of a copy of the form, and what drawing it takes.
     fn form(
         &mut self,
         form: &'a Stream,
         resources: Option<&'a Dictionary>,
-    ) -> Result<String, PluginError> {
+    ) -> Result<(String, Drawing), PluginError> {
         let own = self
             .get(&form.dict, "Resources")
             .and_then(|own| own.as_dict().ok());
         let resources = own.or(resources);
         let key = (address(form), resources.map_or(0, address));
-        if self.drawing.contains(&key.0) {
+        if self.open.contains(&key.0) {
             return Err(PluginError::InvalidInput(format!(
                 "{NAME}: a form of the PDF draws itself; nothing was indexed. Save the PDF \
                  again with another program"
             )));
         }
-        if self.drawing.len() >= MAX_FORM_NESTING {
+        if self.open.len() >= MAX_FORM_NESTING {
             return Err(PluginError::InvalidInput(format!(
                 "{NAME}: the PDF nests forms more than {MAX_FORM_NESTING} levels deep, the \
                  most this extractor reads; nothing was indexed. Flatten the PDF and send it \
@@ -173,40 +209,37 @@ impl<'a> PageBuilder<'a> {
             )));
         }
         if let Some(known) = self.forms.get(&key) {
-            let (name, cost) = (known.name.clone(), known.cost);
-            self.charge(cost)?;
-            return Ok(name);
+            return Ok((known.name.clone(), known.drawing));
         }
-        let before = self.cost;
-        self.drawing.push(key.0);
-        let content = {
+        self.open.push(key.0);
+        let (content, drawing) = {
             let (content, _held) = self.inflate(form)?;
             self.content(&content, resources)?
         };
-        self.drawing.pop();
+        self.open.pop();
         let name = format!("X{}", self.forms.len());
         self.charge(256)?;
         self.form_dict.set(
             name.as_str(),
             out::Object::Stream(out::Stream::new(out::Dictionary::new(), content)),
         );
-        let cost = self.cost - before;
         self.forms.insert(
             key,
             Form {
                 name: name.clone(),
-                cost,
+                drawing,
             },
         );
-        Ok(name)
+        Ok((name, drawing))
     }
 
-    /// Copy the operators of a content stream that decide its text.
+    /// Copy the operators of a content stream that decide its text, and say what drawing
+    /// the copy takes.
     fn content(
         &mut self,
         content: &[u8],
         resources: Option<&'a Dictionary>,
-    ) -> Result<Vec<u8>, PluginError> {
+    ) -> Result<(Vec<u8>, Drawing), PluginError> {
         /// The most operands any kept operator takes.
         const MAX_OPERANDS: usize = 6;
         #[derive(Clone, Copy)]
@@ -218,7 +251,11 @@ impl<'a> PageBuilder<'a> {
             Array,
             Other,
         }
+        let max_work = self.limits.max_decoded_bytes.saturating_mul(MAX_REDRAWN);
         let mut copy = Vec::new();
+        // The operations of this stream, and the most any form it draws takes.
+        let (mut own, mut largest) = (0u64, 0u64);
+        let mut work = 0u64;
         let mut operands: Vec<Operand> = Vec::with_capacity(2 * MAX_OPERANDS);
         // The strings and numbers of the last array.
         let mut array: Vec<u8> = Vec::new();
@@ -314,7 +351,9 @@ impl<'a> PageBuilder<'a> {
                                 .and_then(|form| form.as_stream().ok())
                                 .filter(|form| !is_picture(form));
                             if let Some(form) = form {
-                                let name = self.form(form, resources)?;
+                                let (name, drawing) = self.form(form, resources)?;
+                                largest = largest.max(drawing.memory);
+                                work = work.saturating_add(drawing.work);
                                 copy.push(b'/');
                                 copy.extend_from_slice(name.as_bytes());
                             }
@@ -350,12 +389,26 @@ impl<'a> PageBuilder<'a> {
                     copy.extend_from_slice(operator);
                     copy.push(b'\n');
                     // The renderer copies the stream before it decodes it.
-                    self.charge(cost + 2 * (copy.len() - start) as u64)?;
+                    let copied = (copy.len() - start) as u64;
+                    own += cost + copied;
+                    work = work.saturating_add(cost + copied);
+                    if work > max_work {
+                        return Err(PluginError::InvalidInput(format!(
+                            "{NAME}: a page of the PDF draws the same forms so many times that \
+                             it takes over {} MiB of operations, {MAX_REDRAWN} times \
+                             PARSER_MAX_DECODED_MB; nothing was indexed. Flatten the PDF or \
+                             split it, or ask the operator to raise the limit",
+                            max_work / (1024 * 1024)
+                        )));
+                    }
+                    self.kept = self.kept.saturating_add(copied);
+                    self.check(own + largest)?;
                 }
                 Token::Name(_) | Token::Word(_) => {}
             }
         }
-        Ok(copy)
+        let memory = own + largest;
+        Ok((copy, Drawing { memory, work }))
     }
 
     /// Copy page `id` as the only page of a document `pdf-extract` can render.
@@ -382,7 +435,7 @@ impl<'a> PageBuilder<'a> {
             .ok_or_else(|| pdf_error(format!("page {number} has no usable MediaBox")))?;
 
         let mut content = Vec::new();
-        let mut content_held = Held::new(&self.memory);
+        let mut content_held = Held::new(self.ctx.memory());
         for part in self.document.get_page_contents(id) {
             let Ok(part) = self.document.get_object(part).and_then(Object::as_stream) else {
                 continue;
@@ -392,7 +445,8 @@ impl<'a> PageBuilder<'a> {
             content.extend_from_slice(&part);
             content.push(b'\n');
         }
-        let copy = self.content(&content, resources)?;
+        // Its last check holds what drawing it takes.
+        let (copy, _) = self.content(&content, resources)?;
         drop((content, content_held));
 
         let mut document = out::Document::with_version("1.7");
@@ -465,6 +519,63 @@ fn skip_inline_image(lexer: &mut Lexer<'_>, content: &[u8]) {
     lexer.seek(end);
 }
 
+/// Passes the text on until the step is cancelled: one page can take a minute.
+struct Interruptible<'a> {
+    output: &'a mut dyn out::OutputDev,
+    ctx: &'a ActivityContext,
+}
+
+impl Interruptible<'_> {
+    fn check(&self) -> Result<(), out::OutputError> {
+        if self.ctx.is_cancelled() {
+            return Err(std::io::Error::other("cancelled").into());
+        }
+        Ok(())
+    }
+}
+
+impl out::OutputDev for Interruptible<'_> {
+    fn begin_page(
+        &mut self,
+        number: u32,
+        media_box: &out::MediaBox,
+        art_box: Option<(f64, f64, f64, f64)>,
+    ) -> Result<(), out::OutputError> {
+        self.output.begin_page(number, media_box, art_box)
+    }
+
+    fn end_page(&mut self) -> Result<(), out::OutputError> {
+        self.output.end_page()
+    }
+
+    fn output_character(
+        &mut self,
+        transform: &out::Transform,
+        width: f64,
+        spacing: f64,
+        font_size: f64,
+        text: &str,
+    ) -> Result<(), out::OutputError> {
+        self.check()?;
+        self.output
+            .output_character(transform, width, spacing, font_size, text)
+    }
+
+    fn begin_word(&mut self) -> Result<(), out::OutputError> {
+        self.check()?;
+        self.output.begin_word()
+    }
+
+    fn end_word(&mut self) -> Result<(), out::OutputError> {
+        self.output.end_word()
+    }
+
+    fn end_line(&mut self) -> Result<(), out::OutputError> {
+        self.check()?;
+        self.output.end_line()
+    }
+}
+
 /// Where the text of the pages goes, counted as it comes.
 pub(crate) struct Text<'a> {
     budget: &'a RefCell<DecodeBudget>,
@@ -512,6 +623,10 @@ pub(crate) fn render(
     number: usize,
     output: &mut dyn out::OutputDev,
 ) -> Result<(), PluginError> {
+    let ctx = builder.ctx;
     let (copy, _held) = builder.page(id, number)?;
-    out::output_doc_page(&copy, output, 1).map_err(pdf_error)
+    let rendered = out::output_doc_page(&copy, &mut Interruptible { output, ctx }, 1);
+    // It stops the renderer with an error of its own.
+    ctx.check_cancelled()?;
+    rendered.map_err(pdf_error)
 }

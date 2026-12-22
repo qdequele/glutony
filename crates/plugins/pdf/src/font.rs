@@ -11,9 +11,13 @@ use pdf_extract as out;
 use crate::lex::{Lexer, Token, unescape_name, unhex};
 use crate::page::PageBuilder;
 
-/// Memory one mapped character takes in the end: the tokens it is parsed into, then an
-/// entry with its own text in each of two hash maps that double as they grow.
-const MAPPING_BYTES: u64 = 512;
+/// Memory one mapped character takes until the page is rendered: its line in the copy, and
+/// an entry with its own text in a hash map that doubles as it grows.
+const MAPPING_BYTES: u64 = 192;
+
+/// Memory one mapped character takes while its font is parsed: the tokens it is parsed
+/// into, and an entry in a second hash map.
+const MAPPING_PARSING_BYTES: u64 = 320;
 
 /// Memory one character width takes: an array item, then an entry of a hash map.
 const WIDTH_BYTES: u64 = 2 * size_of::<out::Object>() as u64 + 64;
@@ -31,13 +35,9 @@ pub(crate) fn rebuild(
     for key in ["Subtype", "BaseFont"] {
         copy_name(page, font, key, &mut rebuilt)?;
     }
-    for key in ["FirstChar", "LastChar", "MissingWidth"] {
-        copy_number(page, font, key, &mut rebuilt);
-    }
+    copy_number(page, font, "MissingWidth", &mut rebuilt);
+    simple_widths(page, font, &mut rebuilt)?;
     let subtype = page.name(font, "Subtype").unwrap_or_default();
-    if let Some(Object::Array(widths)) = page.get(font, "Widths") {
-        rebuilt.set("Widths", numbers(page, widths)?);
-    }
     if let Some(Object::Stream(stream)) = page.get(font, "ToUnicode") {
         let (cmap, _held) = page.inflate(stream)?;
         let cmap = unicode_map(page, &cmap)?;
@@ -131,6 +131,42 @@ fn numbers(page: &mut PageBuilder<'_>, items: &[Object]) -> Result<out::Object, 
         })
         .collect();
     Ok(out::Object::Array(numbers))
+}
+
+/// Copy the widths of the codes a simple font has, 0 to 255. Generators may write one for
+/// every glyph of the font.
+fn simple_widths(
+    page: &mut PageBuilder<'_>,
+    font: &Dictionary,
+    to: &mut out::Dictionary,
+) -> Result<(), PluginError> {
+    copy_number(page, font, "FirstChar", to);
+    copy_number(page, font, "LastChar", to);
+    let Some(Object::Array(widths)) = page.get(font, "Widths") else {
+        return Ok(());
+    };
+    let mut kept = &widths[..];
+    if let (Ok(out::Object::Integer(first)), Ok(out::Object::Integer(last))) =
+        (to.get(b"FirstChar"), to.get(b"LastChar"))
+    {
+        let len = widths.len() as i64;
+        let start = first.saturating_neg().clamp(0, len);
+        let end = 256i64.saturating_sub(*first).clamp(start, len);
+        kept = &widths[start as usize..end as usize];
+        // The renderer checks that the bounds fit the number of widths: they still do, or
+        // still do not.
+        let (first, last) = (first.saturating_add(start), last.saturating_sub(len - end));
+        to.set("FirstChar", out::Object::Integer(first));
+        to.set("LastChar", out::Object::Integer(last));
+    }
+    to.set("Widths", numbers(page, kept)?);
+    Ok(())
+}
+
+/// Count characters mapped to `text` bytes each.
+fn charge_mappings(page: &mut PageBuilder<'_>, count: u64, text: usize) -> Result<(), PluginError> {
+    page.charge_parsing(count * MAPPING_PARSING_BYTES)?;
+    page.charge(count * (MAPPING_BYTES + 8 * text as u64))
 }
 
 fn copy_name(
@@ -239,7 +275,7 @@ fn unicode_map(page: &mut PageBuilder<'_>, cmap: &[u8]) -> Result<Vec<u8>, Plugi
                     let (Some(from), true) = (code(&from), is_utf16(&text)) else {
                         continue;
                     };
-                    page.charge(MAPPING_BYTES + 8 * text.len() as u64)?;
+                    charge_mappings(page, 1, text.len())?;
                     push_char(&mut out, from, &text);
                 }
             }
@@ -260,7 +296,7 @@ fn unicode_map(page: &mut PageBuilder<'_>, cmap: &[u8]) -> Result<Vec<u8>, Plugi
                             };
                             at = from.checked_add(1).filter(|next| *next <= high);
                             if is_utf16(&text) {
-                                page.charge(MAPPING_BYTES + 8 * text.len() as u64)?;
+                                charge_mappings(page, 1, text.len())?;
                                 push_char(&mut out, from, &text);
                             }
                         }
@@ -283,7 +319,7 @@ fn unicode_map(page: &mut PageBuilder<'_>, cmap: &[u8]) -> Result<Vec<u8>, Plugi
                     }
                     match text.len() {
                         2 | 4 => {
-                            page.charge(count * MAPPING_BYTES)?;
+                            charge_mappings(page, count, 0)?;
                             out.extend_from_slice(b"1 beginbfrange ");
                             push_hex(&mut out, &low.to_be_bytes());
                             push_hex(&mut out, &high.to_be_bytes());
@@ -293,7 +329,7 @@ fn unicode_map(page: &mut PageBuilder<'_>, cmap: &[u8]) -> Result<Vec<u8>, Plugi
                         // The parser only takes one or two UTF-16 units here. A range of
                         // one character with more is a ligature.
                         _ if count == 1 && is_utf16(&text) => {
-                            page.charge(MAPPING_BYTES + 8 * text.len() as u64)?;
+                            charge_mappings(page, 1, text.len())?;
                             push_char(&mut out, low, &text);
                         }
                         _ => {}
@@ -331,7 +367,7 @@ fn byte_mapping(page: &mut PageBuilder<'_>, cmap: &[u8]) -> Result<Vec<u8>, Plug
             if low.len() != high.len() || code(&low).is_none() {
                 continue;
             }
-            page.charge(MAPPING_BYTES)?;
+            charge_mappings(page, 1, 0)?;
             // One per block: the parser loses its place in a longer block of CID ranges.
             out.extend_from_slice(b"1 ");
             out.extend_from_slice(begin);
@@ -388,7 +424,7 @@ fn type1_encoding(page: &mut PageBuilder<'_>, program: &[u8]) -> Result<Vec<u8>,
                         .iter()
                         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_'))
                 {
-                    page.charge(MAPPING_BYTES + 8 * name.len() as u64)?;
+                    charge_mappings(page, 1, name.len())?;
                     out.extend_from_slice(format!("dup {code} /").as_bytes());
                     out.extend_from_slice(&name);
                     out.extend_from_slice(b" put\n");
