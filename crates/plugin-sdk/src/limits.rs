@@ -10,6 +10,8 @@
 //! keep their meaning: truncate). Going over a limit fails the step as
 //! [`PluginError::InvalidInput`]: nothing is truncated, so nothing is silently lost.
 
+use std::fmt::Write as _;
+
 use serde_json::{Number, Value};
 
 use crate::memory::MemoryLease;
@@ -202,9 +204,17 @@ fn json_len(value: &Value) -> u64 {
     }
 }
 
-/// About how long a number and the comma after it are. A large array is mostly numbers, so
-/// a guess for all of them would be far off: `7,` or `0.4242424242424242,`.
+/// How long a number and the comma after it are. A large array is mostly numbers, so a guess
+/// for all of them would be far off: `7,`, `0.0065342459,` or `0.4242424242424242,`.
 fn number_json_len(n: &Number) -> u64 {
+    /// Counts what is written to it.
+    struct Length(u64);
+    impl std::fmt::Write for Length {
+        fn write_str(&mut self, text: &str) -> std::fmt::Result {
+            self.0 += text.len() as u64;
+            Ok(())
+        }
+    }
     let digits = |n: u64| u64::from(n.checked_ilog10().unwrap_or(0)) + 2;
     if let Some(n) = n.as_u64() {
         return digits(n);
@@ -212,13 +222,11 @@ fn number_json_len(n: &Number) -> u64 {
     if let Some(n) = n.as_i64() {
         return digits(n.unsigned_abs()) + 1;
     }
-    // Rounded to a few decimals, or written with all its digits.
-    let millionths = n.as_f64().unwrap_or(0.0) * 1e6;
-    if (millionths - millionths.round()).abs() < 1e-3 {
-        9
-    } else {
-        19
-    }
+    // Only writing a float tells how many digits it takes. Nothing is allocated, and
+    // `Length` never fails.
+    let mut length = Length(1);
+    let _ = write!(length, "{n}");
+    length.0
 }
 
 fn fields_json_len<'a>(entries: impl Iterator<Item = (&'a String, &'a Value)>) -> u64 {
@@ -655,6 +663,39 @@ mod tests {
             counted >= json && counted < json + json / 5,
             "{counted} {json}"
         );
+    }
+
+    #[test]
+    fn numbers_count_the_length_they_are_written_with() {
+        for number in [
+            "0",
+            "10",
+            "-7",
+            "18446744073709551615",
+            "-9223372036854775808",
+            "0.5",
+            "-0.0",
+            "-0.042499324",
+            "0.1234567890123456",
+            "1e-7",
+            "1.5e300",
+        ] {
+            let n: Number = serde_json::from_str(number).unwrap();
+            let written = serde_json::to_string(&n).unwrap().len() as u64;
+            assert_eq!(number_json_len(&n), written + 1, "{number}");
+        }
+        // Embeddings, as models print them: eight significant digits.
+        for len in [768, 1_536] {
+            let numbers = (1..=len).map(|i| {
+                let x = f64::from(i * 7_919 % 10_007) / 100_070.0 - 0.05;
+                format!("{x:.9}").parse::<f64>().unwrap()
+            });
+            let mut doc = Document::default();
+            doc.fields.insert("a".into(), numbers.collect());
+            let json = serde_json::to_string(&doc).unwrap().len() as u64;
+            let counted = document_json_len(&doc);
+            assert!(counted.abs_diff(json) < json / 20, "{counted} {json}");
+        }
     }
 
     #[test]
