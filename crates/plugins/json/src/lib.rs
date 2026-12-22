@@ -47,7 +47,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 
-use meili_ingest_plugin_sdk::limits::{DOCUMENT_BYTES, NODE_BYTES, document_memory};
+use meili_ingest_plugin_sdk::limits::{DOCUMENT_BYTES, NODE_BYTES, document_memory, document_size};
 use meili_ingest_plugin_sdk::limits::{text_memory, value_memory};
 use parse::{ParseError, parse_value};
 
@@ -759,8 +759,12 @@ fn flatten_input(
         other => {
             let input = other.into_documents()?;
             let mut budget = DecodeBudget::new(limits, NAME).with_memory(ctx.memory().clone());
-            // The worker counted the documents when it loaded them.
-            budget.hold_leased(input.iter().map(document_memory).sum())?;
+            // The worker counted the documents when it loaded them, but not the spare room
+            // of their arrays.
+            let counted = input.iter().map(document_size).sum::<u64>();
+            budget.hold_leased(counted)?;
+            let memory = input.iter().map(document_memory).sum::<u64>();
+            budget.hold(memory.saturating_sub(counted))?;
             let meta = DocumentMeta::default();
             let mut docs = DocumentBuilder::new(ctx, cfg, &meta, NAME);
             docs.reserve(input.len(), &mut budget)?;

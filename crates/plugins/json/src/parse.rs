@@ -11,7 +11,7 @@ use meili_ingest_plugin_sdk::PluginError;
 use serde::de::{DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 
-use crate::limits::{DecodeBudget, NODE_BYTES, array_memory, map_growth, text_memory};
+use crate::limits::{DecodeBudget, NODE_BYTES, grown_array_memory, map_growth, text_memory};
 
 /// Why a text gave no value.
 pub(crate) enum ParseError {
@@ -109,7 +109,7 @@ impl<'de> Visitor<'de> for Counted<'_> {
             self.charge(NODE_BYTES)?;
             items.push(item);
         }
-        self.charge(array_memory(items.len()) - items.len() as u64 * NODE_BYTES)?;
+        self.charge(grown_array_memory(items.len()) - items.len() as u64 * NODE_BYTES)?;
         Ok(Value::Array(items))
     }
 

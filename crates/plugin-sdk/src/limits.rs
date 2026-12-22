@@ -10,7 +10,7 @@
 //! keep their meaning: truncate). Going over a limit fails the step as
 //! [`PluginError::InvalidInput`]: nothing is truncated, so nothing is silently lost.
 
-use serde_json::Value;
+use serde_json::{Number, Value};
 
 use crate::memory::MemoryLease;
 use crate::{Document, PluginError};
@@ -89,7 +89,10 @@ pub fn text_memory(len: usize) -> u64 {
     if len == 0 {
         return 0;
     }
-    (len as u64 + 8).next_multiple_of(16).max(32)
+    (len as u64)
+        .saturating_add(8)
+        .checked_next_multiple_of(16)
+        .map_or(u64::MAX, |n| n.max(32))
 }
 
 /// Memory the nodes of a JSON object of `entries` entries take, without the texts and
@@ -123,32 +126,68 @@ pub fn map_growth(entries: usize) -> u64 {
     }
 }
 
-/// Memory of an array of `len` values filled one by one: a [`Vec`] starts with room for
-/// four and doubles. The unused end of a large one is never touched, so it is not counted.
+/// Memory of an array of `len` values allocated at its size.
 pub fn array_memory(len: usize) -> u64 {
-    const LARGE: usize = 1024;
+    room_memory::<Value>(len, len)
+}
+
+/// Memory of an array of `len` values filled one by one, as `serde_json` reads it.
+pub fn grown_array_memory(len: usize) -> u64 {
+    grown_vec_memory::<Value>(len)
+}
+
+/// Memory of a [`Vec`] of `len` items filled one by one: it starts with room for four and
+/// doubles.
+pub fn grown_vec_memory<T>(len: usize) -> u64 {
     match len {
         0 => 0,
-        1..LARGE => text_memory(len.next_power_of_two().max(4) * std::mem::size_of::<Value>()),
-        _ => len as u64 * NODE_BYTES,
+        // Past the largest power of two, no such vector exists.
+        _ => room_memory::<T>(len, len.checked_next_power_of_two().unwrap_or(len).max(4)),
     }
 }
 
+/// Memory of a [`Vec`] of `len` items with room for `capacity`.
+///
+/// Most of the unused end of a large one is never touched. What is resident of it was
+/// measured with glibc, over many JSON arrays of 1,025 to 300,000 items: about 512 items.
+fn room_memory<T>(len: usize, capacity: usize) -> u64 {
+    const TOUCHED: usize = 512;
+    let items = capacity.min(len.saturating_add(TOUCHED));
+    text_memory(items.saturating_mul(std::mem::size_of::<T>()))
+}
+
+/// Memory of `items` as they are allocated.
+fn kept_array_memory(items: &Vec<Value>) -> u64 {
+    room_memory::<Value>(items.len(), items.capacity())
+}
+
+/// How the memory of an array is counted, before the heap data of its items.
+type ArrayMemory = fn(&Vec<Value>) -> u64;
+
 /// Heap memory `value` takes beside its own node, with the spare room of its arrays.
 pub fn value_memory(value: &Value) -> u64 {
+    value_memory_with(value, kept_array_memory)
+}
+
+fn value_memory_with(value: &Value, array: ArrayMemory) -> u64 {
     match value {
         Value::String(s) => text_memory(s.len()),
         Value::Array(items) => {
-            array_memory(items.len()) + items.iter().map(value_memory).sum::<u64>()
+            let nested = items.iter().map(|v| value_memory_with(v, array));
+            array(items) + nested.sum::<u64>()
         }
-        Value::Object(map) => fields_memory(map.len(), map.iter()),
+        Value::Object(map) => fields_memory(map.len(), map.iter(), array),
         _ => 0,
     }
 }
 
 /// [`object_memory`] with the spare room of arrays, as in [`value_memory`].
-fn fields_memory<'a>(len: usize, entries: impl Iterator<Item = (&'a String, &'a Value)>) -> u64 {
-    let texts = entries.map(|(k, v)| text_memory(k.len()) + value_memory(v));
+fn fields_memory<'a>(
+    len: usize,
+    entries: impl Iterator<Item = (&'a String, &'a Value)>,
+    array: ArrayMemory,
+) -> u64 {
+    let texts = entries.map(|(k, v)| text_memory(k.len()) + value_memory_with(v, array));
     map_memory(len) + texts.sum::<u64>()
 }
 
@@ -156,10 +195,29 @@ fn fields_memory<'a>(len: usize, entries: impl Iterator<Item = (&'a String, &'a 
 fn json_len(value: &Value) -> u64 {
     match value {
         Value::Null | Value::Bool(_) => 5,
-        Value::Number(_) => 8,
+        Value::Number(n) => number_json_len(n),
         Value::String(s) => s.len() as u64 + 3,
         Value::Array(items) => 2 + items.iter().map(json_len).sum::<u64>(),
         Value::Object(map) => fields_json_len(map.iter()),
+    }
+}
+
+/// About how long a number and the comma after it are. A large array is mostly numbers, so
+/// a guess for all of them would be far off: `7,` or `0.4242424242424242,`.
+fn number_json_len(n: &Number) -> u64 {
+    let digits = |n: u64| u64::from(n.checked_ilog10().unwrap_or(0)) + 2;
+    if let Some(n) = n.as_u64() {
+        return digits(n);
+    }
+    if let Some(n) = n.as_i64() {
+        return digits(n.unsigned_abs()) + 1;
+    }
+    // Rounded to a few decimals, or written with all its digits.
+    let millionths = n.as_f64().unwrap_or(0.0) * 1e6;
+    if (millionths - millionths.round()).abs() < 1e-3 {
+        9
+    } else {
+        19
     }
 }
 
@@ -215,12 +273,21 @@ fn document_texts(doc: &Document) -> impl Iterator<Item = &String> {
 /// [`document_size`] with the spare room of the arrays in its fields
 /// ([`value_memory`]), which many small arrays make most of the document.
 pub fn document_memory(doc: &Document) -> u64 {
+    document_memory_with(doc, kept_array_memory)
+}
+
+/// [`document_memory`] of `doc` once read back from its JSON.
+fn read_document_memory(doc: &Document) -> u64 {
+    document_memory_with(doc, |items| grown_array_memory(items.len()))
+}
+
+fn document_memory_with(doc: &Document, array: ArrayMemory) -> u64 {
     DOCUMENT_BYTES
         + document_texts(doc)
             .map(|t| text_memory(t.len()))
             .sum::<u64>()
-        + fields_memory(doc.fields.len(), doc.fields.iter())
-        + fields_memory(doc.meta.extra.len(), doc.meta.extra.iter())
+        + fields_memory(doc.fields.len(), doc.fields.iter(), array)
+        + fields_memory(doc.meta.extra.len(), doc.meta.extra.iter(), array)
 }
 
 /// About how long the JSON of a document is before its texts and fields: the names around
@@ -378,11 +445,10 @@ impl DecodeBudget {
     /// their JSON, so documents that would not fit there are refused here, where the error
     /// can still say why.
     pub fn hold_document(&mut self, doc: &Document) -> Result<(), PluginError> {
-        let memory = document_memory(doc);
-        let read_back = memory.saturating_add(document_json_len(doc));
+        let read_back = read_document_memory(doc).saturating_add(document_json_len(doc));
         self.check_documents(read_back)?;
         self.read_back = self.read_back.saturating_add(read_back);
-        self.hold(memory)
+        self.hold(document_memory(doc))
     }
 
     /// Fail unless documents that take `n` more bytes, their JSON included, could still be
@@ -547,10 +613,48 @@ mod tests {
 
     #[test]
     fn a_growing_array_counts_the_room_it_keeps() {
-        // Nine items, in room for sixteen.
-        let array = json!([1, 2, 3, 4, 5, 6, 7, 8, 9]);
-        assert_eq!(value_memory(&array), array_memory(9));
-        assert!((16 * 32..16 * 32 + 32).contains(&array_memory(9)));
+        let read = |len: usize| -> Value {
+            let array = vec![json!(1); len];
+            serde_json::from_str(&json!(array).to_string()).unwrap()
+        };
+        // Items counted for arrays read one item at a time: all the room of a small one, and
+        // the part of a large one that is resident.
+        for (len, items) in [
+            (1, 4),
+            (9, 16),
+            (1_024, 1_024),
+            (1_025, 1_537),
+            (1_100, 1_612),
+            (1_536, 2_048),
+            (2_049, 2_561),
+            (20_000, 20_512),
+        ] {
+            let memory = value_memory(&read(len));
+            assert_eq!(memory, grown_array_memory(len), "{len} items");
+            assert_eq!(memory, text_memory(items * 32), "{len} items");
+            // Allocated at its size, an array takes nothing more.
+            let mut exact = Vec::with_capacity(len);
+            exact.resize(len, json!(1));
+            assert_eq!(value_memory(&Value::Array(exact)), array_memory(len));
+        }
+        assert_eq!(value_memory(&json!([])), 0);
+    }
+
+    #[test]
+    fn documents_with_large_arrays_count_what_reading_them_back_takes() {
+        // Allocated at its size here, the array doubles in the next step.
+        let mut array = Vec::with_capacity(1_100);
+        array.resize(1_100, json!(0.123_456_789_012_345_6));
+        let mut doc = Document::default();
+        doc.fields.insert("a".into(), Value::Array(array));
+        let back = read_document_memory(&doc);
+        assert!(back >= document_memory(&doc) + 512 * 32);
+        let json = serde_json::to_string(&doc).unwrap().len() as u64;
+        let counted = document_json_len(&doc);
+        assert!(
+            counted >= json && counted < json + json / 5,
+            "{counted} {json}"
+        );
     }
 
     #[test]

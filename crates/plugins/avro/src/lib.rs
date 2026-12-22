@@ -247,12 +247,14 @@ fn convert(value: Av, schema: Option<&Schema>, names: &NamesRef, namespace: Name
                 Some(Schema::Array(a)) => Some(a.items.as_ref()),
                 _ => None,
             };
-            Value::Array(
+            // `collect` would keep the allocation of `items`, which is larger.
+            let mut out = Vec::with_capacity(items.len());
+            out.extend(
                 items
                     .into_iter()
-                    .map(|v| convert(v, items_schema, names, namespace))
-                    .collect(),
-            )
+                    .map(|v| convert(v, items_schema, names, namespace)),
+            );
+            Value::Array(out)
         }
         Av::Map(entries) => {
             let values_schema = match schema {
