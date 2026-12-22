@@ -55,9 +55,11 @@ use apache_avro::{Codec, Decimal as AvDecimal, Reader, util};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::{DateTime, NaiveTime};
-use meili_ingest_plugin_json::limits::NODE_BYTES;
+use meili_ingest_plugin_json::limits::{
+    NODE_BYTES, array_memory, map_growth, text_memory, value_memory,
+};
 use meili_ingest_plugin_json::{
-    DecodeBudget, DecodeLimits, FlattenConfig, documents_within, id_stem,
+    DecodeBudget, DecodeLimits, DocumentBuilder, FlattenConfig, id_stem,
 };
 use meili_ingest_plugin_sdk::prelude::*;
 use serde::Deserialize;
@@ -328,9 +330,12 @@ const TEMPORAL_TEXT_BYTES: u64 = 64;
 /// Text of a UUID rendered as a string.
 const UUID_TEXT_BYTES: u64 = 36;
 
-/// Memory an object key takes before its text, as
-/// [`decoded_size`](meili_ingest_plugin_json::decoded_size) counts it.
-const KEY_BYTES: u64 = std::mem::size_of::<String>() as u64;
+/// Memory of one value apache-avro reads, before its heap data.
+const SOURCE_BYTES: u64 = std::mem::size_of::<Av>() as u64;
+
+/// Memory of the name of a record's field or a map's key in the value apache-avro reads,
+/// before its text.
+const SOURCE_KEY_BYTES: u64 = std::mem::size_of::<String>() as u64;
 
 /// Base64 length of `n` bytes.
 fn base64_len(n: u64) -> u64 {
@@ -339,8 +344,8 @@ fn base64_len(n: u64) -> u64 {
 
 /// Walks one datum's encoded bytes against the writer schema, the way
 /// apache-avro's decoder reads them, without allocating anything, and adds up an
-/// upper bound on the [`decoded_size`](meili_ingest_plugin_json::decoded_size) of
-/// the JSON value [`convert`] makes of it.
+/// upper bound on the memory of the value it reads and of the JSON value [`convert`]
+/// makes of it, which exist together.
 /// apache-avro bounds each collection, not the record, so a few bytes can claim
 /// millions of values (a `null` takes no bytes at all): every node is charged as
 /// it is walked and the walk fails as soon as the datum cannot fit in `budget`,
@@ -352,7 +357,10 @@ struct Measure<'a> {
     /// 1-based index of the record, for the error messages.
     record: usize,
     nodes: u64,
-    size: u64,
+    /// Memory of the value read.
+    source: u64,
+    /// Heap memory of the JSON value ([`value_memory`]).
+    json: u64,
     /// Schema nodes entered and not yet left, as apache-avro's decoder counts them.
     depth: usize,
 }
@@ -374,20 +382,29 @@ impl Measure<'_> {
         invalid_record(self.record, &why)
     }
 
+    fn check(&self) -> Result<(), PluginError> {
+        self.budget
+            .check_memory(self.source.saturating_add(self.json))
+    }
+
     /// Charge one value node and `text` bytes of it, failing past the budget.
     fn charge(&mut self, text: u64) -> Result<(), PluginError> {
         self.nodes += 1;
         if self.nodes.is_multiple_of(CANCEL_EVERY_NODES) && self.cancelled.load(Ordering::Relaxed) {
             return Err(PluginError::Cancelled);
         }
-        self.size = self.size.saturating_add(NODE_BYTES).saturating_add(text);
-        self.budget.check_bytes(self.size)
+        let text = text_memory(usize::try_from(text).unwrap_or(usize::MAX - 16));
+        self.source = self.source.saturating_add(SOURCE_BYTES + text);
+        self.json = self.json.saturating_add(text);
+        self.check()
     }
 
-    /// Charge an object key of `len` bytes.
-    fn charge_key(&mut self, len: u64) -> Result<(), PluginError> {
-        self.size = self.size.saturating_add(KEY_BYTES).saturating_add(len);
-        self.budget.check_bytes(self.size)
+    /// Charge the key, of `len` bytes, of entry number `entry` of an object.
+    fn charge_key(&mut self, entry: usize, len: u64) -> Result<(), PluginError> {
+        let text = text_memory(usize::try_from(len).unwrap_or(usize::MAX - 16));
+        self.source = self.source.saturating_add(SOURCE_KEY_BYTES + text);
+        self.json = self.json.saturating_add(map_growth(entry) + text);
+        self.check()
     }
 
     fn take<'d>(&self, data: &mut &'d [u8], n: usize) -> Result<&'d [u8], PluginError> {
@@ -546,21 +563,31 @@ impl Measure<'_> {
                 self.take(data, fixed.size)?;
                 // {"months": m, "days": d, "millis": ms}
                 self.charge(0)?;
-                for key in ["months", "days", "millis"] {
-                    self.charge_key(key.len() as u64)?;
+                for (i, key) in ["months", "days", "millis"].into_iter().enumerate() {
+                    self.charge_key(i, key.len() as u64)?;
                     self.charge(0)?;
                 }
                 Ok(())
             }
             Schema::Array(array) => {
                 self.charge(0)?;
-                self.blocks(data, |m, data| m.walk(&array.items, namespace, data))
+                let mut items = 0;
+                self.blocks(data, |m, data| {
+                    items += 1;
+                    m.json = m.json.saturating_add(NODE_BYTES);
+                    m.walk(&array.items, namespace, data)
+                })?;
+                let spare = array_memory(items) - items as u64 * NODE_BYTES;
+                self.json = self.json.saturating_add(spare);
+                self.check()
             }
             Schema::Map(map) => {
                 self.charge(0)?;
+                let mut entries = 0;
                 self.blocks(data, |m, data| {
                     let key = m.bytes(data)?;
-                    m.charge_key(key)?;
+                    m.charge_key(entries, key)?;
+                    entries += 1;
                     m.walk(&map.types, namespace, data)
                 })
             }
@@ -574,8 +601,8 @@ impl Measure<'_> {
             Schema::Record(record) => {
                 self.charge(0)?;
                 let name = record.name.fully_qualified_name(namespace);
-                for field in &record.fields {
-                    self.charge_key(field.name.len() as u64)?;
+                for (i, field) in record.fields.iter().enumerate() {
+                    self.charge_key(i, field.name.len() as u64)?;
                     self.walk(&field.schema, name.namespace(), data)?;
                 }
                 Ok(())
@@ -659,13 +686,15 @@ fn header_codec(mut header: &[u8]) -> Option<Codec> {
 /// Read every record of an OCF payload, honouring `max_records`. Each record is
 /// measured from its encoded bytes ([`Measure`]) and counted against `budget`
 /// before it is decoded, so a record that cannot fit is refused without being
-/// materialised.
+/// materialised, then handed to `emit` with its memory ([`value_memory`]) held by the
+/// budget.
 fn decode_payload(
     data: &[u8],
     max_records: Option<usize>,
     budget: &mut DecodeBudget,
     cancelled: &Arc<AtomicBool>,
-) -> Result<Vec<Value>, PluginError> {
+    emit: &mut dyn FnMut(Value, &mut DecodeBudget) -> Result<(), PluginError>,
+) -> Result<(), PluginError> {
     // apache-avro reads and validates the header (magic, schema, codec, marker),
     // and reads nothing past it: what it leaves is the data blocks.
     let mut blocks = data;
@@ -686,7 +715,7 @@ fn decode_payload(
         PluginError::InvalidInput(format!("{NAME}: invalid Avro writer schema: {e}"))
     })?;
 
-    let mut out = Vec::new();
+    let mut read = 0usize;
     let bad_block = |why: &dyn std::fmt::Display| {
         PluginError::InvalidInput(format!("{NAME}: invalid Avro block: {why}"))
     };
@@ -715,15 +744,21 @@ fn decode_payload(
             }
         };
 
+        let inflated = match &body {
+            std::borrow::Cow::Owned(buf) => buf.capacity() as u64,
+            std::borrow::Cow::Borrowed(_) => 0,
+        };
+        budget.hold(inflated)?;
+
         let mut records: &[u8] = &body;
         for _ in 0..count {
-            if max_records.is_some_and(|max| out.len() >= max) {
-                return Ok(out);
+            if max_records.is_some_and(|max| read >= max) {
+                return Ok(());
             }
-            if out.len().is_multiple_of(256) && cancelled.load(Ordering::Relaxed) {
+            if read.is_multiple_of(256) && cancelled.load(Ordering::Relaxed) {
                 return Err(PluginError::Cancelled);
             }
-            let record = out.len() + 1;
+            let record = read + 1;
             budget.add_rows(1)?;
             let mut walked = records;
             let mut measure = Measure {
@@ -732,12 +767,13 @@ fn decode_payload(
                 cancelled,
                 record,
                 nodes: 0,
-                size: 0,
+                source: 0,
+                json: 0,
                 depth: 0,
             };
             measure.walk(&schema, None, &mut walked)?;
-            let size = measure.size;
-            budget.add_bytes(size)?;
+            let memory = measure.source + measure.json;
+            budget.hold(memory)?;
 
             let mut decoded = records;
             let value = datum
@@ -756,8 +792,13 @@ fn decode_payload(
                 return Err(invalid_record(record, &"the record takes no bytes"));
             }
             records = decoded;
-            out.push(convert(value, Some(&schema), names, None));
+            let value = convert(value, Some(&schema), names, None);
+            budget.release(memory);
+            budget.hold(value_memory(&value))?;
+            emit(value, budget)?;
+            read += 1;
         }
+        budget.release(inflated);
         // As apache-avro does: an empty block ends the data.
         if count == 0 {
             break;
@@ -768,7 +809,7 @@ fn decode_payload(
     if blocks.len() >= 10 && read_long(&mut blocks).is_none() {
         return Err(bad_block(&"bad record count"));
     }
-    Ok(out)
+    Ok(())
 }
 
 #[async_trait]
@@ -851,14 +892,14 @@ impl Plugin for AvroParserPlugin {
         let docs = run_blocking(move || {
             let mut budget = DecodeBudget::new(limits, NAME).with_memory(ctx.memory().clone());
             let cancelled = ctx.cancellation_flag();
-            let roots = decode_payload(&data, max_records, &mut budget, &cancelled)?;
-            drop(data);
-            let items = roots
-                .into_iter()
-                .enumerate()
-                .map(|(i, v)| (v, format!("{stem}_r{}", i + 1)))
-                .collect();
-            documents_within(&ctx, items, &flatten, &meta, NAME, &mut budget)
+            // Already in the step's lease.
+            budget.hold_leased(data.len() as u64)?;
+            let mut docs = DocumentBuilder::new(&ctx, &flatten, &meta, NAME);
+            let mut emit = |value, budget: &mut DecodeBudget| {
+                docs.push(value, format!("{stem}_r{}", docs.len() + 1), budget)
+            };
+            decode_payload(&data, max_records, &mut budget, &cancelled, &mut emit)?;
+            Ok::<_, PluginError>(docs.finish())
         })
         .await??;
         Ok(PluginOutput::Documents(docs))
@@ -1360,6 +1401,22 @@ mod tests {
     #[global_allocator]
     static METER: meter::Meter = meter::Meter;
 
+    /// The records of `data`, together.
+    fn decode_within(
+        data: &[u8],
+        max_records: Option<usize>,
+        limits: DecodeLimits,
+    ) -> Result<Vec<Value>, PluginError> {
+        let mut out = Vec::new();
+        let mut budget = DecodeBudget::new(limits, NAME);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        decode_payload(data, max_records, &mut budget, &cancelled, &mut |v, _| {
+            out.push(v);
+            Ok(())
+        })?;
+        Ok(out)
+    }
+
     /// Zigzag varint, as Avro writes an `int` or a `long`.
     fn zigzag(n: i64) -> Vec<u8> {
         let mut v = ((n << 1) ^ (n >> 63)) as u64;
@@ -1410,15 +1467,7 @@ mod tests {
     }
 
     fn decode(data: Vec<u8>) -> Result<Vec<Value>, PluginError> {
-        on_a_worker_stack(move || {
-            let cancelled = Arc::new(AtomicBool::new(false));
-            decode_payload(
-                &data,
-                None,
-                &mut DecodeBudget::new(DecodeLimits::default(), NAME),
-                &cancelled,
-            )
-        })
+        on_a_worker_stack(move || decode_within(&data, None, DecodeLimits::default()))
     }
 
     #[test]
@@ -1523,15 +1572,7 @@ mod tests {
             max_decoded_bytes: limit,
             ..DecodeLimits::default()
         };
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let (out, peak) = meter::peak_during(|| {
-            decode_payload(
-                &data,
-                None,
-                &mut DecodeBudget::new(limits, NAME),
-                &cancelled,
-            )
-        });
+        let (out, peak) = meter::peak_during(|| decode_within(&data, None, limits));
         let err = out.expect_err("over the limit");
         assert!(
             matches!(&err, PluginError::InvalidInput(m) if m.contains("PARSER_MAX_DECODED_MB")),
@@ -1662,7 +1703,7 @@ mod tests {
     }
 
     #[test]
-    fn every_avro_type_is_measured_above_its_decoded_size() {
+    fn every_avro_type_is_measured_above_its_memory() {
         use apache_avro::writer::datum::GenericDatumWriter;
         let (schema, value) = every_type();
         let resolved = ResolvedSchema::try_from(&schema).unwrap();
@@ -1681,7 +1722,8 @@ mod tests {
             cancelled: &cancelled,
             record: 1,
             nodes: 0,
-            size: 0,
+            source: 0,
+            json: 0,
             depth: 0,
         };
         let mut walked = encoded.as_slice();
@@ -1695,11 +1737,11 @@ mod tests {
             .read_value(&mut read)
             .unwrap();
         let json = convert(decoded, Some(&schema), resolved.get_names(), None);
-        let size = meili_ingest_plugin_json::decoded_size(&json);
-        let bound = measure.size;
+        let size = value_memory(&json);
+        let bound = measure.json;
         assert!(bound >= size, "bound {bound} under the decoded {size}");
         assert!(
-            bound < 4 * size,
+            bound < 2 * size,
             "bound {bound} far over the decoded {size}"
         );
     }
@@ -1726,36 +1768,17 @@ mod tests {
             let expected: Vec<Value> = reader
                 .map(|r| convert(r.unwrap(), Some(&schema), resolved.get_names(), None))
                 .collect();
-            let cancelled = Arc::new(AtomicBool::new(false));
-            let got = decode_payload(
-                &data,
-                None,
-                &mut DecodeBudget::new(DecodeLimits::default(), NAME),
-                &cancelled,
-            )
-            .unwrap();
+            let got = decode_within(&data, None, DecodeLimits::default()).unwrap();
             assert_eq!(got.len(), 3, "{codec:?}");
             assert_eq!(got, expected, "{codec:?}");
-            let two = decode_payload(
-                &data,
-                Some(2),
-                &mut DecodeBudget::new(DecodeLimits::default(), NAME),
-                &cancelled,
-            )
-            .unwrap();
+            let two = decode_within(&data, Some(2), DecodeLimits::default()).unwrap();
             assert_eq!(two.len(), 2, "{codec:?}");
 
             // A block whose sync marker was overwritten is refused.
             let mut bad = data.clone();
             let last = bad.len() - 1;
             bad[last] ^= 0xff;
-            let err = decode_payload(
-                &bad,
-                None,
-                &mut DecodeBudget::new(DecodeLimits::default(), NAME),
-                &cancelled,
-            )
-            .unwrap_err();
+            let err = decode_within(&bad, None, DecodeLimits::default()).unwrap_err();
             assert!(matches!(err, PluginError::InvalidInput(_)), "{err}");
         }
     }
@@ -1790,7 +1813,7 @@ mod tests {
         let pool = meili_ingest_plugin_sdk::MemoryPool::new(1 << 30);
         let ctx = ActivityContext::noop().with_memory(pool.lease(Arc::default()));
         exec(8 * 1024 * 1024, &ctx).await.unwrap();
-        assert!(pool.used() >= 4_000_000, "{} bytes", pool.used());
+        assert!(pool.used() >= 2_000_000, "{} bytes", pool.used());
     }
 
     #[tokio::test]

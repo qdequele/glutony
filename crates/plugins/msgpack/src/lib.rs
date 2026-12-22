@@ -28,18 +28,19 @@
 //!
 //! Whatever the step says, the worker's [`DecodeLimits`] (`PARSER_MAX_ROWS`,
 //! `PARSER_MAX_DECODED_MB`) bound what one payload may decode: a payload over either
-//! fails the step as invalid input instead of being truncated. Each value is
-//! measured by walking its bytes before it is decoded, so a value too large to fit
-//! is refused before any of it is allocated.
+//! fails the step as invalid input instead of being truncated. Each record is
+//! measured by walking its bytes before it is decoded, so a record too large to fit
+//! is refused before any of it is allocated, and becomes a document before the next
+//! one is decoded.
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::DateTime;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use meili_ingest_plugin_json::limits::NODE_BYTES;
+use meili_ingest_plugin_json::limits::{array_memory, map_memory, text_memory, value_memory};
 use meili_ingest_plugin_json::{
-    DecodeBudget, DecodeLimits, FlattenConfig, UniqueKeys, documents_within, id_stem, select_roots,
+    DecodeBudget, DecodeLimits, DocumentBuilder, FlattenConfig, UniqueKeys, WRAPPER_KEYS, id_stem,
 };
 use meili_ingest_plugin_sdk::prelude::*;
 use rmpv::Utf8String;
@@ -213,6 +214,9 @@ fn convert(value: Mp) -> Value {
     }
 }
 
+/// Memory of one value read, before its heap data.
+const SOURCE_BYTES: u64 = std::mem::size_of::<Mp>() as u64;
+
 /// Value nodes walked between two cancellation checks while measuring.
 const CANCEL_EVERY_NODES: u64 = 1 << 16;
 
@@ -221,16 +225,27 @@ fn base64_len(n: u64) -> u64 {
     n.div_ceil(3) * 4
 }
 
-/// Estimated decoded size, in [`decoded_size`](meili_ingest_plugin_json::decoded_size)
-/// units, of the first MessagePack value of `data`, found by walking its markers
-/// without allocating anything. Fails as soon as the value cannot fit in `budget`,
-/// so a huge value is refused before it is decoded. `Ok(None)` when the bytes end
-/// before the value does, or hold a marker MessagePack never uses.
+/// A MessagePack value found by [`measure_value`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Measured {
+    /// Bytes it takes in the payload.
+    len: usize,
+    /// Memory of the value read and of the JSON value converted from it, which exist
+    /// together: a little more than it really takes.
+    memory: u64,
+}
+
+/// Find the end of the first MessagePack value of `data` and the memory it takes once
+/// decoded, by walking its markers without allocating anything. With a `budget`, fails
+/// as soon as the value cannot fit in it, so a huge value is refused before it is
+/// decoded. `Ok(None)` when the bytes end before the value does, or hold a marker
+/// MessagePack never uses.
 fn measure_value(
     data: &[u8],
-    budget: &DecodeBudget,
+    budget: Option<&DecodeBudget>,
     cancelled: &AtomicBool,
-) -> Result<Option<u64>, PluginError> {
+) -> Result<Option<Measured>, PluginError> {
+    let check = |memory| budget.map_or(Ok(()), |b| b.check_memory(memory));
     let mut pos = 0usize;
     // Big-endian length of `width` bytes at `pos`.
     let read_len = |pos: &mut usize, width: usize| -> Option<u64> {
@@ -239,7 +254,7 @@ fn measure_value(
         Some(bytes.iter().fold(0u64, |acc, b| (acc << 8) | u64::from(*b)))
     };
     let mut pending: u64 = 1;
-    let mut size: u64 = 0;
+    let mut memory: u64 = 0;
     let mut nodes: u64 = 0;
     while pending > 0 {
         pending -= 1;
@@ -248,22 +263,26 @@ fn measure_value(
             if cancelled.load(Ordering::Relaxed) {
                 return Err(PluginError::Cancelled);
             }
-            budget.check_bytes(size)?;
+            check(memory)?;
         }
         let Some(&marker) = data.get(pos) else {
             return Ok(None);
         };
         pos += 1;
-        size += NODE_BYTES;
+        memory += SOURCE_BYTES;
         // Payload bytes to skip, and the decoded text they add.
         let (skip, text): (u64, u64) = match marker {
             0x00..=0x7f | 0xe0..=0xff | 0xc0 | 0xc2 | 0xc3 => (0, 0),
             0x80..=0x8f => {
-                pending += 2 * u64::from(marker & 0x0f);
+                let n = marker & 0x0f;
+                pending += 2 * u64::from(n);
+                memory += map_memory(n.into());
                 (0, 0)
             }
             0x90..=0x9f => {
-                pending += u64::from(marker & 0x0f);
+                let n = marker & 0x0f;
+                pending += u64::from(n);
+                memory += array_memory(n.into());
                 (0, 0)
             }
             0xa0..=0xbf => {
@@ -301,7 +320,9 @@ fn measure_value(
                 let Some(n) = read_len(&mut pos, if marker == 0xdc { 2 } else { 4 }) else {
                     return Ok(None);
                 };
+                // More items than bytes is refused below: the count is a `usize`.
                 pending += n;
+                memory = memory.saturating_add(array_memory(n as usize));
                 (0, 0)
             }
             0xde | 0xdf => {
@@ -309,6 +330,7 @@ fn measure_value(
                     return Ok(None);
                 };
                 pending += 2 * n;
+                memory = memory.saturating_add(map_memory(n as usize));
                 (0, 0)
             }
             // Never used by MessagePack.
@@ -321,67 +343,144 @@ fn measure_value(
             return Ok(None);
         }
         pos = end;
-        size += text;
+        // Once in the value read, once in the value converted.
+        memory += text_memory(skip as usize) + text_memory(text as usize);
         // Every pending item takes at least one more byte: a count past the bytes
         // left is a truncated value, not a reason to keep walking.
         if pending > (data.len() - pos) as u64 {
             return Ok(None);
         }
     }
-    budget.check_bytes(size)?;
-    Ok(Some(size))
+    check(memory)?;
+    Ok(Some(Measured { len: pos, memory }))
+}
+
+/// Where the records of a payload holding a single value are.
+enum Records<'a> {
+    /// The items of an array: how many, and the bytes they start at.
+    Items(u64, &'a [u8]),
+    /// The value itself.
+    Value,
+}
+
+/// The count in the header of an array or a map, and the bytes after it. `short` is the
+/// marker of an empty one, `wide` the marker of a count in two bytes, before that of a
+/// count in four.
+fn header(data: &[u8], short: u8, wide: u8) -> Option<(u64, &[u8])> {
+    let (&marker, rest) = data.split_first()?;
+    if marker & 0xf0 == short {
+        return Some((u64::from(marker & 0x0f), rest));
+    }
+    if marker == wide {
+        let (n, rest) = rest.split_first_chunk()?;
+        return Some((u64::from(u16::from_be_bytes(*n)), rest));
+    }
+    if marker == wide + 1 {
+        let (n, rest) = rest.split_first_chunk()?;
+        return Some((u64::from(u32::from_be_bytes(*n)), rest));
+    }
+    None
+}
+
+/// The item count of the array at the start of `data`, and its items.
+fn array_items(data: &[u8]) -> Option<(u64, &[u8])> {
+    header(data, 0x90, 0xdc)
+}
+
+/// Find the records in the single value `data`, already walked once, as
+/// [`select_roots`](meili_ingest_plugin_json::select_roots) picks them: a value behaves
+/// like a JSON document, where an array or a wrapper object holds the records.
+fn find_records<'a>(data: &'a [u8], cancelled: &AtomicBool) -> Result<Records<'a>, PluginError> {
+    if let Some((n, items)) = array_items(data) {
+        return Ok(Records::Items(n, items));
+    }
+    let Some((entries, mut rest)) = header(data, 0x80, 0xde) else {
+        return Ok(Records::Value);
+    };
+    // The first entry of each wrapper key: a repeated key gets a suffix.
+    let mut found: [Option<&[u8]>; WRAPPER_KEYS.len()] = Default::default();
+    for _ in 0..entries {
+        let Some(key) = measure_value(rest, None, cancelled)? else {
+            return Ok(Records::Value);
+        };
+        let (key, after) = rest.split_at(key.len);
+        let Some(value) = measure_value(after, None, cancelled)? else {
+            return Ok(Records::Value);
+        };
+        // Longer than the wrapper keys, however they are written.
+        if key.len() <= 16
+            && let Ok(key) = rmpv::decode::read_value(&mut &key[..])
+        {
+            let key = map_key(key);
+            if let Some(i) = WRAPPER_KEYS.iter().position(|k| *k == key) {
+                found[i].get_or_insert(after);
+            }
+        }
+        rest = &after[value.len..];
+    }
+    Ok(found
+        .into_iter()
+        .flatten()
+        .find_map(array_items)
+        .map_or(Records::Value, |(n, items)| Records::Items(n, items)))
 }
 
 /// Read the concatenated MessagePack values in the payload: all of them, or the
-/// first `max_records` when set. Each value is measured against `budget` before it
-/// is decoded, and the records produced are counted against them.
+/// first `max_records` when set. Each record is counted against `budget` and measured
+/// before it is decoded, then handed to `emit` with its memory
+/// ([`value_memory`]) held by the budget.
 fn decode_payload(
     data: &[u8],
     max_records: Option<usize>,
     budget: &mut DecodeBudget,
     cancelled: &AtomicBool,
-) -> Result<Vec<Value>, PluginError> {
+    emit: &mut dyn FnMut(Value, &mut DecodeBudget) -> Result<(), PluginError>,
+) -> Result<(), PluginError> {
     if data.is_empty() {
         return Err(PluginError::InvalidInput(format!(
             "{NAME}: payload is empty"
         )));
     }
-    let mut rest = data;
-    let mut values = Vec::new();
-    while !rest.is_empty() {
+    let invalid = |count: usize, rest: &[u8], why: &dyn std::fmt::Display| {
+        let offset = data.len() - rest.len();
+        PluginError::InvalidInput(format!(
+            "{NAME}: invalid MessagePack after {count} value(s) at byte {offset}: {why}"
+        ))
+    };
+    const TRUNCATED: &str = "the value is truncated or uses a reserved marker";
+    let first =
+        measure_value(data, None, cancelled)?.ok_or_else(|| invalid(0, data, &TRUNCATED))?;
+    // Several concatenated values are already one record each.
+    let (mut rest, mut left) = (data, None);
+    if first.len == data.len()
+        && let Records::Items(n, items) = find_records(data, cancelled)?
+    {
+        let wanted = max_records.map_or(n, |max| n.min(max as u64));
+        budget.check_rows(wanted)?;
+        (rest, left) = (items, Some(n));
+    }
+    let mut count = 0usize;
+    while left.map_or(!rest.is_empty(), |n| (count as u64) < n) {
         if cancelled.load(Ordering::Relaxed) {
             return Err(PluginError::Cancelled);
         }
-        if max_records.is_some_and(|max| values.len() >= max) {
-            // More values follow, so the payload is a concatenation: one record each.
+        if max_records.is_some_and(|max| count >= max) {
             break;
         }
-        let (count, offset) = (values.len(), data.len() - rest.len());
-        let invalid = |why: &dyn std::fmt::Display| {
-            PluginError::InvalidInput(format!(
-                "{NAME}: invalid MessagePack after {count} value(s) at byte {offset}: {why}"
-            ))
-        };
         budget.add_rows(1)?;
-        let size = measure_value(rest, budget, cancelled)?
-            .ok_or_else(|| invalid(&"the value is truncated or uses a reserved marker"))?;
-        budget.add_bytes(size)?;
-        let value = rmpv::decode::read_value(&mut rest).map_err(|e| invalid(&e))?;
-        values.push(convert(value));
+        let measured = measure_value(rest, Some(budget), cancelled)?
+            .ok_or_else(|| invalid(count, rest, &TRUNCATED))?;
+        budget.hold(measured.memory)?;
+        let mut after = rest;
+        let value = rmpv::decode::read_value(&mut after).map_err(|e| invalid(count, rest, &e))?;
+        let value = convert(value);
+        budget.release(measured.memory);
+        budget.hold(value_memory(&value))?;
+        emit(value, budget)?;
+        rest = after;
+        count += 1;
     }
-    // One value behaves like a JSON document: an array or a wrapper object holds
-    // the records. Several concatenated values are already one record each.
-    let mut roots = if values.len() == 1 && rest.is_empty() {
-        select_roots(values.pop().expect("len checked"))
-    } else {
-        values
-    };
-    if let Some(max) = max_records {
-        roots.truncate(max);
-    }
-    // The records a single value holds were counted as one row above.
-    budget.check_rows(roots.len() as u64)?;
-    Ok(roots)
+    Ok(())
 }
 
 #[async_trait]
@@ -464,14 +563,14 @@ impl Plugin for MsgpackParserPlugin {
         let docs = run_blocking(move || {
             let mut budget = DecodeBudget::new(limits, NAME).with_memory(ctx.memory().clone());
             let cancelled = ctx.cancellation_flag();
-            let roots = decode_payload(&data, max_records, &mut budget, &cancelled)?;
-            drop(data);
-            let items = roots
-                .into_iter()
-                .enumerate()
-                .map(|(i, v)| (v, format!("{stem}_{i}")))
-                .collect();
-            documents_within(&ctx, items, &flatten, &meta, NAME, &mut budget)
+            // Already in the step's lease.
+            budget.hold_leased(data.len() as u64)?;
+            let mut docs = DocumentBuilder::new(&ctx, &flatten, &meta, NAME);
+            let mut emit = |value, budget: &mut DecodeBudget| {
+                docs.push(value, format!("{stem}_{}", docs.len()), budget)
+            };
+            decode_payload(&data, max_records, &mut budget, &cancelled, &mut emit)?;
+            Ok::<_, PluginError>(docs.finish())
         })
         .await??;
         Ok(PluginOutput::Documents(docs))
@@ -729,6 +828,65 @@ mod tests {
         );
     }
 
+    /// The records of `data`, together.
+    fn decode(
+        data: &[u8],
+        max_records: Option<usize>,
+        limits: DecodeLimits,
+        cancelled: &AtomicBool,
+    ) -> Result<Vec<Value>, PluginError> {
+        let mut out = Vec::new();
+        let mut budget = DecodeBudget::new(limits, NAME);
+        decode_payload(data, max_records, &mut budget, cancelled, &mut |v, _| {
+            out.push(v);
+            Ok(())
+        })?;
+        Ok(out)
+    }
+
+    #[test]
+    fn records_are_found_where_the_json_rules_find_them() {
+        let entry = |k: &str, v: Mp| (Mp::from(k), v);
+        let items = |from: i64, n: i64| Mp::Array((from..from + n).map(Mp::from).collect());
+        let values = [
+            Mp::Map(vec![
+                entry("data", items(1, 2)),
+                entry("documents", items(5, 1)),
+            ]),
+            Mp::Map(vec![
+                entry("documents", Mp::from(3)),
+                entry("hits", items(5, 3)),
+            ]),
+            // The second `items` is renamed, so it is not the wrapper.
+            Mp::Map(vec![entry("items", Mp::Nil), entry("items", items(1, 2))]),
+            Mp::Map(vec![
+                entry("items", items(1, 2)),
+                entry("items", items(4, 1)),
+            ]),
+            // A binary key is written in base64: `u\xab\x5a` is `data`.
+            Mp::Map(vec![(Mp::Binary(vec![0x75, 0xab, 0x5a]), items(1, 2))]),
+            Mp::Map(vec![(Mp::from(1), items(1, 2))]),
+            // Counts in two and in four bytes.
+            items(0, 20),
+            items(0, 70_000),
+            Mp::Map(
+                (0..70_000)
+                    .map(|i| (Mp::from(i), Mp::Nil))
+                    .chain([entry("data", items(0, 20))])
+                    .collect(),
+            ),
+            Mp::Map(vec![]),
+            Mp::Array(vec![]),
+            Mp::from("text"),
+        ];
+        let never = AtomicBool::new(false);
+        for value in values {
+            let expected = meili_ingest_plugin_json::select_roots(convert(value.clone()));
+            let found = decode(&pack_raw(&value), None, DecodeLimits::default(), &never).unwrap();
+            assert!(found == expected, "{value:.100}");
+        }
+    }
+
     #[test]
     fn the_worker_limits_bound_records_and_decoded_bytes_before_decoding() {
         let never = AtomicBool::new(false);
@@ -738,46 +896,21 @@ mod tests {
         };
         // Concatenated values, and the elements of a single array value.
         for data in [vec![0xC0; 4], pack(&json!([1, 2, 3, 4]))] {
-            let err = decode_payload(&data, None, &mut DecodeBudget::new(rows_cap, NAME), &never)
-                .unwrap_err();
+            let err = decode(&data, None, rows_cap, &never).unwrap_err();
             assert!(
                 matches!(&err, PluginError::InvalidInput(m) if m.contains("PARSER_MAX_ROWS")),
                 "{err}"
             );
             // Truncating below the cap is the step's own choice; above it is not.
-            assert_eq!(
-                decode_payload(
-                    &data,
-                    Some(3),
-                    &mut DecodeBudget::new(rows_cap, NAME),
-                    &never
-                )
-                .unwrap()
-                .len(),
-                3
-            );
-            assert!(
-                decode_payload(
-                    &data,
-                    Some(4),
-                    &mut DecodeBudget::new(rows_cap, NAME),
-                    &never
-                )
-                .is_err()
-            );
+            assert_eq!(decode(&data, Some(3), rows_cap, &never).unwrap().len(), 3);
+            assert!(decode(&data, Some(4), rows_cap, &never).is_err());
         }
         // `max_records` reading only the first value still treats the payload as
         // a concatenation, as before.
         let mut two = pack(&json!([1, 2]));
         two.extend(pack(&json!([3])));
         assert_eq!(
-            decode_payload(
-                &two,
-                Some(1),
-                &mut DecodeBudget::new(DecodeLimits::default(), NAME),
-                &never
-            )
-            .unwrap(),
+            decode(&two, Some(1), DecodeLimits::default(), &never).unwrap(),
             vec![json!([1, 2])]
         );
 
@@ -790,21 +923,15 @@ mod tests {
             max_decoded_bytes: 1024 * 1024,
             ..DecodeLimits::default()
         };
-        let err = decode_payload(&data, None, &mut DecodeBudget::new(bytes_cap, NAME), &never)
-            .unwrap_err();
+        let err = decode(&data, None, bytes_cap, &never).unwrap_err();
         assert!(
             matches!(&err, PluginError::InvalidInput(m) if m.contains("PARSER_MAX_DECODED_MB")),
             "{err}"
         );
         assert_eq!(
-            decode_payload(
-                &data,
-                None,
-                &mut DecodeBudget::new(DecodeLimits::default(), NAME),
-                &never
-            )
-            .unwrap()
-            .len(),
+            decode(&data, None, DecodeLimits::default(), &never)
+                .unwrap()
+                .len(),
             1
         );
     }
@@ -812,23 +939,21 @@ mod tests {
     #[test]
     fn the_measured_size_matches_the_decoded_values() {
         let never = AtomicBool::new(false);
-        let budget = DecodeBudget::new(DecodeLimits::default(), NAME);
         let value = json!({"id": 1, "name": "Alice", "tags": ["a", "b"], "n": null, "f": 1.5});
-        let size = measure_value(&pack(&value), &budget, &never)
-            .unwrap()
-            .unwrap();
-        let string = std::mem::size_of::<String>() as u64;
-        // The measure counts keys as nodes; the decoded map as key strings.
-        let decoded = meili_ingest_plugin_json::decoded_size(&value);
+        let data = pack(&value);
+        let measured = measure_value(&data, None, &never).unwrap().unwrap();
+        assert_eq!(measured.len, data.len());
+        // The value read is held next to the one converted from it.
+        let converted = value_memory(&value);
         assert!(
-            size + 5 * string >= decoded && size <= decoded + 5 * NODE_BYTES,
-            "{size} vs {decoded}"
+            measured.memory >= converted && measured.memory < 3 * converted,
+            "{measured:?} vs {converted}"
         );
         // Truncated values and the reserved marker are not measured.
-        assert_eq!(measure_value(&[0x92, 0xC0], &budget, &never).unwrap(), None);
-        assert_eq!(measure_value(&[0xC1], &budget, &never).unwrap(), None);
+        assert_eq!(measure_value(&[0x92, 0xC0], None, &never).unwrap(), None);
+        assert_eq!(measure_value(&[0xC1], None, &never).unwrap(), None);
         assert_eq!(
-            measure_value(&[0xDD, 0xFF, 0xFF, 0xFF, 0xFF], &budget, &never).unwrap(),
+            measure_value(&[0xDD, 0xFF, 0xFF, 0xFF, 0xFF], None, &never).unwrap(),
             None,
             "a count past the bytes left is not walked"
         );
@@ -837,13 +962,7 @@ mod tests {
     #[test]
     fn a_cancel_stops_the_decode_loop() {
         let cancelled = AtomicBool::new(true);
-        let err = decode_payload(
-            &[0xC0; 10],
-            None,
-            &mut DecodeBudget::new(DecodeLimits::default(), NAME),
-            &cancelled,
-        )
-        .unwrap_err();
+        let err = decode(&[0xC0; 10], None, DecodeLimits::default(), &cancelled).unwrap_err();
         assert!(matches!(err, PluginError::Cancelled), "{err}");
     }
 

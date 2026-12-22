@@ -11,13 +11,7 @@ use meili_ingest_plugin_sdk::PluginError;
 use serde::de::{DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 
-use crate::KEY_BYTES;
-use crate::limits::{DecodeBudget, NODE_BYTES};
-
-/// A map allocates its entries by the node, eleven at a time, so an object of one key
-/// takes as much as one of eleven. Objects count as at least this many entries: with
-/// the pool's own factor of two on every decoded byte, that is what a node takes.
-const MIN_OBJECT_ENTRIES: u64 = 5;
+use crate::limits::{DecodeBudget, NODE_BYTES, array_memory, map_growth, text_memory};
 
 /// Why a text gave no value.
 pub(crate) enum ParseError {
@@ -27,7 +21,8 @@ pub(crate) enum ParseError {
     Refused(PluginError),
 }
 
-/// Parse `data` as exactly one JSON value, like [`serde_json::from_slice`].
+/// Parse `data` as exactly one JSON value, like [`serde_json::from_slice`]. The budget
+/// then holds the heap memory of the value ([`value_memory`](crate::limits::value_memory)).
 pub(crate) fn parse_value(data: &[u8], budget: &mut DecodeBudget) -> Result<Value, ParseError> {
     let mut refused = None;
     let mut de = serde_json::Deserializer::from_slice(data);
@@ -44,7 +39,7 @@ pub(crate) fn parse_value(data: &[u8], budget: &mut DecodeBudget) -> Result<Valu
     }
 }
 
-/// Builds one [`Value`], counting it first.
+/// Builds one [`Value`], counting its heap memory first.
 struct Counted<'a> {
     budget: &'a mut DecodeBudget,
     /// The budget's own error: serde's can only carry a message.
@@ -53,7 +48,7 @@ struct Counted<'a> {
 
 impl Counted<'_> {
     fn charge<E: serde::de::Error>(&mut self, bytes: u64) -> Result<(), E> {
-        self.budget.add_bytes(bytes).map_err(|e| {
+        self.budget.hold(bytes).map_err(|e| {
             let message = E::custom(&e);
             *self.refused = Some(e);
             message
@@ -71,8 +66,7 @@ impl Counted<'_> {
 impl<'de> DeserializeSeed<'de> for Counted<'_> {
     type Value = Value;
 
-    fn deserialize<D: Deserializer<'de>>(mut self, de: D) -> Result<Value, D::Error> {
-        self.charge(NODE_BYTES)?;
+    fn deserialize<D: Deserializer<'de>>(self, de: D) -> Result<Value, D::Error> {
         de.deserialize_any(self)
     }
 }
@@ -105,29 +99,26 @@ impl<'de> Visitor<'de> for Counted<'_> {
     }
 
     fn visit_str<E: serde::de::Error>(mut self, v: &str) -> Result<Value, E> {
-        self.charge(v.len() as u64)?;
+        self.charge(text_memory(v.len()))?;
         Ok(Value::String(v.to_owned()))
     }
 
     fn visit_seq<A: SeqAccess<'de>>(mut self, mut seq: A) -> Result<Value, A::Error> {
         let mut items = Vec::new();
         while let Some(item) = seq.next_element_seed(self.nested())? {
+            self.charge(NODE_BYTES)?;
             items.push(item);
         }
+        self.charge(array_memory(items.len()) - items.len() as u64 * NODE_BYTES)?;
         Ok(Value::Array(items))
     }
 
     fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<Value, A::Error> {
         let mut out = Map::new();
-        let mut entries = 0u64;
         while let Some(key) = map.next_key::<String>()? {
-            self.charge(KEY_BYTES + key.len() as u64)?;
+            self.charge(map_growth(out.len()) + text_memory(key.len()))?;
             // As in `serde_json`, the last of two equal keys wins.
             out.insert(key, map.next_value_seed(self.nested())?);
-            entries += 1;
-        }
-        if entries > 0 && entries < MIN_OBJECT_ENTRIES {
-            self.charge((MIN_OBJECT_ENTRIES - entries) * (KEY_BYTES + NODE_BYTES))?;
         }
         Ok(Value::Object(out))
     }
