@@ -50,7 +50,9 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures::StreamExt as _;
 use futures::stream::BoxStream;
-use meili_ingest_plugin_sdk::limits::{DOCUMENT_BYTES, NODE_BYTES, map_memory, text_memory};
+use meili_ingest_plugin_sdk::limits::{
+    DOCUMENT_BYTES, grown_array_memory, map_memory, text_memory,
+};
 use meili_ingest_plugin_sdk::{
     Blob, ContentRef, Document, MemoryLease, PluginError, PluginInput, PluginOutput,
 };
@@ -1884,13 +1886,14 @@ enum Container {
     /// A map of free-form values (a document's `fields`, its metadata's `extra`, or an
     /// object inside one), with its entries so far.
     Map(usize),
-    /// A list inside a map.
-    Values,
+    /// A list inside a map, with its commas so far.
+    Values(usize),
 }
 
 /// Estimated memory a spilled output takes once decoded from `json`, without decoding it.
 /// Counts like [`document_size`](meili_ingest_plugin_sdk::limits::document_size): whole
-/// map nodes for every object of a document's fields, a block for every text.
+/// map nodes for every object of a document's fields, a block for every text. An array also
+/// counts the room it keeps from being read one item at a time.
 fn decoded_json_size(json: &[u8]) -> u64 {
     let mut size = 0;
     let mut open: Vec<Container> = Vec::new();
@@ -1921,7 +1924,7 @@ fn decoded_json_size(json: &[u8]) -> u64 {
             }
             b'{' => {
                 open.push(match inside {
-                    Container::Map(_) | Container::Values => Container::Map(0),
+                    Container::Map(_) | Container::Values(_) => Container::Map(0),
                     Container::Struct if matches!(key, b"fields" | b"extra") => Container::Map(0),
                     Container::Struct => Container::Struct,
                     Container::Structs => {
@@ -1932,16 +1935,13 @@ fn decoded_json_size(json: &[u8]) -> u64 {
                 at_key = true;
             }
             b'[' => open.push(match inside {
-                Container::Map(_) | Container::Values => {
-                    size += NODE_BYTES;
-                    Container::Values
-                }
+                Container::Map(_) | Container::Values(_) => Container::Values(0),
                 Container::Struct | Container::Structs => Container::Structs,
             }),
-            b',' => match inside {
-                Container::Values => size += NODE_BYTES,
-                Container::Structs => {}
-                Container::Struct | Container::Map(_) => at_key = true,
+            b',' => match open.last_mut() {
+                Some(Container::Values(commas)) => *commas += 1,
+                Some(Container::Structs) => {}
+                Some(Container::Struct | Container::Map(_)) | None => at_key = true,
             },
             b':' => {
                 if let Some(Container::Map(entries)) = open.last_mut() {
@@ -1949,9 +1949,12 @@ fn decoded_json_size(json: &[u8]) -> u64 {
                 }
             }
             b'}' | b']' => {
-                if let Some(Container::Map(entries)) = open.pop() {
-                    size += map_memory(entries);
-                }
+                size += match open.pop() {
+                    Some(Container::Map(entries)) => map_memory(entries),
+                    Some(Container::Values(_)) if json[..at - 1].ends_with(b"[") => 0,
+                    Some(Container::Values(commas)) => grown_array_memory(commas + 1),
+                    Some(Container::Struct | Container::Structs) | None => 0,
+                };
                 at_key = false;
             }
             _ => {}
@@ -2476,7 +2479,7 @@ mod tests {
 
     #[test]
     fn the_estimate_of_a_spilled_output_is_what_its_documents_take() {
-        use meili_ingest_plugin_sdk::limits::document_size;
+        use meili_ingest_plugin_sdk::limits::document_memory;
         let mut nested = Document::with_id("a", "say \"hi\", {[:]} \\");
         nested.title = Some("fields".into());
         nested.meta.source = Some("extra".into());
@@ -2496,14 +2499,32 @@ mod tests {
             doc.fields = (0..columns).map(|i| (format!("c{i}"), i.into())).collect();
             doc
         };
+        let array = |len: usize| {
+            let mut doc = Document::with_id("catalogue_r1", "1 2 3");
+            let numbers = vec![serde_json::json!(0.123_456_789); len];
+            doc.fields = [("numbers".to_owned(), numbers.into())]
+                .into_iter()
+                .collect();
+            doc
+        };
         for docs in [
             vec![nested; 10],
+            vec![array(0); 50],
+            vec![array(1); 50],
+            vec![array(3); 50],
+            vec![array(768); 5],
+            vec![array(1_025); 5],
+            vec![array(1_100); 5],
             vec![row(0); 50],
             vec![row(2); 50],
             vec![row(30); 50],
         ] {
-            let real: u64 = docs.iter().map(document_size).sum();
             let json = serde_json::to_vec(&PluginOutput::Documents(docs.clone())).unwrap();
+            // Read back, arrays keep the room they were grown to.
+            let PluginOutput::Documents(back) = serde_json::from_slice(&json).unwrap() else {
+                panic!("not documents")
+            };
+            let real: u64 = back.iter().map(document_memory).sum();
             let estimate = decoded_json_size(&json);
             assert!(estimate >= real, "{estimate} < {real}");
             assert!(estimate <= real * 11 / 10, "{estimate} vs {real}");
