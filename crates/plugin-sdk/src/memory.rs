@@ -49,9 +49,14 @@
 //!   fit next to it gets no turn: keeping the others out would not help it.
 //! - A turn is short. After one in vain, nobody gets another for five times as long.
 //!
+//! Steps of a minute or two that overlap look the same as memory held for good, and could
+//! keep a step out for hours. So one that has waited for ten minutes gets a long turn, of up
+//! to four, for which nothing is taken to last. If something does, that was in vain, and
+//! nobody gets another long turn for five times as long.
+//!
 //! The numbers are estimates, not allocator truth.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -79,6 +84,12 @@ const TURN: Duration = Duration::from_secs(30);
 
 /// After a turn in vain, how many times as long the line has none.
 const REST: u32 = 5;
+
+/// After how many turns' time in line a step gets a long turn: ten minutes.
+const PATIENCE: u32 = 20;
+
+/// How many turns a long one lasts at most: four minutes.
+const LONG: u32 = 8;
 
 /// How much later than announced a step may come back and keep its turn: its attempt also
 /// waits for a slot, and another worker may get it first.
@@ -112,6 +123,22 @@ impl Turn {
     }
 }
 
+/// Whose turn it is.
+#[derive(Debug, Clone, Copy)]
+struct Current {
+    key: Uuid,
+    since: Instant,
+    /// It is a long one.
+    long: bool,
+}
+
+/// When a step was refused.
+#[derive(Debug, Clone, Copy)]
+struct Refused {
+    first: Instant,
+    last: Instant,
+}
+
 /// A medium or large lease.
 #[derive(Debug, Clone, Copy)]
 struct Held {
@@ -137,10 +164,22 @@ struct State {
     used: u64,
     held: Vec<Held>,
     line: VecDeque<Turn>,
-    /// Whose turn it is, and since when.
-    turn: Option<(Uuid, Instant)>,
+    /// The steps that wait, by key. Kept longer than their place in line, which they lose
+    /// while another worker has them or they queue for a slot.
+    refused: HashMap<Uuid, Refused>,
+    turn: Option<Current>,
     /// No turns before.
     rest: Option<Instant>,
+    /// No long turns before.
+    long_rest: Option<Instant>,
+}
+
+impl State {
+    /// Forget that `key` waits.
+    fn leave(&mut self, key: Uuid) {
+        self.line.retain(|t| t.key != key);
+        self.refused.remove(&key);
+    }
 }
 
 #[derive(Debug)]
@@ -247,7 +286,9 @@ impl Shared {
     fn pass_turns(&self, state: &mut State, now: Instant) {
         let gone = |t: &Turn| t.away.is_some_and(|(_, until)| until <= now);
         state.line.retain(|t| !gone(t));
-        if let Some((key, since)) = state.turn {
+        let patience = self.turn * PATIENCE;
+        state.refused.retain(|_, r| now < r.last + patience);
+        if let Some(Current { key, since, long }) = state.turn {
             let place = state.line.iter().position(|t| t.key == key);
             let Some(place) = place else {
                 // It was served, or gave up.
@@ -256,12 +297,15 @@ impl Shared {
             };
             let first = &state.line[place];
             let lasted = now.saturating_duration_since(since);
-            let over = lasted >= self.turn;
-            if !over && first.is_near(now) && self.has_hope(state, first, now) {
+            let over = lasted >= if long { self.turn * LONG } else { self.turn };
+            if !over && first.is_near(now) && (long || self.has_hope(state, first, now)) {
                 return;
             }
             state.turn = None;
             state.rest = Some(now + lasted.min(self.turn) * REST);
+            if long {
+                state.long_rest = Some(now + lasted * REST);
+            }
             if over && let Some(first) = state.line.remove(place) {
                 state.line.push_back(first);
             }
@@ -273,18 +317,28 @@ impl Shared {
         if state.rest.is_some_and(|until| now < until) {
             return;
         }
+        let rested = state.long_rest.is_none_or(|until| until <= now);
+        let long = |t: &Turn| {
+            let refused = state.refused.get(&t.key);
+            rested && refused.is_some_and(|r| r.first + self.turn * PATIENCE <= now)
+        };
         let mut line = state.line.iter();
-        let next = line.find(|t| t.is_near(now) && self.has_hope(state, t, now));
-        state.turn = next.map(|t| (t.key, now));
+        let next = line.find(|t| t.is_near(now) && (long(t) || self.has_hope(state, t, now)));
+        state.turn = next.map(|t| Current {
+            key: t.key,
+            since: now,
+            long: long(t),
+        });
     }
 
     /// Whether `lease` leaves what it needs to the one whose turn it is when it counts for
     /// `bytes`. One that ran before the turn may go on.
     fn respects_turn(&self, state: &State, lease: &Lease, bytes: u64, now: Instant) -> bool {
-        let Some((first, began)) = state.turn.filter(|(first, _)| *first != lease.key) else {
+        let Some(current) = state.turn.filter(|t| t.key != lease.key) else {
             return true;
         };
-        let Some(turn) = state.line.iter().find(|t| t.key == first) else {
+        let began = current.since;
+        let Some(turn) = state.line.iter().find(|t| t.key == current.key) else {
             return true;
         };
         let own = |h: &&Held| h.id == lease.id;
@@ -293,8 +347,8 @@ impl Shared {
         }
         // Those that run since before are waited for, unless they last.
         let stays = |h: &&Held| {
-            let ends = h.since < began && now < h.since + self.turn;
-            !(ends || own(h) || h.key == first)
+            let ends = h.since < began && (current.long || now < h.since + self.turn);
+            !(ends || own(h) || h.key == current.key)
         };
         let others = self.sum(state.held.iter().filter(stays));
         self.has_room(turn.need, self.add(others, bytes))
@@ -506,6 +560,12 @@ impl Lease {
         if !fits(after) {
             let need = need.max(after);
             self.need.store(need, Ordering::Relaxed);
+            let refused = state.refused.entry(self.key);
+            let first = Refused {
+                first: now,
+                last: now,
+            };
+            refused.or_insert(first).last = now;
             match state.line.iter_mut().find(|t| t.key == self.key) {
                 Some(turn) => {
                     turn.need = need;
@@ -525,7 +585,7 @@ impl Lease {
         self.peak.fetch_max(held, Ordering::Relaxed);
         // It has what it stood in line for.
         if after >= need {
-            state.line.retain(|t| t.key != self.key);
+            state.leave(self.key);
         }
         true
     }
@@ -586,7 +646,7 @@ impl Lease {
 impl Drop for Lease {
     fn drop(&mut self) {
         if !self.comes_back.load(Ordering::Relaxed) {
-            self.shared.state().line.retain(|t| t.key != self.key);
+            self.shared.state().leave(self.key);
         }
         self.give_back(u64::MAX);
     }
@@ -817,6 +877,7 @@ mod tests {
         let state = pool.shared.state();
         assert_eq!((state.used, state.held.len()), (0, 0));
         assert!(state.line.is_empty(), "{state:?}");
+        assert!(state.refused.is_empty(), "{state:?}");
     }
 
     /// A 1 GiB pool for 8 steps, as in production, but a thousand times faster.
@@ -1145,6 +1206,91 @@ mod tests {
             std::thread::sleep(turn / 10);
         }
         drop(running);
+    }
+
+    #[test]
+    fn steps_that_overlap_do_not_keep_a_large_one_out_forever() {
+        // A new enrichment starts before the last one ends, and each lasts longer than a turn.
+        let turn = Duration::from_millis(20);
+        let pool = production(turn);
+        let stuck = Uuid::new_v4();
+        let mut running = VecDeque::new();
+        let began = Instant::now();
+        let mut next = began;
+        loop {
+            let now = Instant::now();
+            while running.front().is_some_and(|(end, _)| *end <= now) {
+                running.pop_front();
+            }
+            let another = pool.lease_waiting(flag(), Duration::ZERO);
+            if now >= next && another.grow_blocking(330 * MIB).is_ok() {
+                running.push_back((now + 3 * turn, another));
+                next = now + 2 * turn;
+            }
+            let lease = pool.lease_with_turn(stuck, 727 * MIB, flag(), Duration::ZERO);
+            if lease.book().is_ok() {
+                break;
+            }
+            lease.comes_back_in(Duration::ZERO);
+            assert!(began.elapsed() < 3 * PATIENCE * turn, "never served");
+            std::thread::sleep(turn / 20);
+        }
+    }
+
+    #[test]
+    fn long_turns_in_vain_are_late_and_far_apart() {
+        let pool = production(TURN);
+        let holder = pool.lease(flag());
+        holder.grow_blocking(330 * MIB).unwrap();
+        let stuck = pool.lease_waiting(flag(), Duration::ZERO);
+        stuck.grow_blocking(727 * MIB).unwrap_err();
+        let mut state = pool.shared.state();
+        let began = Instant::now();
+        // The seconds of two hours it has a turn.
+        let turns: Vec<_> = (31..7_200)
+            .filter(|s| {
+                let now = began + Duration::from_secs(*s);
+                state.refused.values_mut().for_each(|r| r.last = now);
+                pool.shared.pass_turns(&mut state, now);
+                state.turn.is_some()
+            })
+            .collect();
+        assert!((600..610).contains(&turns[0]), "{}", turns[0]);
+        for since in &turns {
+            let within = turns.iter().filter(|s| (*since..since + 1_440).contains(s));
+            assert!(within.count() <= 241);
+        }
+        assert!(turns.len() > 4 * 240, "{}", turns.len());
+    }
+
+    #[test]
+    fn how_long_a_step_waits_outlives_its_place_in_line() {
+        let pool = production(TURN);
+        let holder = pool.lease(flag());
+        holder.grow_blocking(900 * MIB).unwrap();
+        let key = Uuid::new_v4();
+        let first = || pool.shared.state().refused.get(&key).map(|r| r.first);
+        come_back(&pool, key, 500 * MIB);
+        let began = first();
+        assert!(began.is_some());
+        // Another worker had it for a while.
+        let pass = |later| {
+            let mut state = pool.shared.state();
+            pool.shared.pass_turns(&mut state, Instant::now() + later);
+        };
+        pass(TURN_GRACE);
+        assert_eq!(pool.waiting(), 0);
+        come_back(&pool, key, 500 * MIB);
+        assert_eq!((pool.waiting(), first()), (1, began));
+        // It never came back.
+        pass(PATIENCE * TURN);
+        assert_eq!((pool.waiting(), first()), (0, None));
+        // It was served.
+        come_back(&pool, key, 500 * MIB);
+        drop(holder);
+        let lease = pool.lease_with_turn(key, 500 * MIB, flag(), Duration::ZERO);
+        lease.book().unwrap();
+        assert_eq!(first(), None);
     }
 
     #[test]
