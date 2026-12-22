@@ -20,12 +20,16 @@
 //! than [`MAX_DEPTH`], gives one tag more than [`MAX_ATTRIBUTES`] attributes, or takes
 //! more memory than the worker's [`DecodeLimits`] allow.
 
-use std::collections::HashSet;
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
 
-use ego_tree::NodeRef;
 use ego_tree::iter::Edge;
-use html5ever::tendril::{StrTendril, TendrilSink};
-use html5ever::{ParseOpts, parse_document};
+use ego_tree::{NodeId, NodeRef};
+use html5ever::TokenizerResult;
+use html5ever::buffer_queue::BufferQueue;
+use html5ever::tendril::StrTendril;
+use html5ever::tokenizer::{Token, TokenSink, TokenSinkResult, Tokenizer, TokenizerOpts};
+use html5ever::tree_builder::{TreeBuilder, TreeSink};
 use meili_ingest_plugin_sdk::DecodeLimits;
 use meili_ingest_plugin_sdk::limits::DecodeBudget;
 use meili_ingest_plugin_sdk::prelude::*;
@@ -87,10 +91,7 @@ const CELL_TAGS: &[&str] = &["td", "th"];
 /// Deepest nesting a page may have. Browsers flatten a page past 512 levels, and real
 /// pages stay under 100; the margin is for old pages that never close their `<font>`s,
 /// each of which nests the rest of the page one level deeper.
-const MAX_DEPTH: usize = 2_048;
-
-/// Tags between two looks at the depth, which walks up from the last node made.
-const DEPTH_CHECK_EVERY: usize = 16;
+const MAX_DEPTH: u32 = 4_096;
 
 /// Most attributes one tag may carry. The tokenizer compares each new attribute with
 /// all the previous ones; real tags have a few dozen at most.
@@ -99,10 +100,11 @@ const MAX_ATTRIBUTES: usize = 20_000;
 /// Most bytes handed to the parser between two looks at the tree and at cancellation.
 const PIECE_BYTES: usize = 64 * 1024;
 
-/// Memory one node of the parsed tree takes before its attributes: the node, and its
-/// links to its parent, siblings and children.
-const TREE_NODE_BYTES: u64 =
-    (std::mem::size_of::<Node>() + 5 * std::mem::size_of::<usize>()) as u64;
+/// Memory one node of the parsed tree takes before its attributes: the node, its links
+/// to its parent, siblings and children, and its entry in the half-full map of [`Depths`].
+const TREE_NODE_BYTES: u64 = (std::mem::size_of::<Node>()
+    + 5 * std::mem::size_of::<usize>()
+    + 2 * std::mem::size_of::<(NodeId, u32)>()) as u64;
 
 /// Memory one attribute takes: its qualified name and its value.
 const ATTRIBUTE_BYTES: u64 = std::mem::size_of::<(html5ever::QualName, StrTendril)>() as u64;
@@ -243,9 +245,66 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-/// Where [`check_attributes`] is inside a tag.
+/// Passes tokens on to the tree builder, and keeps what [`parse_page`] needs to know of
+/// them.
+struct Watched<S> {
+    builder: S,
+    /// Tokens seen. While it stands still, the tokenizer is inside a tag or a comment.
+    tokens: Cell<u64>,
+    /// Attributes of all the `<html>` and `<body>` tags so far: the tree builder merges
+    /// them into one element.
+    merged: Cell<usize>,
+    /// Most attributes a tag had, `merged` included.
+    most_attributes: Cell<usize>,
+}
+
+impl<S: TokenSink> TokenSink for Watched<S> {
+    type Handle = S::Handle;
+
+    fn process_token(&self, token: Token, line_number: u64) -> TokenSinkResult<S::Handle> {
+        // Errors are reported in the middle of tags too, so they tell nothing.
+        if !matches!(token, Token::ParseError(_)) {
+            self.tokens.set(self.tokens.get() + 1);
+        }
+        if let Token::TagToken(tag) = &token {
+            let mut count = tag.attrs.len();
+            if matches!(&*tag.name, "html" | "body") {
+                self.merged.set(self.merged.get() + count);
+                count = self.merged.get();
+            }
+            self.most_attributes
+                .set(self.most_attributes.get().max(count));
+        }
+        self.builder.process_token(token, line_number)
+    }
+
+    fn end(&self) {
+        self.builder.end();
+    }
+
+    fn adjusted_current_node_present_but_not_in_html_namespace(&self) -> bool {
+        self.builder
+            .adjusted_current_node_present_but_not_in_html_namespace()
+    }
+}
+
+/// What the tokenizer is in the middle of, between two pieces of the page.
+#[derive(Clone, Copy, PartialEq)]
+enum Open {
+    /// Nothing: text, scripts and styles included.
+    Nothing,
+    /// A comment, a doctype or the like, until its token comes out.
+    Markup,
+    /// A tag, where `state` says, with `count` attributes so far.
+    Tag { state: TagState, count: usize },
+}
+
+/// Where the tokenizer is inside a tag.
 #[derive(Clone, Copy, PartialEq)]
 enum TagState {
+    /// Right after the `<`: at the name, or at the `/` of an end tag.
+    Start,
+    TagName,
     BeforeName,
     Name,
     AfterName,
@@ -254,89 +313,168 @@ enum TagState {
     Unquoted,
 }
 
-/// Refuse a page with a tag of more than [`MAX_ATTRIBUTES`] attributes, in one linear
-/// pass over the source. The attributes of repeated `<html>` and `<body>` tags are
-/// counted together, since the parser merges them into one element.
-///
-/// Comments and the text of scripts and styles are skipped: what looks like a tag there
-/// is not one.
-fn check_attributes(source: &str) -> Result<(), PluginError> {
-    let bytes = source.as_bytes();
-    let mut merged = 0;
-    let mut i = 0;
-    while let Some(at) = bytes[i..].iter().position(|&b| b == b'<') {
-        i += at + 1;
-        if bytes[i..].starts_with(b"!--") {
-            i = source[i..].find("-->").map_or(bytes.len(), |p| i + p);
-            continue;
+impl Open {
+    /// What the `<` that comes before `rest` opens, when it is not inside something else.
+    fn at(rest: &[u8]) -> Self {
+        match rest {
+            [b'/', b, ..] | [b, ..] if b.is_ascii_alphabetic() => Self::Tag {
+                state: TagState::Start,
+                count: 0,
+            },
+            // Text inside `<svg>` and `<math>`, a comment anywhere else. Read as text: an
+            // empty one makes no token to tell that it ended.
+            _ if rest.starts_with(b"![CDATA[") => Self::Nothing,
+            [b'/', b'>', ..] => Self::Nothing,
+            [b'!' | b'?' | b'/', ..] => Self::Markup,
+            _ => Self::Nothing,
         }
-        if !bytes.get(i).is_some_and(u8::is_ascii_alphabetic) {
-            continue;
-        }
-        let name_len = bytes[i..]
-            .iter()
-            .position(|b| matches!(b, b'/' | b'>') || b.is_ascii_whitespace())
-            .unwrap_or(bytes.len() - i);
-        let name = &bytes[i..i + name_len];
-        i += name_len;
+    }
 
-        let mut count = 0;
-        let mut state = TagState::BeforeName;
-        while let Some(&b) = bytes.get(i) {
+    /// Move over `bytes`, none of which ended the tag.
+    fn advance(&mut self, bytes: &[u8]) {
+        let Self::Tag { state, count } = self else {
+            return;
+        };
+        for &b in bytes {
             let space = b.is_ascii_whitespace();
-            state = match state {
+            *state = match *state {
+                TagState::Start => TagState::TagName,
                 TagState::Quoted(q) if b == q => TagState::BeforeName,
                 TagState::Quoted(q) => TagState::Quoted(q),
-                _ if b == b'>' => break,
+                // The end of a tag, which makes a token: this was not one.
+                _ if b == b'>' => {
+                    *self = Self::Nothing;
+                    return;
+                }
                 TagState::BeforeValue if space => TagState::BeforeValue,
                 TagState::BeforeValue if matches!(b, b'"' | b'\'') => TagState::Quoted(b),
                 TagState::BeforeValue => TagState::Unquoted,
-                TagState::Unquoted if space => TagState::BeforeName,
+                TagState::Unquoted | TagState::TagName if space => TagState::BeforeName,
                 TagState::Unquoted => TagState::Unquoted,
                 TagState::Name | TagState::AfterName if b == b'=' => TagState::BeforeValue,
-                TagState::Name if space => TagState::AfterName,
-                TagState::AfterName if space => TagState::AfterName,
+                TagState::Name | TagState::AfterName if space => TagState::AfterName,
                 _ if b == b'/' => TagState::BeforeName,
+                TagState::TagName => TagState::TagName,
                 TagState::Name => TagState::Name,
                 TagState::BeforeName if space => TagState::BeforeName,
                 TagState::BeforeName | TagState::AfterName => {
-                    count += 1;
+                    *count += 1;
                     TagState::Name
                 }
             };
-            i += 1;
         }
-        if name.eq_ignore_ascii_case(b"html") || name.eq_ignore_ascii_case(b"body") {
-            merged += count;
-            count = merged;
+    }
+}
+
+/// The parser [`Html::parse_document`] uses, fed piece by piece.
+///
+/// It refuses a tag of more than [`MAX_ATTRIBUTES`] attributes before it is complete: the
+/// tokenizer compares each attribute with the previous ones as it reads them. Whether a
+/// `<` opens a tag at all depends on comments, scripts and foreign content before it, so
+/// that is read from the tokens that come out, not guessed from the source.
+struct PageParser {
+    tokenizer: Tokenizer<Watched<TreeBuilder<NodeId, HtmlTreeSink>>>,
+    input: BufferQueue,
+    open: Open,
+}
+
+impl PageParser {
+    fn new() -> Self {
+        let sink = HtmlTreeSink::new(Html::new_document());
+        let watched = Watched {
+            builder: TreeBuilder::new(sink, Default::default()),
+            tokens: Cell::new(0),
+            merged: Cell::new(0),
+            most_attributes: Cell::new(0),
+        };
+        Self {
+            tokenizer: Tokenizer::new(watched, TokenizerOpts::default()),
+            input: BufferQueue::default(),
+            open: Open::Nothing,
         }
-        if count > MAX_ATTRIBUTES {
+    }
+
+    /// Hand `text` to the tokenizer; true when a token came out.
+    fn feed(&self, text: &str) -> bool {
+        let before = self.tokenizer.sink.tokens.get();
+        self.input.push_back(StrTendril::from_slice(text));
+        // A script stops the tokenizer until it has run; there is nothing to run.
+        while !matches!(self.tokenizer.feed(&self.input), TokenizerResult::Done) {}
+        self.tokenizer.sink.tokens.get() != before
+    }
+
+    /// Parse the next piece of the page, which may hold a `<` as its first byte only.
+    fn parse(&mut self, piece: &str) -> Result<(), PluginError> {
+        let mut rest = piece;
+        if let Some(after) = piece.strip_prefix('<') {
+            // On its own, so that text the tokenizer held back (`&am`) comes out first.
+            if self.feed("<") {
+                self.open = Open::Nothing;
+            }
+            if self.open == Open::Nothing {
+                self.open = Open::at(after.as_bytes());
+            } else {
+                self.open.advance(b"<");
+            }
+            rest = after;
+        }
+        if self.feed(rest) {
+            self.open = Open::Nothing;
+        } else {
+            self.open.advance(rest.as_bytes());
+        }
+        let unfinished = match self.open {
+            Open::Tag { count, .. } => count,
+            _ => 0,
+        };
+        if unfinished.max(self.tokenizer.sink.most_attributes.get()) > MAX_ATTRIBUTES {
             return Err(PluginError::InvalidInput(format!(
                 "{NAME}: a tag of the page has more than {MAX_ATTRIBUTES} attributes, the most \
                  this plugin parses; nothing was indexed. Remove them from the page"
             )));
         }
-        for raw in ["script", "style"] {
-            if name.eq_ignore_ascii_case(raw.as_bytes()) {
-                i = end_of_raw_text(bytes, i, raw.as_bytes());
-            }
-        }
+        Ok(())
     }
-    Ok(())
+
+    fn html(&self) -> std::cell::Ref<'_, Html> {
+        self.tokenizer.sink.builder.sink.0.borrow()
+    }
+
+    fn finish(self) -> Html {
+        self.tokenizer.end();
+        self.tokenizer.sink.builder.sink.finish()
+    }
 }
 
-/// Index of the `</name` that closes the raw text starting at `from`, or the end.
-fn end_of_raw_text(bytes: &[u8], from: usize, name: &[u8]) -> usize {
-    let from = from.min(bytes.len());
-    bytes[from..]
-        .windows(name.len() + 2)
-        .position(|w| w.starts_with(b"</") && w[2..].eq_ignore_ascii_case(name))
-        .map_or(bytes.len(), |p| from + p)
+/// How many nodes each node of the tree is nested in.
+#[derive(Default)]
+struct Depths {
+    /// Depth of the nodes that can have children.
+    known: HashMap<NodeId, u32>,
+}
+
+impl Depths {
+    /// Depth of a node just made: one more than its parent's. The parent is almost always
+    /// known already; the few that a tag makes in another order are walked over.
+    fn add(&mut self, node: NodeRef<'_, Node>) -> u32 {
+        let mut depth = 0;
+        for ancestor in node.ancestors() {
+            depth += 1;
+            if let Some(known) = self.known.get(&ancestor.id()) {
+                depth += known;
+                break;
+            }
+        }
+        if !matches!(node.value(), Node::Text(_) | Node::Comment(_)) {
+            self.known.insert(node.id(), depth);
+        }
+        depth
+    }
 }
 
 /// Parse a page as [`Html::parse_document`] does, one tag at a time, so that it can be
-/// stopped: by cancellation, by a page nested deeper than [`MAX_DEPTH`], or by a tree
-/// that outgrows `budget`.
+/// stopped: by cancellation, by a page nested deeper than [`MAX_DEPTH`], by a tag of too
+/// many attributes, or by a tree that outgrows `budget`.
 ///
 /// The depth is read from the tree rather than from the tags, so an unclosed `<p>` or
 /// `<li>`, which the parser closes itself, does not count. Nodes are charged after the
@@ -346,15 +484,11 @@ fn parse_page(
     source: &str,
     budget: &mut DecodeBudget,
 ) -> Result<Html, PluginError> {
-    check_attributes(source)?;
     let bytes = source.as_bytes();
-    let mut parser = parse_document(
-        HtmlTreeSink::new(Html::new_document()),
-        ParseOpts::default(),
-    );
+    let mut parser = PageParser::new();
+    let mut depths = Depths::default();
     let mut start = 0;
     let mut nodes_seen = 0;
-    let mut tags = 0_usize;
     while start < source.len() {
         ctx.check_cancelled()?;
         let limit = source.floor_char_boundary(start.saturating_add(PIECE_BYTES));
@@ -362,29 +496,24 @@ fn parse_page(
             .iter()
             .position(|&b| b == b'<')
             .map_or(limit, |p| start + 1 + p);
-        parser.process(StrTendril::from_slice(&source[start..end]));
+        parser.parse(&source[start..end])?;
         start = end;
-        tags += 1;
 
-        let html = parser.tokenizer.sink.sink.0.borrow();
+        let html = parser.html();
         let nodes = html.tree.nodes();
-        let added = nodes.len() - nodes_seen;
-        if added == 0 {
-            continue;
-        }
-        nodes_seen = nodes.len();
-        let attributes: usize = nodes
-            .rev()
-            .take(added)
+        let total = nodes.len();
+        let added: Vec<_> = nodes.rev().take(total - nodes_seen).collect();
+        nodes_seen = total;
+        let attributes: usize = added
+            .iter()
             .filter_map(|n| n.value().as_element())
             .map(|e| e.attrs.len())
             .sum();
-        budget.add_bytes(added as u64 * TREE_NODE_BYTES + attributes as u64 * ATTRIBUTE_BYTES)?;
-        // The last node made is the deepest of those a tag adds.
-        let deepest = html.tree.nodes().next_back();
-        if tags.is_multiple_of(DEPTH_CHECK_EVERY)
-            && deepest.is_some_and(|n| n.ancestors().nth(MAX_DEPTH).is_some())
-        {
+        budget.add_bytes(
+            added.len() as u64 * TREE_NODE_BYTES + attributes as u64 * ATTRIBUTE_BYTES,
+        )?;
+        // Oldest first, so that parents come before their children.
+        if added.iter().rev().any(|n| depths.add(*n) > MAX_DEPTH) {
             return Err(PluginError::InvalidInput(format!(
                 "{NAME}: the page nests more than {MAX_DEPTH} elements inside each other, the \
                  most this plugin parses; nothing was indexed. Close the tags the page leaves \
@@ -827,7 +956,7 @@ mod tests {
     /// small stack.
     #[test]
     fn the_deepest_accepted_page_does_not_overflow_the_stack() {
-        let depth = MAX_DEPTH - 10;
+        let depth = MAX_DEPTH as usize - 10;
         let html = format!(
             "<html><body>{}deep text{}</body></html>",
             "<div>".repeat(depth),
@@ -868,7 +997,30 @@ mod tests {
     #[tokio::test]
     async fn an_absurdly_nested_page_is_refused() {
         let m = refused(&"<div>".repeat(20_000), DecodeLimits::default()).await;
-        assert!(m.contains("nests more than 2048"), "{m}");
+        assert!(m.contains("nests more than 4096"), "{m}");
+    }
+
+    /// A comment after `</body>` hangs from `<html>`, however many elements are open: the
+    /// last node made says nothing of the depth of the page.
+    #[tokio::test]
+    async fn shallow_nodes_do_not_hide_how_deep_the_page_is() {
+        for divs in 1..=17 {
+            let unit = format!("{}</body><!--x-->", "<div>".repeat(divs));
+            let page = unit.repeat(MAX_DEPTH as usize / divs + 1);
+            let m = refused(&page, DecodeLimits::default()).await;
+            assert!(m.contains("nests more than"), "{divs}: {m}");
+        }
+    }
+
+    /// Generated pages that never close their inline tags nest one level per line.
+    #[tokio::test]
+    async fn thousands_of_unclosed_inline_tags_are_extracted() {
+        for tag in ["<span>", "<font color=red>"] {
+            let html: String = (0..2_100).map(|i| format!("{tag}line {i}<br>\n")).collect();
+            let doc = extract(&html).await;
+            assert_eq!(doc.content.lines().count(), 2_100, "{tag}");
+            assert!(doc.content.ends_with("line 2099"), "{tag}");
+        }
     }
 
     /// Every `<p>` reopens all the unclosed formatting elements, so nodes multiply:
@@ -907,6 +1059,76 @@ mod tests {
         assert!(m.contains("attributes"), "{m}");
     }
 
+    #[tokio::test]
+    async fn comments_and_foreign_content_do_not_lift_the_attribute_limit() {
+        let attrs: String = (0..=MAX_ATTRIBUTES).map(|i| format!(" a{i}")).collect();
+        for before in ["<!--x--!>", "<svg><style>"] {
+            let m = refused(&format!("{before}<p{attrs}>x"), DecodeLimits::default()).await;
+            assert!(m.contains("attributes"), "{before}: {m}");
+        }
+    }
+
+    fn parse(html: &str) -> Result<Html, PluginError> {
+        let mut budget = DecodeBudget::new(DecodeLimits::default(), NAME);
+        parse_page(&ActivityContext::noop(), html, &mut budget)
+    }
+
+    /// What the parser takes for a comment, a script or text decides what is a tag, so
+    /// the limit has to follow it through all of them.
+    #[test]
+    fn nothing_before_a_tag_hides_its_attributes() {
+        let attrs: String = (0..100).map(|i| format!(" a{i}")).collect();
+        for before in [
+            "<!--x--!>",
+            "<!-->",
+            "<!--->",
+            "<!-- <!-- --!>",
+            "<!--x--",
+            "<!>",
+            "<!x>",
+            "<!doctype>",
+            "<?>",
+            "<?x?>",
+            "</>",
+            "</ >",
+            "<",
+            "<<",
+            "a < b",
+            "a &am",
+            "a &#1",
+            "<![CDATA[]]>",
+            "<![CDATA[ <b ]]>",
+            "<svg><style>",
+            "<math><script>",
+            "<svg><![CDATA[]]>",
+            "<svg><![CDATA[a <b c]]>",
+            "<svg><foreignObject><p></svg></p></foreignObject><style>",
+            "<script>a<b</script>",
+            "<script><!-- <script> </script> --></script>",
+            "<style>a<b</style>",
+            "<title>a<b</title>",
+            "<textarea></texta</textarea>",
+            "<p title=\"a>b",
+        ] {
+            // `<!--x--` stays open unless what follows closes it.
+            let close = if before.ends_with("--") { "!>" } else { "" };
+            let close = if before.contains("=\"") { "\">" } else { close };
+            for tag in [
+                "<p", "</p", "</p=\"", "<b/", "<p <", "<p =", "<p a=b", "<p a=<\"",
+            ] {
+                let page = format!("{before}{close}{tag}{attrs}");
+                let mut parser = PageParser::new();
+                for piece in page.replace('<', "\0<").split('\0') {
+                    parser.parse(piece).unwrap();
+                }
+                assert!(
+                    matches!(parser.open, Open::Tag { count, .. } if count >= 100),
+                    "{before:?} {tag:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn long_values_scripts_and_comments_are_not_attributes() {
         let words = "word ".repeat(MAX_ATTRIBUTES + 1);
@@ -916,9 +1138,13 @@ mod tests {
             format!("<p>{words}</p>"),
             format!("<script>if (a<b) {{ {words} }}</SCRIPT><p>x"),
             format!("<!-- a <b {words} --><p>x"),
+            format!("a &am<!-- a <b {words} --><p>x"),
+            format!("<!doctype html \"{words}\"><p>x"),
+            format!("<style>a<b {words}</style><title>a<b {words}</title><p>x"),
+            format!("<svg><title><style>a<b {words}</style></title></svg><p>x"),
             format!("{}<p>x", "<img src=a alt=b/>".repeat(MAX_ATTRIBUTES)),
         ] {
-            check_attributes(&page).unwrap();
+            parse(&page).unwrap();
         }
     }
 

@@ -15,9 +15,9 @@
 //!
 //! The front matter is copied onto every section and YAML aliases repeat their value,
 //! so a small file can ask for gigabytes: everything built is charged to the worker's
-//! [`DecodeLimits`] first. A line that opens more than [`MAX_CONTAINERS_PER_LINE`]
-//! quotes and lists is refused, because the parser walks all of them on every line
-//! that follows.
+//! [`DecodeLimits`] first. A file that nests more than [`MAX_NESTING`] quotes and lists
+//! is refused, because the parser walks all of them on every line that follows, and so
+//! is one whose lines add up to more than [`MAX_CONTAINER_STEPS`] of those walks.
 
 use std::fmt;
 
@@ -37,9 +37,16 @@ const HEARTBEAT_EVERY_SECTIONS: usize = 10;
 /// Number of parser events between two cancellation checks.
 const CANCEL_CHECK_EVERY_EVENTS: usize = 1_000;
 
-/// Most block quotes and list items one line may open inside each other. Hand-written
-/// Markdown nests a handful; a quoted mail thread, some dozens.
-const MAX_CONTAINERS_PER_LINE: usize = 1_000;
+/// Number of lines between two cancellation checks before parsing.
+const CANCEL_CHECK_EVERY_LINES: usize = 10_000;
+
+/// Most block quotes and list items open inside each other. Hand-written Markdown nests
+/// a handful; a quoted mail thread, some dozens.
+const MAX_NESTING: usize = 1_000;
+
+/// Most open quotes and list items the lines of a file may add up to. The parser walks
+/// them on every line, at about 5 ns each, before it gives its first event.
+const MAX_CONTAINER_STEPS: usize = 500_000_000;
 
 /// Memory one node of the parser's tree takes, rounded up. Each line break and each
 /// punctuation character can make a node or two; words make none.
@@ -265,58 +272,130 @@ fn front_matter_object(yaml: &str) -> Option<serde_json::Map<String, serde_json:
     }
 }
 
-/// Refuse a line that opens more than [`MAX_CONTAINERS_PER_LINE`] quotes and list items.
+/// Markers and blanks with nothing else in between.
+#[derive(Clone, Copy, Default)]
+struct Run {
+    markers: usize,
+    /// Columns of blanks, a tab counting for four.
+    blanks: usize,
+}
+
+impl Run {
+    /// Most quotes and list items open after this run, when `open` were before the line.
+    ///
+    /// Each marker opens one or continues a quote. An open list item is continued by two
+    /// columns of indentation at least, besides the blank that follows a marker.
+    fn depth(self, open: usize) -> usize {
+        let indent = self.blanks.saturating_sub(self.markers);
+        self.markers + open.min(indent / 2)
+    }
+}
+
+/// Refuse a file that nests more than [`MAX_NESTING`] quotes and list items, or whose
+/// lines walk more than [`MAX_CONTAINER_STEPS`] of them in total: the parser does that in
+/// one go, which cancellation cannot stop.
 ///
 /// Counts runs of `>`, `-`, `+`, `*`, `:` and `1.` markers with nothing but blanks in
 /// between, wherever they are in the line. That is more than what opens a container
 /// (`- - -` is also a rule), but only by constructs no real file repeats that often. A
 /// footnote label (`[^a]:`) is a marker too, whatever it holds.
-fn check_nesting(body: &str) -> Result<(), PluginError> {
+fn check_nesting(ctx: &ActivityContext, body: &str) -> Result<(), PluginError> {
     let bytes = body.as_bytes();
-    let mut run = 0;
+    let mut run = Run::default();
     // The run a footnote label interrupted, taken up again if the label ends in `]:`.
     let mut before_label = None;
+    // Most containers open before this line, and after what was read of it.
+    let mut open = 0;
+    let mut deepest = 0;
+    let mut line_is_blank = true;
+    let mut after_blank = true;
+    let mut lines = 0_usize;
+    let mut steps = 0_usize;
     let mut i = 0;
     while let Some(&b) = bytes.get(i) {
         let digits = bytes[i..].iter().take_while(|b| b.is_ascii_digit()).count();
         let marker = &bytes[i + digits..];
-        let after_blank = matches!(marker.get(1), None | Some(b' ' | b'\t' | b'\n' | b'\r'));
+        let after_marker = matches!(marker.get(1), None | Some(b' ' | b'\t' | b'\n' | b'\r'));
         match b {
-            b'\n' | b'\r' => before_label = None,
+            b'\r' if marker.get(1) == Some(&b'\n') => {
+                i += 1;
+                continue;
+            }
+            b'\n' | b'\r' => {
+                deepest = deepest.max(run.depth(open));
+                steps = steps.saturating_add(open.max(deepest));
+                if steps > MAX_CONTAINER_STEPS {
+                    return Err(PluginError::InvalidInput(format!(
+                        "{NAME}: the file has too many lines inside deeply nested quotes or \
+                         lists for this plugin to parse; nothing was indexed. Reduce the \
+                         nesting, or split the file"
+                    )));
+                }
+                if !line_is_blank {
+                    // Text right after a paragraph continues it whatever its indentation,
+                    // and leaves everything open.
+                    open = if after_blank {
+                        deepest
+                    } else {
+                        open.max(deepest)
+                    };
+                }
+                // The parser does not always take a lone `\r` for a blank line.
+                after_blank = line_is_blank && b == b'\n';
+                line_is_blank = true;
+                deepest = 0;
+                before_label = None;
+                run = Run::default();
+                lines += 1;
+                if lines.is_multiple_of(CANCEL_CHECK_EVERY_LINES) {
+                    ctx.check_cancelled()?;
+                }
+                i += 1;
+                continue;
+            }
             b'[' if marker.get(1) == Some(&b'^') && before_label.is_none() => {
                 before_label = Some(run);
             }
             b']' if marker.get(1) == Some(&b':')
                 && let Some(before) = before_label.take() =>
             {
-                // The `:` that follows is the marker.
                 run = before;
-                i += 1;
+                run.markers += 1;
+                i += 2;
                 continue;
             }
             _ => {}
         }
         let is_marker = match marker.first() {
             Some(b'>') => digits == 0,
-            Some(b'-' | b'+' | b'*' | b':') => digits == 0 && after_blank,
-            Some(b'.' | b')') => digits > 0 && after_blank,
+            Some(b'-' | b'+' | b'*') => digits == 0 && after_marker,
+            // Needs no blank after it, but opens one definition per line at most.
+            Some(b':') => digits == 0 && (i == 0 || bytes[i - 1] != b':'),
+            Some(b'.' | b')') => digits > 0 && after_marker,
             _ => false,
         };
-        if is_marker {
-            run += 1;
-            if run > MAX_CONTAINERS_PER_LINE {
-                return Err(PluginError::InvalidInput(format!(
-                    "{NAME}: a line opens more than {MAX_CONTAINERS_PER_LINE} nested quotes or \
-                     lists, the most this plugin parses; nothing was indexed. Remove the \
-                     repeated markers"
-                )));
+        match b {
+            b' ' => run.blanks += 1,
+            b'\t' => run.blanks += 4,
+            _ => {
+                line_is_blank = false;
+                run.markers += usize::from(is_marker);
+                deepest = deepest.max(run.depth(open));
+                if deepest > MAX_NESTING {
+                    return Err(PluginError::InvalidInput(format!(
+                        "{NAME}: the file nests more than {MAX_NESTING} quotes or lists inside \
+                         each other, the most this plugin parses; nothing was indexed. Remove \
+                         the repeated markers"
+                    )));
+                }
+                if !is_marker {
+                    run = Run::default();
+                }
             }
-        } else if !matches!(b, b' ' | b'\t') {
-            run = 0;
         }
         i += digits + 1;
     }
-    Ok(())
+    ctx.check_cancelled()
 }
 
 /// One heading-delimited part of the file.
@@ -594,7 +673,7 @@ fn extract(
         | Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TASKLISTS
         | Options::ENABLE_DEFINITION_LIST;
-    check_nesting(body)?;
+    check_nesting(ctx, body)?;
     let marks = body
         .bytes()
         .filter(|&b| b == b'\n' || b.is_ascii_punctuation())
@@ -974,8 +1053,58 @@ Hard break above.
         for marker in [">", "> ", "- ", "1. ", "* ", "+\t", ">- ", "[^a]: > "] {
             let md = format!("intro\n\n{}a\nlazy\n", marker.repeat(2_000));
             let m = refused(&md, 512 * MIB).await;
-            assert!(m.contains("nested quotes or lists"), "{marker:?}: {m}");
+            assert!(m.contains("quotes or lists"), "{marker:?}: {m}");
         }
+    }
+
+    /// Each line continues the lists of the previous ones by indentation, and opens more.
+    #[tokio::test]
+    async fn nesting_that_grows_over_several_lines_is_refused() {
+        for (indent, marker) in [("  ", "- "), ("\t", "- "), ("  ", "[^a]: - ")] {
+            for between in ["\n", "\r\n", "\r", "\n\n"] {
+                let md: String = (0..5)
+                    .map(|i| format!("{}{}a{between}", indent.repeat(300 * i), marker.repeat(300)))
+                    .collect();
+                let m = refused(&md, 512 * MIB).await;
+                assert!(m.contains("nests more than"), "{indent:?} {between:?}: {m}");
+            }
+        }
+    }
+
+    /// 900 levels are accepted, but not walked again by each of a million lines.
+    #[tokio::test]
+    async fn too_many_lines_inside_deep_nesting_are_refused() {
+        let md = format!("{}a\n{}", "> ".repeat(900), "a\n".repeat(1_000_000));
+        let m = refused(&md, 512 * MIB).await;
+        assert!(m.contains("too many lines"), "{m}");
+        // Once a blank line closes the quotes, the rest costs nothing.
+        let md = format!("{}a\n\n{}", "> ".repeat(900), "a\n".repeat(1_000_000));
+        check_nesting(&ActivityContext::noop(), &md).unwrap();
+    }
+
+    #[test]
+    fn long_lines_and_indentation_are_not_nesting() {
+        let ctx = ActivityContext::noop();
+        for md in [
+            format!("- a\n\n{}code\n", " ".repeat(5_000)),
+            format!("{}- a\n", " ".repeat(5_000)),
+            format!("- a\n{}- b\n", "\t".repeat(900)).repeat(200),
+            format!("{}text\n", "> ".repeat(700)).repeat(100),
+            format!("{}a\n\n", "- ".repeat(900)).repeat(20),
+        ] {
+            check_nesting(&ctx, &md).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_cancelled_step_stops_before_the_parser_starts() {
+        let ctx = ActivityContext::noop();
+        ctx.cancellation_flag()
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let err = check_nesting(&ctx, "a\n").unwrap_err();
+        assert!(matches!(err, PluginError::Cancelled), "{err:?}");
+        let err = check_nesting(&ctx, &"a\n".repeat(CANCEL_CHECK_EVERY_LINES)).unwrap_err();
+        assert!(matches!(err, PluginError::Cancelled), "{err:?}");
     }
 
     #[tokio::test]

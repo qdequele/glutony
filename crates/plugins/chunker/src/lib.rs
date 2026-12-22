@@ -21,10 +21,12 @@
 //!
 //! Every chunk gets `id = <parent_id>_<index>`, `meta.chunk_index`,
 //! `meta.chunk_total` and `meta.parent_id`. With `keep_parent_fields` (default
-//! `true`) the parent's `title`, `fields` and `meta` are copied first, except a
-//! string field that repeats the content being split: its text is already spread over
-//! the chunks, and a copy in each would make the output grow with the square of the
-//! document.
+//! `true`) the parent's `title`, `fields` and `meta` are copied first.
+//!
+//! Copies of a long text in every chunk make the output grow with the square of the
+//! document. When those of one document would pass [`MAX_COPIED_TEXT`], its chunks leave
+//! out the texts longer than `chunk_size` that the content holds too: they are already
+//! spread over the chunks.
 //!
 //! What the chunks take, copies included, is charged to the worker's [`DecodeLimits`]
 //! before it is built: a small document with a large field, or an `overlap` close to
@@ -34,7 +36,7 @@ use meili_ingest_plugin_sdk::limits::{DecodeBudget, document_size};
 use meili_ingest_plugin_sdk::prelude::*;
 use meili_ingest_plugin_sdk::{Blob, DecodeLimits};
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 /// Plugin name referenced by `steps[].plugin`.
 pub const NAME: &str = "chunker";
@@ -42,6 +44,13 @@ pub const NAME: &str = "chunker";
 /// Working memory splitting takes per byte of content: the text as `char`s (4 bytes
 /// each), and the pieces it is cut into before they are packed.
 const SCRATCH_PER_BYTE: u64 = 8;
+
+/// Most bytes the long texts among one document's fields may take once copied onto all
+/// its chunks. A record of 50 KB stays well below, one of 100 KB goes over.
+const MAX_COPIED_TEXT: u64 = 16 * 1024 * 1024;
+
+/// How many times over [`Finder`] may read the content of one document.
+const MAX_CONTENT_READS: usize = 64;
 
 /// Documents between two heartbeats.
 const HEARTBEAT_EVERY: usize = 10;
@@ -397,6 +406,97 @@ fn chunk_text(
     Ok(chunks)
 }
 
+/// Looks for texts in a document's content, in linear time overall.
+///
+/// Fields come in the order their texts were joined into the content, so each search
+/// starts where the last one ended, and only a text that is not ahead costs a full read.
+/// After [`MAX_CONTENT_READS`] of them the rest is reported as missing.
+struct Finder<'a> {
+    content: &'a str,
+    from: usize,
+    /// Bytes that may still be read.
+    left: usize,
+}
+
+impl<'a> Finder<'a> {
+    fn new(content: &'a str) -> Self {
+        Self {
+            content,
+            from: 0,
+            left: content.len().saturating_mul(MAX_CONTENT_READS),
+        }
+    }
+
+    fn holds(&mut self, text: &str) -> bool {
+        let text = text.trim();
+        self.find_from(self.from, text) || self.find_from(0, text)
+    }
+
+    fn find_from(&mut self, from: usize, text: &str) -> bool {
+        if self.left == 0 {
+            return false;
+        }
+        let end = self.content[from..]
+            .find(text)
+            .map(|at| from + at + text.len());
+        self.left = self
+            .left
+            .saturating_sub(end.unwrap_or(self.content.len()) - from);
+        self.from = end.unwrap_or(self.from);
+        end.is_some()
+    }
+}
+
+/// The fields each of the `total` chunks of `parent` gets: all of them, unless copying
+/// the long texts would pass [`MAX_COPIED_TEXT`]. Then those the content holds are left
+/// out, whether they are a field of their own or an item of an array.
+fn chunk_fields(parent: &Document, cfg: &Config, total: usize) -> Map<String, Value> {
+    let is_long = |s: &str| s.chars().nth(cfg.chunk_size).is_some();
+    let long_bytes: u64 = parent
+        .fields
+        .values()
+        .flat_map(|v| v.as_array().map_or(std::slice::from_ref(v), Vec::as_slice))
+        .filter_map(Value::as_str)
+        .filter(|s| is_long(s))
+        .map(|s| s.len() as u64)
+        .sum();
+    if long_bytes.saturating_mul(total as u64) <= MAX_COPIED_TEXT {
+        return parent.fields.clone();
+    }
+
+    let mut finder = Finder::new(&parent.content);
+    let mut left_out = 0_usize;
+    let mut keep = |v: &Value| {
+        let repeated = v.as_str().is_some_and(|s| is_long(s) && finder.holds(s));
+        left_out += usize::from(repeated);
+        !repeated
+    };
+    let mut fields = Map::new();
+    for (key, value) in &parent.fields {
+        match value {
+            Value::Array(items) => {
+                let kept: Vec<Value> = items.iter().filter(|v| keep(v)).cloned().collect();
+                if !kept.is_empty() || items.is_empty() {
+                    fields.insert(key.clone(), Value::Array(kept));
+                }
+            }
+            _ if keep(value) => {
+                fields.insert(key.clone(), value.clone());
+            }
+            _ => {}
+        }
+    }
+    if left_out > 0 {
+        tracing::info!(
+            plugin = NAME,
+            left_out,
+            chunks = total,
+            "left long texts that the content repeats out of a document's chunks"
+        );
+    }
+    fields
+}
+
 /// The document every chunk of `parent` starts from: everything but its id, text and
 /// index. `total` is the number of chunks.
 fn chunk_template(parent: &Document, cfg: &Config, total: usize) -> Document {
@@ -404,14 +504,7 @@ fn chunk_template(parent: &Document, cfg: &Config, total: usize) -> Document {
     if cfg.keep_parent_fields {
         template.title = parent.title.clone();
         template.meta = parent.meta.clone();
-        let content = parent.content.trim();
-        template.fields = parent
-            .fields
-            .iter()
-            // A single chunk repeats nothing, so it keeps every field.
-            .filter(|(_, v)| total < 2 || v.as_str().is_none_or(|s| s.trim() != content))
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
+        template.fields = chunk_fields(parent, cfg, total);
     }
     template.meta.chunk_index = Some(0);
     template.meta.chunk_total = Some(total);
@@ -616,23 +709,96 @@ mod tests {
             .into_documents()
     }
 
-    /// What `json_flattener` hands over for `{"body": "<long text>"}`: the text is both
-    /// the content and a field. Each chunk used to carry the whole body.
-    #[tokio::test]
-    async fn a_field_that_repeats_the_content_is_not_copied_onto_every_chunk() {
-        let body = "One sentence here. ".repeat(3_000);
-        let mut parent = doc("p", body.trim());
+    /// What `json_flattener` hands over for `{"title": …, "body": <len bytes of text>}`:
+    /// every text is a field, and the content is all of them joined.
+    fn record(len: usize) -> Document {
+        let body = "One sentence here. ".repeat(len / 19 + 1)[..len].to_owned();
+        let mut parent = doc("p", &format!("{body} A title"));
         parent.fields.insert("body".into(), json!(body));
-        parent.fields.insert("lang".into(), json!("en"));
-        // Enough for the chunks, far from enough for a copy of the body in each.
-        let out = run_limited(vec![parent], json!({}), 1024 * 1024)
+        parent.fields.insert("title".into(), json!("A title"));
+        parent.fields.insert("year".into(), json!(2024));
+        parent
+    }
+
+    #[tokio::test]
+    async fn chunks_of_ordinary_records_keep_every_field() {
+        for len in [1_200, 50_000] {
+            let mut alone = record(len);
+            alone.content = alone.fields["body"].as_str().unwrap().to_owned();
+            for parent in [record(len), alone] {
+                let fields = parent.fields.clone();
+                let out = run(vec![parent], json!({})).await;
+                assert!(out.len() >= 3, "{}", out.len());
+                assert!(out.iter().all(|c| c.fields == fields), "{len}");
+            }
+        }
+    }
+
+    /// 1 MB of text makes 2,400 chunks: a copy in each would take 2.4 GB.
+    #[tokio::test]
+    async fn long_texts_the_content_holds_are_left_out_of_the_chunks_of_a_large_record() {
+        for len in [100_000, 1_000_000] {
+            let mut parent = record(len);
+            parent.fields.insert("note".into(), json!("n".repeat(600)));
+            let out = run_limited(vec![parent], json!({}), 16 * 1024 * 1024)
+                .await
+                .unwrap();
+            assert!(out.len() > 200, "{}", out.len());
+            for c in &out {
+                assert!(!c.fields.contains_key("body"));
+                assert_eq!(c.fields["title"], json!("A title"));
+                assert_eq!(c.fields["year"], json!(2024));
+                assert_eq!(
+                    c.fields["note"].as_str().map(str::len),
+                    Some(600),
+                    "a text the content does not hold is kept"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn long_array_items_the_content_holds_are_left_out_too() {
+        let paragraphs: Vec<String> = (0..500)
+            .map(|i| format!("Paragraph {i}. {}", "Some more words. ".repeat(40)))
+            .collect();
+        let mut parent = doc("p", &paragraphs.join(" "));
+        let mut mixed: Vec<Value> = paragraphs.iter().map(|p| json!(p)).collect();
+        mixed.extend([json!("short"), json!(7)]);
+        parent.fields.insert("a".into(), json!(paragraphs));
+        parent.fields.insert("b".into(), json!(mixed));
+        parent.fields.insert("empty".into(), json!([]));
+        let out = run_limited(vec![parent], json!({}), 16 * 1024 * 1024)
             .await
             .unwrap();
-        assert!(out.len() > 100, "{}", out.len());
+        assert!(out.len() > 500, "{}", out.len());
         for c in &out {
-            assert!(!c.fields.contains_key("body"));
-            assert_eq!(c.fields["lang"], json!("en"));
+            assert_eq!(
+                Value::Object(c.fields.clone()),
+                json!({"b": ["short", 7], "empty": []})
+            );
         }
+    }
+
+    #[test]
+    fn looking_for_texts_reads_the_content_a_bounded_number_of_times() {
+        let words: Vec<String> = (0..5_000).map(|i| format!("word{i:04}")).collect();
+        let content = words.join(" ");
+        let all = content.len() * MAX_CONTENT_READS;
+
+        let mut finder = Finder::new(&content);
+        assert!(words.iter().all(|w| finder.holds(w)));
+        assert!(all - finder.left <= content.len(), "in order: one read");
+
+        // Out of order, and with blanks around.
+        assert!(finder.holds(" word0001\n"));
+        assert!(finder.holds("word4999"));
+
+        for _ in 0..MAX_CONTENT_READS {
+            assert!(!finder.holds("absent"));
+        }
+        assert_eq!(finder.left, 0);
+        assert!(!finder.holds("word0001"), "gives up rather than read on");
     }
 
     #[tokio::test]
