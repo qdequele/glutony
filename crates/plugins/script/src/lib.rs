@@ -79,7 +79,7 @@ use std::time::Duration;
 use meili_ingest_plugin_sdk::limits::document_size;
 use meili_ingest_plugin_sdk::prelude::*;
 use meili_ingest_plugin_sdk::{DecodeLimits, MemoryLease};
-use rhai::{AST, Dynamic, Engine, Map, Scope};
+use rhai::{AST, Dynamic, Engine, Map, OptimizationLevel, Scope};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -302,9 +302,25 @@ impl Runner {
         let not_compiled = |e: rhai::ParseError| {
             PluginError::InvalidConfig(format!("{NAME}: script does not compile: {e}"))
         };
+        let too_nested = || {
+            PluginError::InvalidConfig(format!(
+                "{NAME}: the script has too many `switch`es inside each other, in cases with \
+                 several values; move the inner ones to functions"
+            ))
+        };
+        // Rhai's optimizer has no bound on such scripts either, so they are refused first.
+        let optimization = engine.optimization_level();
+        engine.set_optimization_level(OptimizationLevel::None);
+        let ast = engine.compile(&cfg.script).map_err(not_compiled)?;
+        cells::captured(&ast).ok_or_else(too_nested)?;
+        engine.set_optimization_level(optimization);
         let ast = engine.compile(&cfg.script).map_err(not_compiled)?;
         // Nothing to do for a script whose functions read no variable.
-        let (captured, switches) = cells::captured(&ast);
+        let cells::Captured {
+            names: captured,
+            switches,
+            ..
+        } = cells::captured(&ast).ok_or_else(too_nested)?;
         let ast = if captured.is_empty() || switches.is_empty() {
             ast
         } else {
@@ -1890,6 +1906,27 @@ mod tests {
     }
 
     /// Next to functions that read variables, a `switch` is compiled in another way.
+    #[test]
+    fn switches_inside_each_other_do_not_take_minutes_to_compile() {
+        let nested = |value: &str, levels: usize| {
+            let values: Vec<_> = (0..20).map(|n| n.to_string()).collect();
+            let case = format!("switch {value} {{ {} => ", values.join(" | "));
+            format!("{}1{}", case.repeat(levels), ", _ => 0 }".repeat(levels))
+        };
+        let compile = |script: &str| {
+            let cfg = serde_json::from_value(json!({ "script": script })).unwrap();
+            Runner::new(&cfg)
+        };
+        // Rhai's optimizer goes through the first one too.
+        for value in ["1", "doc.fields.n"] {
+            compile(&nested(value, 4)).unwrap();
+            let began = std::time::Instant::now();
+            let error = compile(&nested(value, 9)).map(|_| ()).unwrap_err();
+            assert!(error.to_string().contains("inside each other"), "{error}");
+            assert!(began.elapsed() < Duration::from_secs(20));
+        }
+    }
+
     #[test]
     fn a_switch_behaves_as_in_rhai_next_to_functions() {
         const F: &str = "let k = 1; let f = |v| v + k;";

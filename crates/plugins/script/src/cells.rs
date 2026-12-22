@@ -34,6 +34,10 @@ const OURS: i32 = 0x6d65_696c;
 /// Fewest cells worth looking for the ones nothing uses any more.
 const SWEEP_FROM: usize = 64;
 
+/// Most parts of a script [`captured`] goes through, about half a second of them. One
+/// without `switch`es inside each other has fewer than it has bytes.
+const MAX_NODES: usize = 10_000_000;
+
 /// The cells of the running script.
 #[derive(Debug)]
 pub(crate) struct Cells {
@@ -131,31 +135,48 @@ pub(crate) fn install(engine: &mut Engine, captured: Vec<String>, meter: &Arc<Me
 }
 
 /// Names of the variables anonymous functions read, and where each `switch` is.
-pub(crate) fn captured(ast: &AST) -> (Vec<String>, HashSet<Position>) {
-    let (mut names, mut switches) = (Vec::new(), HashSet::new());
-    fn visit(path: &[ASTNode], names: &mut Vec<String>, switches: &mut HashSet<Position>) -> bool {
+#[derive(Default)]
+pub(crate) struct Captured {
+    pub(crate) names: Vec<String>,
+    pub(crate) switches: HashSet<Position>,
+    nodes: usize,
+}
+
+impl Captured {
+    /// Note the last node of `path`. False to go no further.
+    fn visit(&mut self, path: &[ASTNode]) -> bool {
+        self.nodes += 1;
+        if self.nodes > MAX_NODES {
+            return false;
+        }
         match path.last() {
             Some(ASTNode::Stmt(Stmt::Share(variables))) => {
                 for (variable, _) in variables.iter() {
-                    if !names.iter().any(|n| n == variable.name.as_str()) {
-                        names.push(variable.name.to_string());
+                    if !self.names.iter().any(|n| n == variable.name.as_str()) {
+                        self.names.push(variable.name.to_string());
                     }
                 }
             }
             // `AST::walk` goes through a case once per value it has.
             Some(ASTNode::Stmt(Stmt::Switch(_, at))) => {
-                switches.insert(*at);
+                self.switches.insert(*at);
             }
             // `AST::walk` leaves this one out.
             Some(ASTNode::Stmt(Stmt::BreakLoop(Some(value), ..))) => {
-                value.walk(&mut Vec::new(), &mut |path| visit(path, names, switches));
+                let node: &mut dyn FnMut(&[ASTNode]) -> bool = &mut |path| self.visit(path);
+                return value.walk(&mut Vec::new(), node);
             }
             _ => {}
         }
         true
     }
-    ast.walk(&mut |path| visit(path, &mut names, &mut switches));
-    (names, switches)
+}
+
+/// What `ast` captures. `None` when it takes too long to tell: `AST::walk` goes through a
+/// case once per value, so `switch`es in such cases of each other multiply.
+pub(crate) fn captured(ast: &AST) -> Option<Captured> {
+    let mut found = Captured::default();
+    ast.walk(&mut |path| found.visit(path)).then_some(found)
 }
 
 /// Swap the cell rhai just made for the variable `name`, if it did, for one of `cells`.

@@ -48,7 +48,7 @@ pub(crate) fn compile_marked(
         (marked, at)
     } else {
         let script = break_lines(engine, script);
-        let (_, at) = cells::captured(&engine.compile(&script).ok()?);
+        let at = cells::captured(&engine.compile(&script).ok()?)?.switches;
         (mark(&script, &at)?, at)
     };
     let marks: HashSet<_> = at.iter().filter_map(|at| after(*at, MARK_AT)).collect();
