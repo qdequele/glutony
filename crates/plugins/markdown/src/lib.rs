@@ -468,10 +468,14 @@ struct Line<'a> {
     blanks: usize,
     /// What follows them, without the line break.
     rest: &'a str,
+    /// The same up to the next `\n`: some blocks go on after a lone `\r`.
+    whole: &'a str,
+    /// Bytes of the line, with its break.
+    len: usize,
     /// Column of what follows the markers, and that text.
     column: usize,
     content: &'a str,
-    has_marker: bool,
+    markers: usize,
     has_quote: bool,
     has_tab: bool,
     /// Quotes, when there is no other marker.
@@ -481,15 +485,20 @@ struct Line<'a> {
 }
 
 impl<'a> Line<'a> {
-    fn new(line: &'a str) -> Self {
-        let line = line.trim_end_matches(['\n', '\r']);
+    /// The line `text` starts with; `text` goes up to the next `\n`.
+    fn new(text: &'a str) -> Self {
+        let end = text.find(['\n', '\r']).unwrap_or(text.len());
+        let line = &text[..end];
         let bytes = line.as_bytes();
+        let ends_text = matches!(&text[end..], "" | "\n" | "\r" | "\r\n");
         let mut new = Line {
             blanks: 0,
             rest: "",
+            whole: "",
+            len: if ends_text { text.len() } else { end + 1 },
             column: 0,
             content: "",
-            has_marker: false,
+            markers: 0,
             has_quote: false,
             has_tab: false,
             quotes: 0,
@@ -518,7 +527,7 @@ impl<'a> Line<'a> {
                     new.item = Some((bytes[i + digits], new.column));
                 }
                 start.get_or_insert((new.column, i));
-                new.has_marker = true;
+                new.markers += 1;
                 new.has_quote |= b == b'>';
                 only_quotes &= b == b'>';
                 new.quotes += 1;
@@ -529,6 +538,7 @@ impl<'a> Line<'a> {
         let (blanks, at) = start.unwrap_or((new.column, i));
         new.blanks = blanks;
         new.rest = &line[at..];
+        new.whole = &text[at..];
         new.content = &line[i..];
         if !only_quotes || blanks >= 4 {
             new.quotes = 0;
@@ -545,7 +555,57 @@ impl<'a> Line<'a> {
             .trim_matches([' ', '\t', '\x0b', '\x0c'])
             .is_empty()
     }
+
+    /// Whether it ends a paragraph: the parser goes on over some other blanks.
+    fn is_empty(&self) -> bool {
+        self.rest.is_empty()
+    }
+
+    /// Whether it may be a footnote, whose label is not read as a marker.
+    fn may_be_footnote(&self) -> bool {
+        self.content.starts_with("[^")
+    }
+
+    /// Column of the text of the list item it surely opens, when no other is open before it.
+    fn opens_item(&self) -> Option<usize> {
+        let (mark, _) = self.item.filter(|_| self.markers == 1)?;
+        // Blank, or a rule.
+        let is_rule = |b| b == mark || matches!(b, b' ' | b'\t' | b'\x0b' | b'\x0c');
+        (!self.content.bytes().all(is_rule) && !self.may_be_footnote()).then_some(self.column)
+    }
+
+    /// What follows its first `quotes` quotes, if it surely has them.
+    fn unquoted(&self, quotes: usize) -> Option<&'a str> {
+        let mut rest = self.rest;
+        for nth in 0..quotes {
+            let blanks = rest.len() - rest.trim_start_matches(' ').len();
+            if nth > 0 && blanks <= 3 {
+                rest = &rest[blanks..];
+            }
+            rest = rest.strip_prefix('>')?;
+            rest = rest.strip_prefix(' ').unwrap_or(rest);
+        }
+        Some(rest)
+    }
+
+    /// Whether its text surely follows quotes, too close to be in a list inside them.
+    fn starts_in_quotes(&self) -> bool {
+        self.quotes > 0 && self.unquoted(self.quotes) == Some(self.content)
+    }
+
+    /// Whether `needle` is in `from`, an end of this line, or after it up to the next `\n`.
+    /// `None` when that is too far to tell: every part of a long line asks for it.
+    fn goes_on_with(&self, needle: &str, from: &str) -> Option<bool> {
+        let rest = &self.whole.as_bytes()[self.rest.len() - from.len()..];
+        let most = from.len() + MAX_LOOK_AFTER_CR;
+        let near = &rest[..rest.len().min(most)];
+        let found = near.windows(needle.len()).any(|w| w == needle.as_bytes());
+        (found || rest.len() <= most).then_some(found)
+    }
 }
+
+/// How far after a lone `\r` a line is read again for what comes later in it.
+const MAX_LOOK_AFTER_CR: usize = 256;
 
 /// A block that may be open, whose lines the parser does not look into.
 #[derive(Clone, Copy, PartialEq)]
@@ -555,21 +615,46 @@ struct Verbatim {
     most: usize,
     /// It is in a quote, which ends at the first line without a `>`.
     quoted: bool,
+    /// How many quotes, when it is surely in these and nothing else since.
+    quotes: usize,
+    /// The parser takes blanks or quotes off its lines, which keeps them apart.
+    stripped: bool,
 }
 
 impl Verbatim {
-    /// One that `line` may open.
-    fn opened_by(line: &Line<'_>) -> Self {
+    /// One that `line` may open. The lists around it ask for `columns`, if that is known.
+    fn opened_by(line: &Line<'_>, columns: Option<usize>) -> Self {
+        let (least, most) = match columns {
+            Some(columns) if line.markers == 0 => (columns, columns),
+            // The text of an item starts right where the block does.
+            _ if line.markers > 0 => (line.column, line.column),
+            _ => (line.column.saturating_sub(3), line.column),
+        };
         Self {
-            least: line.column.saturating_sub(3),
-            most: line.column,
+            least,
+            most,
             quoted: line.has_quote,
+            quotes: 0,
+            stripped: line.column > 0,
+        }
+    }
+
+    /// The same block, if it may be `other` as well.
+    fn or(self, other: Self) -> Self {
+        Self {
+            least: self.least.min(other.least),
+            most: self.most.max(other.most),
+            stripped: self.stripped || other.stripped,
+            ..self
         }
     }
 
     /// Whether `line` may end what is around the block, and the block with it.
     fn may_end_before(&self, line: &Line<'_>) -> bool {
-        if self.quoted {
+        if self.quotes > 0 {
+            let is_quote = (self.most..=self.least + 3).contains(&line.blanks);
+            !is_quote || line.unquoted(self.quotes).is_none()
+        } else if self.quoted {
             !line.has_quote
         } else {
             !line.rest.is_empty() && line.blanks < self.most
@@ -627,13 +712,26 @@ fn html_kind(text: &str) -> Option<(usize, bool)> {
     }
 }
 
+/// Most different fences that may be open at once.
+const MAX_FENCES: usize = 6;
+
 /// What the parser may be in after the lines read so far. Several can be possible: which
-/// one it is can depend on the lists around it, which are not followed.
+/// one it is can depend on the lists around it, which are not all followed.
 struct Blocks {
     /// Anything the parser looks into for markup.
     text: bool,
-    fence: Option<(FenceMark, Verbatim)>,
-    html: [Option<Verbatim>; HTML_KINDS],
+    /// The same, but from the next `\n` on: a lone `\r` ends no line of what it is in now.
+    text_later: bool,
+    fences: [Option<(FenceMark, Verbatim)>; MAX_FENCES],
+    /// By kind, out of a quote and in one.
+    html: [[Option<Verbatim>; 2]; HTML_KINDS],
+    /// Columns the lists around the text ask of a line, when that is certain: none is open,
+    /// or a single item.
+    columns: Option<usize>,
+    /// The last line was surely code, by its indentation.
+    code: bool,
+    /// The last line that is not blank may be code, which keeps the blanks after it.
+    may_be_code: bool,
     /// Too many possibilities to follow: every line counts as text from here on.
     lost: bool,
 }
@@ -642,30 +740,38 @@ impl Blocks {
     fn new(text: bool) -> Self {
         Self {
             text,
-            fence: None,
-            html: [None; HTML_KINDS],
+            text_later: false,
+            fences: [None; MAX_FENCES],
+            html: [[None; 2]; HTML_KINDS],
+            columns: text.then_some(0),
+            code: false,
+            may_be_code: false,
             lost: false,
         }
     }
 
     fn add_fence(&mut self, mark: FenceMark, new: Verbatim) {
-        match &mut self.fence {
-            Some((known, open)) if *known == mark && open.quoted == new.quoted => {
-                open.least = open.least.min(new.least);
-                open.most = open.most.max(new.most);
+        for fence in &mut self.fences {
+            match fence {
+                Some((known, open))
+                    if *known == mark && open.quoted == new.quoted && open.quotes == new.quotes =>
+                {
+                    *open = open.or(new);
+                    return;
+                }
+                Some(_) => {}
+                None => {
+                    *fence = Some((mark, new));
+                    return;
+                }
             }
-            Some(_) => self.lost = true,
-            None => self.fence = Some((mark, new)),
         }
+        self.lost = true;
     }
 
     fn add_html(&mut self, kind: usize, new: Verbatim) {
-        match &mut self.html[kind] {
-            Some(open) if open.quoted == new.quoted => {
-                open.least = open.least.min(new.least);
-                open.most = open.most.max(new.most);
-            }
-            Some(_) => self.lost = true,
+        match &mut self.html[kind][usize::from(new.quoted)] {
+            Some(open) => *open = open.or(new),
             open => *open = Some(new),
         }
     }
@@ -674,91 +780,206 @@ impl Blocks {
     fn ends_html(kind: usize, line: &Line<'_>) -> bool {
         match kind {
             HTML_UNTIL_BLANK => line.is_blank(),
-            HTML_DECLARATION => line.rest.contains('>'),
-            _ => line.rest.contains(RAW_HTML[kind].1),
+            HTML_DECLARATION => line.whole.contains('>'),
+            _ => line.whole.contains(RAW_HTML[kind].1),
         }
     }
 
-    /// Read `line`. `Some` when the parser cannot look for markup in it: the nodes it
-    /// makes at most.
-    fn read(&mut self, line: &Line<'_>, has_cr: bool) -> Option<u64> {
+    fn has_verbatim(&self) -> bool {
+        self.fences[0].is_some() || self.html.iter().flatten().any(Option::is_some)
+    }
+
+    /// Whether the parser may take what follows a lone `\r` for a line.
+    fn splits_at_cr(&self) -> bool {
+        self.text || self.lost
+    }
+
+    /// The next line starts after a `\n`.
+    fn end_line(&mut self) {
+        // What follows a lone `\r` in code is code as well.
+        self.may_be_code |= self.text_later;
+        self.text |= std::mem::take(&mut self.text_later);
+    }
+
+    /// Read `line`, which starts after a lone `\r` unless `is_first`. `Some` when the parser
+    /// cannot look for markup in it: the nodes it makes at most, up to the next `\n`.
+    fn read(
+        &mut self,
+        line: &Line<'_>,
+        has_cr: bool,
+        is_first: bool,
+        after_blank: bool,
+    ) -> Option<u64> {
         if self.lost {
             return None;
         }
         let mut next = Blocks::new(false);
+        next.text_later = self.text_later;
         let mut as_text = self.text;
         let mut stripped = false;
-        if let Some((mark, open)) = self.fence {
+        if !is_first {
+            next.fences = self.fences;
+            next.html = self.html;
+        }
+        for (mark, open) in self.fences.iter().flatten().filter(|_| is_first) {
             as_text |= open.may_end_before(line);
             if !open.ends_before(line) {
-                stripped |= open.most > 0;
-                let closes = matches!(fence_mark(line.rest), Some(((b, len), after))
+                stripped |= open.stripped;
+                let unquoted = line.unquoted(open.quotes).filter(|_| open.quotes > 0);
+                let text = match unquoted {
+                    Some(text) => text.trim_start_matches([' ', '\t']),
+                    None if open.quoted => line.content,
+                    None => line.rest,
+                };
+                let closes = matches!(fence_mark(text), Some(((b, len), after))
                     if b == mark.0 && len >= mark.1 && after.bytes().all(|b| b == b' '));
-                let may_close = open.quoted || (!line.has_marker && line.blanks < open.most + 4);
-                let must_close = !open.quoted && line.blanks < open.least + 4;
+                let may_close = open.quoted || (line.markers == 0 && line.blanks < open.most + 4);
+                let must_close = match unquoted {
+                    Some(unquoted) => !unquoted.starts_with("    ") && !line.has_tab,
+                    None => !open.quoted && line.blanks < open.least + 4,
+                };
                 next.text |= closes && may_close;
                 if !(closes && may_close && must_close) {
-                    next.add_fence(mark, open);
+                    next.add_fence(*mark, *open);
                 }
             }
         }
-        for (kind, open) in self.html.iter().enumerate() {
-            let Some(open) = open else { continue };
-            as_text |= open.may_end_before(line);
-            if !open.ends_before(line) {
-                stripped |= open.most > 0;
-                if Self::ends_html(kind, line) {
-                    next.text = true;
-                } else {
-                    next.add_html(kind, *open);
+        for (kind, open) in self.html.iter().enumerate().filter(|_| is_first) {
+            for open in open.iter().flatten() {
+                as_text |= open.may_end_before(line);
+                if !open.ends_before(line) {
+                    stripped |= open.stripped;
+                    if !Self::ends_html(kind, line) {
+                        next.add_html(kind, *open);
+                        // Nothing after the quotes may be what ends it.
+                        next.text |= kind == HTML_UNTIL_BLANK
+                            && open.quoted
+                            && line.content.trim_ascii().is_empty();
+                    } else if kind == HTML_UNTIL_BLANK {
+                        next.text = true;
+                    } else {
+                        next.text_later = true;
+                    }
                 }
             }
         }
+        let only_fence = self.html.iter().flatten().all(Option::is_none);
+        next.columns = self.columns;
         let mut opens = false;
         if as_text {
-            opens = Self::read_text(line, &mut next);
+            let only_text = !next.text && !next.text_later && !next.has_verbatim();
+            if !only_text {
+                next.columns = None;
+            } else if !line.is_empty() {
+                next.follow_lists(line, after_blank, self.code);
+            } else {
+                next.code = self.code;
+            }
+            next.may_be_code =
+                line.column >= 4 || line.may_be_footnote() || (line.is_blank() && self.may_be_code);
+            if next.code && !line.is_empty() {
+                next.text_later = true;
+            } else {
+                opens = next.read_text(line);
+            }
         }
-        let only_fence = self.html.iter().all(Option::is_none);
+        let is_kept_blank = line.is_blank() && next.has_verbatim();
+        let is_code = next.code && !line.is_empty();
+        let was_code = self.code;
+        next.lost |= self.lost;
         *self = next;
         let own_line = 1 + u64::from(has_cr) + 2 * u64::from(line.has_tab && stripped);
-        if !as_text {
+        if is_code {
+            // The block, if this is its first line, and what is left of a tab.
+            Some(1 + u64::from(has_cr) + u64::from(!was_code) + u64::from(line.has_tab))
+        } else if as_text && is_kept_blank {
+            Some(own_line.max(4 * u64::from(self.may_be_code)))
+        } else if !as_text {
             // Lines the parser takes nothing off join into one text.
             let joins = only_fence && !stripped && !has_cr;
             Some(if joins { 0 } else { own_line })
         } else {
-            // The block, its first line, the blanks before it, and what a fence says of its
-            // language.
+            // The block, its first line, the blanks before it, the quotes around it, and what
+            // a fence says of its language.
             let blanks = 2 * u64::from(line.blanks > 0);
             let language = u64::from(!line.rest.starts_with('<'));
-            opens.then_some(own_line + 1 + blanks + language)
+            opens.then_some(own_line + 1 + blanks + line.quotes as u64 + language)
         }
     }
 
-    /// Add to `next` what `line` leads to when it is read as text. True when it surely
-    /// starts a block the parser does not look into.
-    fn read_text(line: &Line<'_>, next: &mut Blocks) -> bool {
+    /// Update `columns` and `code` for `line`, which is surely text.
+    fn follow_lists(&mut self, line: &Line<'_>, after_blank: bool, was_code: bool) {
+        let blanks = line.blanks;
+        self.columns = match self.columns {
+            // Nothing goes on from before a blank line without its indentation.
+            _ if after_blank && blanks == 0 => Some(0),
+            Some(columns) if blanks >= columns => Some(columns),
+            Some(_) if after_blank => Some(0),
+            // It may continue a paragraph, or end the list.
+            _ => None,
+        };
+        self.code = (after_blank || was_code)
+            && !line.is_blank()
+            && self.columns.is_some_and(|c| blanks >= c + 4);
+        if self.code || (line.markers == 0 && !line.may_be_footnote()) {
+            return;
+        }
+        self.columns = match self.columns {
+            Some(0) if after_blank => line.opens_item(),
+            _ => None,
+        };
+    }
+
+    /// Add what `line` leads to when it is read as text. True when it surely starts a block
+    /// the parser does not look into.
+    fn read_text(&mut self, line: &Line<'_>) -> bool {
+        let columns = self.columns.filter(|_| line.markers == 0);
         // Further to the right, it may as well continue a paragraph or be code.
-        let certain = !line.has_marker && line.blanks < 4;
-        let new = Verbatim::opened_by(line);
-        if let Some((mark, after)) = fence_mark(line.content)
-            && !(mark.0 == b'`' && after.contains('`'))
-        {
-            next.add_fence(mark, new);
-            next.text |= !certain;
+        let certain = line.markers == 0
+            && (line.blanks < 4 || columns.is_some_and(|c| (c..c + 4).contains(&line.blanks)));
+        let mut new = Verbatim::opened_by(line, columns);
+        let fence = fence_mark(line.content).map(|(mark, after)| {
+            // Backticks after the fence make it text.
+            let is_text = match mark.0 {
+                b'`' => line.goes_on_with("`", after),
+                _ => Some(false),
+            };
+            (mark, is_text)
+        });
+        if let Some((mark, is_text @ (None | Some(false)))) = fence {
+            let in_quotes = line.starts_in_quotes();
+            let certain = is_text.is_some() && (certain || in_quotes);
+            if in_quotes {
+                new.quotes = line.quotes;
+                new.least = line.blanks.saturating_sub(3);
+                new.most = line.blanks;
+            }
+            self.add_fence(mark, new);
+            self.may_be_text(!certain);
             return certain;
         }
         if let Some((kind, known)) = html_kind(line.content) {
             let certain = certain && known;
-            if kind != HTML_UNTIL_BLANK && Self::ends_html(kind, line) {
-                next.text = true;
-            } else {
-                next.add_html(kind, new);
+            let ends = match kind {
+                HTML_UNTIL_BLANK => Some(false),
+                HTML_DECLARATION => line.goes_on_with(">", line.content),
+                _ => line.goes_on_with(RAW_HTML[kind].1, line.content),
+            };
+            self.text_later |= ends != Some(false);
+            if ends != Some(true) {
+                self.add_html(kind, new);
             }
-            next.text |= !certain;
+            self.may_be_text(!certain);
             return certain;
         }
-        next.text = true;
+        self.text = true;
+        self.text_later |= self.may_be_code;
         false
+    }
+
+    fn may_be_text(&mut self, may_be: bool) {
+        self.text |= may_be;
+        self.text_later |= may_be;
     }
 }
 
@@ -777,74 +998,82 @@ fn parser_nodes(body: &str) -> (u64, u64) {
     let mut definitions = 0;
     // No paragraph is open that the line would be part of.
     let mut starts_block = true;
+    let mut after_blank = true;
     // Of the line before: the nodes it makes, those more it would make as a table row, and
     // its quotes and list item.
     let mut previous = 0;
     let mut previous_row = 0;
     let mut quotes = 0;
+    let mut quote_blanks = 0;
     let mut item = None;
     let mut in_table = false;
-    for text in body.split_inclusive('\n') {
-        let line = Line::new(text);
-        let has_cr = text.ends_with("\r\n");
-        // Ends a line for some blocks only.
-        let inside = text.trim_end_matches('\n');
-        let inside = inside
-            .strip_suffix('\r')
-            .filter(|_| has_cr)
-            .unwrap_or(inside);
-        blocks.lost |= inside.contains('\r');
-        let started_block = std::mem::replace(&mut starts_block, line.is_blank());
-        if let Some(n) = blocks.read(&line, has_cr) {
+    for whole in body.split_inclusive('\n') {
+        let has_cr = whole.ends_with("\r\n");
+        let mut start = 0;
+        while start < whole.len() && (start == 0 || blocks.splits_at_cr()) {
+            let line = Line::new(&whole[start..]);
+            let is_first = start == 0;
+            let text = &whole[start..start + line.len];
+            start += line.len;
+            let started_block = std::mem::replace(&mut starts_block, line.is_empty());
+            let was_blank = std::mem::replace(&mut after_blank, line.is_empty());
+            if let Some(n) = blocks.read(&line, has_cr, is_first, was_blank) {
+                nodes += n;
+                previous_row = 0;
+                quotes = 0;
+                item = None;
+                in_table = false;
+                continue;
+            }
+            if line.is_blank() {
+                nodes += if blocks.may_be_code || !line.is_empty() {
+                    4
+                } else {
+                    0
+                };
+                previous_row = 0;
+                quotes = 0;
+                in_table = false;
+                continue;
+            }
+            if started_block && !blocks.lost && is_definition(text.trim_end_matches(['\n', '\r'])) {
+                definitions += 1;
+                previous = 0;
+                previous_row = 0;
+                quotes = 0;
+                item = None;
+                in_table = false;
+                starts_block = true;
+                continue;
+            }
+            let (mut n, cells) = line_nodes(text, line.item.is_some());
+            n += 2 * u64::from(line.has_tab);
+            // The `\n` after a `\r` is on its own in code.
+            n += u64::from(has_cr && blocks.may_be_code);
+            // Quotes the line before had open already, unless they were in a list.
+            if line.blanks >= quote_blanks {
+                n -= line.quotes.min(quotes) as u64;
+            }
+            quotes = line.quotes;
+            quote_blanks = line.blanks;
+            // One more item of the same list.
+            n -= u64::from(line.item.is_some() && line.item == item);
+            item = line.item;
+            let is_rule = |b| matches!(b, b'|' | b'-' | b':' | b' ' | b'\t');
+            if previous_row > 0 && line.content.bytes().all(is_rule) && text.contains('-') {
+                // The line before was the header: it is read a second time, as one.
+                in_table = true;
+                n += previous + previous_row;
+            }
+            let row = if text.contains('|') { 1 + cells } else { 0 };
+            if in_table {
+                n += row.max(2);
+            }
+            previous_row = row;
             nodes += n;
-            previous_row = 0;
-            quotes = 0;
-            item = None;
-            in_table = false;
-            continue;
+            previous = n;
         }
-        if line.is_blank() {
-            // Only code keeps the blanks of an empty line.
-            nodes += if text == "\n" { 0 } else { 4 };
-            previous_row = 0;
-            quotes = 0;
-            in_table = false;
-            continue;
-        }
-        if started_block && !blocks.lost && is_definition(inside) {
-            definitions += 1;
-            previous = 0;
-            previous_row = 0;
-            quotes = 0;
-            item = None;
-            in_table = false;
-            starts_block = true;
-            continue;
-        }
-        let (mut n, cells) = line_nodes(text, line.item.is_some());
-        n += 2 * u64::from(line.has_tab);
-        // Quotes the line before had open already.
-        n -= line.quotes.min(quotes) as u64;
-        quotes = line.quotes;
-        // One more item of the same list.
-        n -= u64::from(line.item.is_some() && line.item == item);
-        item = line.item;
-        let is_rule = |b| matches!(b, b'|' | b'-' | b':' | b' ' | b'\t');
-        if previous_row > 0 && line.content.bytes().all(is_rule) && text.contains('-') {
-            // The line before was the header: it is read a second time, as one.
-            in_table = true;
-            n += previous + previous_row;
-        }
-        let row = if text.contains('|') { 1 + cells } else { 0 };
-        if blocks.lost {
-            // A lone `\r` may end the header, and the rule under it, in this very line.
-            n = 2 * n + 2 * row;
-        } else if in_table {
-            n += row.max(2);
-        }
-        previous_row = row;
-        nodes += n;
-        previous = n;
+        blocks.end_line();
     }
     (nodes, definitions)
 }
@@ -925,7 +1154,6 @@ fn line_nodes(line: &str, is_item: bool) -> (u64, u64) {
         nodes += match b {
             // Escaped, it is text; but a run of backticks is still a node.
             _ if was_escaped && b != b'`' => 0,
-            b'\r' if next.is_some_and(|n| n != b'\n') => 2,
             b'>' if leading => 1,
             // A list and its item.
             b':' if leading => 2,
@@ -970,9 +1198,14 @@ fn line_nodes(line: &str, is_item: bool) -> (u64, u64) {
                 ends_node = true;
                 node
             }
-            // A cell and its text; those at both ends of a row only close it.
-            b'|' if !leading && !is_blank_to_end(&bytes[i + 1..]) => {
-                cells += 2;
+            // A cell and its text, if any; those at both ends of a row only close it.
+            b'|' if !leading => {
+                let cell = bytes[i + 1..].trim_ascii_start();
+                cells += match cell.first() {
+                    None => 0,
+                    Some(b'|') => 1,
+                    Some(_) => 2,
+                };
                 0
             }
             _ => 0,
@@ -985,7 +1218,6 @@ fn line_nodes(line: &str, is_item: bool) -> (u64, u64) {
         no_text = ends_node || (no_text && leading && (is_marker || is_blank(Some(b))));
         leading = !was_escaped
             && match b {
-                b'\r' => true,
                 // The label of a footnote, whose text can start with more markers.
                 b':' if previous == Some(b']') => true,
                 b' ' | b'\t' | b'.' | b')' => leading,
@@ -993,10 +1225,6 @@ fn line_nodes(line: &str, is_item: bool) -> (u64, u64) {
             };
     }
     (nodes, cells)
-}
-
-fn is_blank_to_end(rest: &[u8]) -> bool {
-    rest.iter().all(|b| b.is_ascii_whitespace())
 }
 
 /// One heading-delimited part of the file.
@@ -1781,7 +2009,12 @@ Hard break above.
             "> > - 1. a\n",
             "[^a]: - > b\n\n",
             "|a|b|\n|-|-|\n|c|d|\n\n",
-            "```\na\n```\n",
+            "| a | b | c |\n|---|---|---|\n|  | |x|\n||  ||\n",
+            "a\rb\r\r| c | |\r|-|-|\r| d | |\r\n",
+            "    a\r\n\tb\rc\r\n\r\n      \td\r\n",
+            "10. a\n\n    ```\n    b\n    ```\n\n        c\n",
+            "> ```\n> \ta\r\n>  ```\n\n",
+            "```\n\na\n```\n",
             "*a* __b__ ~~c~~ `d` &amp; \\* ![e](f) <b>\n",
             "term\n: one\n: two\n\n",
             "\tcode\n",
@@ -1818,6 +2051,15 @@ Hard break above.
             "a\n<b>\n",
             "a\r```\r",
             "a\u{b}\n- b\n  ```\n\u{b}\n",
+            "```\ra\n```\n",
+            "```\na\n```\rb\n",
+            "    ```\n",
+            "-  a\n\n       ```\n",
+            "> - a\n>   ```\n> b\n",
+            "> ```\n> a\n>  ```\n",
+            "<!-- a\r-->\n",
+            // More different fences than are followed.
+            "- a\n  ```\n- a\n  ````\n- a\n  `````\n- a\n  ~~~\n- a\n  ~~~~\n- a\n  ~~~~~\n- a\n  ~~~~~~\n",
         ] {
             let md = format!("{start}{}", "*b* `c` [d]\n".repeat(100));
             let nodes = Parser::new_ext(&md, OPTIONS)
@@ -1831,14 +2073,31 @@ Hard break above.
     #[tokio::test]
     async fn text_the_parser_does_not_look_into_is_not_counted_as_markup() {
         let fence = |lines: &str, times| format!("# a\n\n```\n{}```\n", lines.repeat(times));
+        let coordinates = fence("\t\t\t\t[\n\t\t\t\t\t2.35,\n\t\t\t\t],\n", 40_000);
         for md in [
-            fence("\t\t\t\t[\n\t\t\t\t\t2.35,\n\t\t\t\t],\n", 40_000),
+            coordinates.clone(),
             fence("/******************************/\nvoid f(void);\n", 20_000),
             fence("| col_a | col_b | 1 |\n", 40_000),
             fence("card=************4242\n", 40_000),
             "```js\nconst a = [1, 2]; // *x* _y_ <b>\n```\n\n".repeat(20_000),
             "<div><b>a</b><i>b</i><img src='*_*'></div>\n\nb\n\n".repeat(20_000),
             format!("<!--\n{}\n\n<d>\n-->\n", "**a** [b] `c` ".repeat(9)).repeat(10_000),
+            // Whatever came before.
+            format!("50%\r100%\n\n{coordinates}"),
+            format!("- a\n  - b\n\n    ````\n    ```\n    c\n    ```\n    ````\n\n{coordinates}"),
+            format!("- a\n  - b\n\n    ```\n    ```\n\n    ~~~\n    ~~~\n\n{coordinates}"),
+            fence("\x1b[2K\r\x1b[32m[INFO]\x1b[0m layer: [==>  ]\n", 40_000),
+            "\tif (a[1] < b) { *p = `x`; }\n".repeat(40_000),
+            format!(
+                "> ```\n{}> ```\n\n",
+                "> {\"id\": [1], \"a_b\": *x*, `y`}\n".repeat(9)
+            )
+            .repeat(4_000),
+            format!(
+                "1.  a\n\n    ```\n{}    ```\n\n",
+                "    [\"a_b\", *c*, `d`]\n".repeat(9)
+            )
+            .repeat(4_000),
         ] {
             let limits = DecodeLimits {
                 max_decoded_bytes: 3 * md.len() as u64,
@@ -1878,10 +2137,23 @@ Hard break above.
             ("a | b * c\n", 2),
             ("<details>\n<summary>*a*</summary>\n[b]\n</details>\n\n", 6),
             ("```js\na = [b, *c]\n```\n\n", 3),
+            // A lone `\r` ends a line, and says nothing of the next ones.
+            ("## A\r\rb\r\r", 4),
+            ("a\r\r\n", 2),
+            ("*a*\rb\n\n", 7),
         ] {
             let (counted, _) = parser_nodes(&md.repeat(1_000));
             assert!(counted <= nodes * 1_000 + 10, "{md:?}: {counted}");
         }
+    }
+
+    #[test]
+    fn blank_cells_are_counted_for_the_only_node_they_make() {
+        let (nodes, _) = parser_nodes(&format!(
+            "|a|b|c|d|\n|-|-|-|-|\n{}",
+            "|1| | ||\n".repeat(1_000)
+        ));
+        assert!(nodes <= 7 * 1_000 + 40, "{nodes}");
     }
 
     #[tokio::test]
