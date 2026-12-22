@@ -2032,6 +2032,16 @@ mod tests {
             "[true]",
             "[0..2]",
             "[blob(2)]",
+            // What nothing compares, further down.
+            "[[Fn(\"f\")]]",
+            "[[0..2]]",
+            "[[0..=2]]",
+            "[#{a: 0..2}]",
+            "[#{a: 0..=2}]",
+            "#{a: [0..2]}",
+            "#{a: [[0..=2]]}",
+            "#{a: [[0..2]]}",
+            "[#{a: [Fn(\"f\")]}]",
         ];
         for a in values {
             for b in values {
