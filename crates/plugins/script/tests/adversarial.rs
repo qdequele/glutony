@@ -43,6 +43,8 @@ struct Case {
     timeout_ms: Option<u64>,
     /// Steps running it at once, on one memory pool.
     steps: usize,
+    /// How many times in a row they run, in one process.
+    rounds: usize,
 }
 
 impl Default for Case {
@@ -54,6 +56,7 @@ impl Default for Case {
             expect: "",
             timeout_ms: None,
             steps: 1,
+            rounds: 1,
         }
     }
 }
@@ -113,10 +116,44 @@ fn cases() -> Vec<Case> {
             MEMORY,
         ),
         case(
-            "captured_variable",
+            "captured_variables",
             format!("{BIG} let keep = []; loop {{ let t = s + \"x\"; keep.push(|| t.len); }}"),
-            "reads the variable `t`",
+            MEMORY,
         ),
+        // Freed one inside the other, that many functions take more than any stack.
+        Case {
+            name: "chained_functions",
+            script: "let f = 1; for i in 0..700000 { let g = f; f = [].reduce(|a, b| 1, || g); }"
+                .into(),
+            docs: Box::new(|| doc("x".repeat(12_000_000))),
+            ..Case::default()
+        },
+        Case {
+            name: "chained_functions_in_a_switch",
+            script: "let f = 1; for i in 0..700000 { let g = f; f = [|| g]; } \
+                     switch f { 1 => 2, _ => 3 }"
+                .into(),
+            docs: Box::new(|| doc("x".repeat(12_000_000))),
+            expect: "`switch`",
+            ..Case::default()
+        },
+        // 27 MB per document that point at each other: 4 GB in all, if any of it stayed.
+        Case {
+            name: "variables_that_hold_each_other",
+            script: "let big = doc.content; doc.content = \"\"; let f = 1; \
+                     for i in 0..55 { let g = [f, big + i]; f = [].reduce(|a, b| 1, || g); } \
+                     let m = #{}; m.f = || [m, f];"
+                .into(),
+            docs: Box::new(|| {
+                let content = "x".repeat(500_000);
+                (0..50)
+                    .map(|i| Document::with_id(format!("d{i}"), content.clone()))
+                    .collect()
+            }),
+            expect: "ok",
+            rounds: 3,
+            ..Case::default()
+        },
         case(
             "curry",
             "let f = Fn(\"f\"); loop { f = Fn(\"f\").curry(take(f)); }".into(),
@@ -380,33 +417,39 @@ async fn child() {
             .unwrap_or(4_000)
     });
     let pool = MemoryPool::new(1024 * 1024 * 1024);
-    let steps: Vec<_> = (0..case.steps)
-        .map(|_| {
-            let ctx = ActivityContext::noop().with_memory(pool.lease(Arc::default()));
-            let docs = PluginInput::Documents((case.docs)());
-            let config = json!({
-                "script": case.script, "max_ops": 100_000_000, "timeout_ms": timeout_ms
-            });
-            tokio::spawn(async move {
-                DocumentScriptPlugin::new()
-                    .with_limits(DecodeLimits {
-                        max_decoded_bytes: 48 * 1024 * 1024,
-                        ..Default::default()
-                    })
-                    .execute(&ctx, docs, config)
-                    .await
-            })
-        })
-        .collect();
     let mut leased = 0;
-    while !steps.iter().all(|s| s.is_finished()) {
-        leased = leased.max(pool.used());
-        tokio::time::sleep(Duration::from_millis(1)).await;
+    let mut results = Vec::new();
+    for _ in 0..case.rounds {
+        let steps: Vec<_> = (0..case.steps)
+            .map(|_| {
+                let ctx = ActivityContext::noop().with_memory(pool.lease(Arc::default()));
+                let docs = PluginInput::Documents((case.docs)());
+                let config = json!({
+                    "script": case.script, "max_ops": 100_000_000, "timeout_ms": timeout_ms
+                });
+                tokio::spawn(async move {
+                    DocumentScriptPlugin::new()
+                        .with_limits(DecodeLimits {
+                            max_decoded_bytes: 48 * 1024 * 1024,
+                            ..Default::default()
+                        })
+                        .execute(&ctx, docs, config)
+                        .await
+                })
+            })
+            .collect();
+        while !steps.iter().all(|s| s.is_finished()) {
+            leased = leased.max(pool.used());
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        for step in steps {
+            results.push(step.await.expect("step").map(|_| ()));
+        }
     }
     println!("LEASED: {leased}");
-    for step in steps {
-        match step.await.expect("step") {
-            Ok(_) => println!("RESULT: ok"),
+    for result in results {
+        match result {
+            Ok(()) => println!("RESULT: ok"),
             Err(e) => {
                 let e = e.to_string();
                 assert!(e.len() < 2_000, "an error of {} bytes", e.len());

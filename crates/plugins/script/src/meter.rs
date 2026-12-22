@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 use meili_ingest_plugin_sdk::{DecodeLimits, MemoryLease, PluginError};
 
 use crate::NAME;
+use crate::cells::Cells;
 use crate::clock::Clock;
 
 const MIB: i64 = 1024 * 1024;
@@ -115,6 +116,8 @@ pub(crate) enum Stop {
 pub(crate) struct Meter {
     /// When the running script must stop.
     pub(crate) clock: Clock,
+    /// The variables its anonymous functions read.
+    pub(crate) cells: Cells,
     memory: MemoryLease,
     /// Most memory the documents of the step may gain.
     max_growth: i64,
@@ -141,6 +144,7 @@ impl Meter {
     pub(crate) fn new(clock: Clock, limits: DecodeLimits, memory: MemoryLease) -> Self {
         Self {
             clock,
+            cells: Cells::default(),
             memory,
             max_growth: i64::try_from(limits.max_decoded_bytes).unwrap_or(i64::MAX),
             start: heap(),
@@ -213,7 +217,7 @@ impl Meter {
         self.limit
             .store(heap().saturating_add(allowance), Ordering::Relaxed);
         // The JSON copy it is converted from, the bound values, the converted result.
-        self.cover(heap(), size.saturating_mul(3)).map(|_| ())
+        self.cover(size.saturating_mul(3)).map(|_| ())
     }
 
     /// Lease room for a result of about `size` bytes, before it is built. Strings are
@@ -226,7 +230,7 @@ impl Meter {
                 .take_stop()
                 .unwrap_or_else(|| Stop::Document("the result is too large".into())));
         }
-        self.cover(heap(), size).map(|_| ()).map_err(Stop::Step)
+        self.cover(size).map(|_| ()).map_err(Stop::Step)
     }
 
     /// Most memory the current document may take, in bytes.
@@ -236,8 +240,12 @@ impl Meter {
 
     /// Whether the document may still take `more` bytes.
     pub(crate) fn has_room_for(&self, more: usize) -> bool {
-        heap().saturating_add(i64::try_from(more).unwrap_or(i64::MAX))
-            <= self.limit.load(Ordering::Relaxed)
+        let more = i64::try_from(more).unwrap_or(i64::MAX);
+        let fits = || heap().saturating_add(more) <= self.limit.load(Ordering::Relaxed);
+        fits() || {
+            self.cells.sweep();
+            fits()
+        }
     }
 
     /// Count what the finished document left behind.
@@ -252,7 +260,7 @@ impl Meter {
             )));
         }
         self.kept.store(kept, Ordering::Relaxed);
-        self.cover(heap(), 0).map(|_| ())
+        self.cover(0).map(|_| ())
     }
 
     /// Check the memory after an operation, and the time after a few. `false` stops the
@@ -261,12 +269,11 @@ impl Meter {
         if self.stopped.load(Ordering::Relaxed) {
             return false;
         }
-        let heap = heap();
-        if heap > self.limit.load(Ordering::Relaxed) {
+        if !self.has_room_for(0) {
             self.stop_document();
             return false;
         }
-        match self.cover(heap, 0) {
+        match self.cover(0) {
             Ok(None) => {}
             Ok(Some(waited)) => self.clock.pause(waited),
             Err(e) => {
@@ -283,14 +290,21 @@ impl Meter {
         !self.clock.is_over()
     }
 
-    /// Grow the lease to `heap` plus `more`, if it does not cover that yet. Returns how
-    /// long that took.
-    fn cover(&self, heap: i64, more: i64) -> Result<Option<Duration>, PluginError> {
-        let wanted = (heap - self.start)
-            .saturating_add(self.kept.load(Ordering::Relaxed))
-            .saturating_add(more)
-            .saturating_add(LEASE_AHEAD);
+    /// Grow the lease to what the step holds plus `more`, if it does not cover that yet.
+    /// Returns how long that took.
+    fn cover(&self, more: i64) -> Result<Option<Duration>, PluginError> {
+        let wanted = || {
+            (heap() - self.start)
+                .saturating_add(self.kept.load(Ordering::Relaxed))
+                .saturating_add(more)
+                .saturating_add(LEASE_AHEAD)
+        };
         let leased = self.leased.load(Ordering::Relaxed);
+        if wanted() <= leased {
+            return Ok(None);
+        }
+        self.cells.sweep();
+        let wanted = wanted();
         if wanted <= leased {
             return Ok(None);
         }

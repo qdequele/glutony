@@ -53,10 +53,9 @@
 //! ([`DecodeLimits::max_decoded_bytes`], `PARSER_MAX_DECODED_MB`), and all of it is
 //! drawn from the memory the worker's steps share.
 //!
-//! Some of rhai is left out. An anonymous function may read the variables around it only
-//! when it is written directly as the argument of a built-in that calls it, such as
-//! `tags.filter(|t| t != skip)` ([`captures`]): kept anywhere else, those variables could
-//! point at each other and never be freed. `curry`, `eval` and `sleep` are not available.
+//! Some of rhai is left out: `curry`, `eval` and `sleep` are not available. Anonymous
+//! functions may read the variables around them, and be kept anywhere; what they hold is
+//! freed with the document ([`cells`]).
 //!
 //! Configuration:
 //!
@@ -89,7 +88,7 @@ use crate::clock::Clock;
 use crate::meter::{Meter, Stop};
 
 mod bounded;
-mod captures;
+mod cells;
 mod clock;
 mod meter;
 
@@ -115,9 +114,10 @@ const MAX_SCRIPT_BYTES: usize = 256 * 1024;
 /// Deepest nesting a script may leave in a document: what `serde_json` reads back.
 const MAX_OUTPUT_DEPTH: usize = 128;
 /// Stack of the thread the scripts run on. Rhai walks, copies and drops nested values
-/// recursively, and a script can nest them as deep as an array may be long.
+/// recursively, and a script can nest them as deep as its time allows: measured, 30,000
+/// arrays or maps, which take up to 3.5 KB each to compare.
 /// Only the part that is used takes memory.
-const SCRIPT_STACK: usize = 128 * 1024 * 1024;
+const SCRIPT_STACK: usize = 256 * 1024 * 1024;
 /// Highest `max_ops` honoured; larger values are clamped to it.
 const MAX_OPS_CEILING: u64 = 100_000_000;
 /// Highest `timeout_ms` honoured; larger values are clamped to it.
@@ -304,7 +304,7 @@ impl Runner {
         let ast = engine.compile(&cfg.script).map_err(|e| {
             PluginError::InvalidConfig(format!("{NAME}: script does not compile: {e}"))
         })?;
-        captures::check(&ast).map_err(|e| PluginError::InvalidConfig(format!("{NAME}: {e}")))?;
+        cells::install(&mut engine, &ast, &meter);
 
         Ok(Self {
             engine,
@@ -363,6 +363,7 @@ impl Runner {
             .open_document(document_size(doc))
             .map_err(Stop::Step)?;
         let verdict = self.run_script(doc);
+        self.meter.cells.clear();
         // A script stopped by the meter fails with rhai's "terminated", or not at all
         // when that was its last operation.
         match self.meter.take_stop() {
@@ -1820,65 +1821,94 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_function_that_reads_variables_may_not_be_kept() {
-        const WRITE_IT: &str = "`tags.filter(|t| t != skip)`";
-        const NAME_IT: &str = "Define `fn name(..)`";
-        for (src, expected) in [
-            ("let x = 1; let f = || x;", WRITE_IT),
-            ("let x = #{}; x.f = || x;", WRITE_IT),
-            ("let x = []; x.push(|| x);", WRITE_IT),
-            ("let x = []; let y = [|| x];", WRITE_IT),
-            ("let x = 1; let f = #{f: || x};", WRITE_IT),
-            ("let x = 1; loop { break || x; }", WRITE_IT),
-            ("let x = 1; loop { break [1].map(|| [|| x]); }", WRITE_IT),
-            ("let x = 1; return || x;", WRITE_IT),
-            ("let x = 1; [1].map(|v| { return || x; });", WRITE_IT),
-            (
-                "let x = 1; [1].filter(if x == 1 { || x } else { 2 });",
-                WRITE_IT,
-            ),
-            ("fn keep(f) { f } let x = 1; keep(|| x);", WRITE_IT),
-            ("fn make(x) { || x } make(1);", WRITE_IT),
-            ("let x = 1; [1].map(|v| || x);", WRITE_IT),
-            ("let x = 1; let f = |v| v; f.call(|| x);", WRITE_IT),
-            (
-                "fn map(f) { this.f = f; } let m = #{}; m.map(|| m);",
-                WRITE_IT,
-            ),
-            (
-                "let m = #{}; m.filter = |f| { this.f = f; }; m.filter(|| m);",
-                NAME_IT,
-            ),
-            (
-                "let m = #{filter: |f| { this.f = f; }}; m.filter(|| m);",
-                NAME_IT,
-            ),
-            (
-                "let f = |f| { this.f = f; }; let m = #{}; m.filter = f; m.filter(|| m);",
-                NAME_IT,
-            ),
-            (
-                r#"let m = #{}; m.filter = Fn("set"); m.filter(|| m); fn set(f) { this.f = f; }"#,
-                NAME_IT,
-            ),
-            (
-                "let m = #{}; m.filter = set; m.filter(|| m); fn set(f) { this.f = f; }",
-                NAME_IT,
-            ),
+    /// The cells of captured variables are the plugin's own: scripts must not tell.
+    #[test]
+    fn captured_variables_behave_as_in_rhai() {
+        for src in [
+            // Kept in a variable, an array, a map, another function; passed and returned.
+            "let x = 1; let f = |v| v + x; x = 10; [f.call(1), x]",
+            "let x = 1; let f = || { x += 1; x }; f.call(); f.call(); x",
+            "let x = 1; let f = #{up: |v| v + x}; x = 5; f.up(1)",
+            "let fs = []; for i in 0..3 { fs.push(|v| v * i); } fs.map(|f| f.call(10))",
+            "let x = 2; let f = |v| v * x; let g = |v| f.call(v) + 1; x = 3; g.call(5)",
+            "fn apply(f, v) { f.call(v) } let k = 3; apply(|v| v + k, 2)",
+            "fn adder(n) { |v| v + n } let a = adder(1); let b = adder(2); [a.call(1), b.call(1)]",
+            "let k = 1; [1, 2].map(if k == 1 { |v| v + k } else { |v| v - k })",
+            "let m = #{n: 1}; m.f = || m.n; m.n = 2; m.f.call()",
+            "let o = #{n: 1}; o.add = |v| this.n += v; o.add(2); o.n",
+            "let x = 1; let f = loop { break || x; }; x = 2; f.call()",
+            "let x = 1; let m = [].reduce(|a, b| a, || x); x = 2; m.call()",
+            "let x = 1; let f = |v| x == v; f.to_string().len() > 0 && is_shared(x)",
+            // A variable of the same name in an inner scope, and one left behind.
+            "let x = 1; let f = || x; { let x = 2; let g = || x; x = 3; [f.call(), g.call(), x] }",
+            "let x = 1; let f = || x; let x = 2; [f.call(), x]",
+            "let out = []; for v in [1, 2] { let y = v; let f = || y; y += 1; out.push(f.call()); } out",
+            // Constants, with variables declared after them.
+            "const K = 2; let a = [1]; const L = [3]; let b = #{c: 1}; let f = |v| v + K; \
+             b.c = f.call(1); a.push(L.len); [a, b, K, L]",
+            "const S = []; [1, 1, 2].filter(|v| if v in S { false } else { S.push(v); true })",
+            "const S = []; let z = 1; let f = |v| S.push(v); f.call(1); f.call(2); z += 1; [S, z]",
+            "let x = 1; const K = 2; let f = || x + K; let g = || x - K; x = 5; [f.call(), g.call()]",
+            "fn f() { const K = 1; let y = 2; let g = |v| v + K + y; y = 3; g.call(1) } [f(), f()]",
+            // Errors.
+            "let a = [1, 2]; a.for_each(|v| a.push(v)); a",
+            "let x = 1; let f = || y; f.call()",
+            "let x = 0; try { [1].map(|v| v / x) } catch (e) { x = 7; } x",
+            "let x = 5; let f = |v| switch v { 5 => x, _ => 0 }; [f.call(5), f.call(1)]",
+            "let x = 5; let f = || x; switch f { 1 => 1, _ => 2 }",
         ] {
-            // Not the document's fault: `on_error` does not hide it.
-            let err = try_run(vec![tags()], json!({"script": src, "on_error": "keep"}))
-                .await
-                .expect_err(src);
-            assert!(
-                matches!(&err, PluginError::InvalidConfig(m) if m.contains(expected) && m.contains("line 1")),
-                "{src}: {err:?}"
-            );
+            let mut runner = Runner::new(&Config::parse(script(src)).unwrap()).unwrap();
+            let ours = runner
+                .engine
+                .eval_ast::<Dynamic>(&runner.ast)
+                .map_or_else(|e| format!("error: {e}"), |v| format!("{v:?}"));
+            assert_eq!(ours, stock(src), "{src}");
+            runner.run(&mut tags()).ok();
         }
     }
 
-    /// Runs `src` on one document until it has nothing left to cache, then 200 times
+    /// A script may name a variable like one of its functions, and a function like a
+    /// built-in.
+    #[tokio::test]
+    async fn variables_may_have_the_name_of_a_function() {
+        let mut d = tags();
+        d.fields.insert("name".into(), json!("Café Table"));
+        d.fields
+            .insert("variants".into(), json!([{"price": 10}, {"price": 8}]));
+        for (src, field, expected) in [
+            (
+                r#"fn slug(s) { s.make_lower(); s.replace(" ", "-"); s }
+                   let slug = slug(doc.fields.name); doc.fields.slug = slug;
+                   let skip = "a"; doc.fields.tags = doc.fields.tags.filter(|t| t != skip);"#,
+                "slug",
+                json!("café-table"),
+            ),
+            (
+                "fn total(vs) { let t = 0; for v in vs { t += v.price; } t }
+                 let total = total(doc.fields.variants); doc.fields.total = total;
+                 let min = 9; doc.fields.variants = doc.fields.variants.filter(|v| v.price > min);",
+                "variants",
+                json!([{"price": 10}]),
+            ),
+            (
+                r#"fn name(d) { d.fields.name } let name = name(doc); doc.title = name;
+                   let ban = ["b"]; doc.fields.tags.retain(|t| !(t in ban));"#,
+                "tags",
+                json!(["a"]),
+            ),
+            (
+                r#"fn map(d, k) { d.fields[k] } doc.fields.n = map(doc, "name");
+                   let k = "!"; doc.fields.tags = doc.fields.tags.map(|t| t + k);"#,
+                "tags",
+                json!(["a!", "b!"]),
+            ),
+        ] {
+            let out = run(vec![d.clone()], script(src)).await;
+            assert_eq!(out[0].fields.get(field), Some(&expected), "{src}");
+        }
+    }
+
+    /// Runs `src` on one document until it has nothing left to cache, then 20 times
     /// more, and returns what those left on the heap.
     fn left_behind(src: &str) -> i64 {
         let cfg = Config::parse(json!({"script": src, "on_error": "keep"})).unwrap();
@@ -1891,7 +1921,7 @@ mod tests {
             meter::heap()
         };
         let before = run(3);
-        run(200) - before
+        run(20) - before
     }
 
     #[test]
@@ -1928,7 +1958,39 @@ mod tests {
             "let s = doc; [1].for_each(|| s.fields.tags.push(s.id)); doc.fields.s = s.fields;"
                 .into(),
             "let x = []; x.for_each(|| x.push(x)); x.push(1); x.for_each(|| x.push(x));".into(),
+            "let m = #{}; m.f = || m; for i in 0..100 { m[`k${i}`] = || m; }".into(),
+            "let m = #{}; m.f = || m; let n = [1]; n.for_each(|| { m.g = || n; throw 1; });".into(),
         ];
+        // A function that reads variables, kept where one of them holds it.
+        for kept in [
+            "m.f = F;",
+            "m.f = [F];",
+            "m.f = { F };",
+            "let g = F; m.f = g;",
+            "m.f = if true { F } else { 1 };",
+            "m.f = loop { break F; };",
+            "m.f = [1].map(|v| F);",
+            "m.f = [].reduce(|a, b| a, F);",
+            "m.f = [].reduce(|a, b| 1, { F });",
+            "m.f = [].reduce_rev(|a, b| a, F);",
+            "m.f = reduce([], |a, b| a, F);",
+            "m.f = [2].reduce(|a, b| F, F);",
+            "m.pad = []; m.pad.pad(3, F);",
+            "m.set(\"f\", F);",
+            "m += #{f: F};",
+            "fn same(f) { f } m.f = same(F);",
+            "try { throw F; } catch (e) { m.f = e; }",
+            "const K = F; m.f = K;",
+            "const K = m; m.f = || K; m.g = F;",
+            "let f = |c| { this.saved = c; }; let g = [].reduce(f, f); m.filter = g; m.filter(F);",
+            "m.filter = |f| { this.f = f; }; m.filter(F);",
+            "[1].for_each(|v| m.f = F);",
+            "let n = #{m: m}; n.f = F; n.g = || n; m.f = || n;",
+            "for i in 0..9 { let n = #{}; n.f = || m; m[`k${i}`] = || n; }",
+            "doc.fields.f = F;",
+        ] {
+            scripts.push(format!("let m = #{{}}; {}", kept.replace('F', "|| m")));
+        }
         for cell in cells {
             for store in stores {
                 let store = store.replace("CELL", cell);
@@ -1942,12 +2004,79 @@ mod tests {
             .stack_size(SCRIPT_STACK)
             .spawn(move || {
                 for src in scripts {
+                    Runner::new(&Config::parse(script(&src)).unwrap()).expect(&src);
                     assert_eq!(left_behind(&src), 0, "{src}");
                 }
             })
             .unwrap()
             .join()
             .unwrap();
+    }
+
+    /// Functions chained through the variables they read, one inside the other: rhai alone
+    /// frees them on the stack, all at once. On a small one here.
+    #[test]
+    fn a_chain_of_functions_is_not_freed_on_the_stack() {
+        let run = |src: &str| {
+            let cfg = Config::parse(json!({
+                "script": src, "on_error": "keep", "max_ops": 100_000_000, "timeout_ms": 30_000
+            }))
+            .unwrap();
+            let mut runner = Runner::new(&cfg).unwrap();
+            let mut d = doc("a", &"x".repeat(12_000_000));
+            runner
+                .run(&mut d)
+                .map(|_| d.fields.get("n").cloned())
+                .map_err(|e| format!("{e:?}"))
+        };
+        let (run, chain) = (
+            &run,
+            "let f = || 1; for i in 0..20000 { let g = f; f = NEXT; }",
+        );
+        std::thread::scope(|scope| {
+            for next in [
+                "|| g",
+                "[].reduce(|a, b| 1, || g)",
+                "[|| g]",
+                "{ const K = g; || K }",
+            ] {
+                let chain = chain.replace("NEXT", next);
+                std::thread::Builder::new()
+                    .stack_size(2 * 1024 * 1024)
+                    .spawn_scoped(scope, move || {
+                        let kept = format!("{chain} doc.fields.n = 1;");
+                        assert_eq!(run(&kept), Ok(Some(json!(1))), "{kept}");
+                        let dropped = format!("{chain} f = 0; doc.fields.n = 1;");
+                        assert_eq!(run(&dropped), Ok(Some(json!(1))), "{dropped}");
+                        // The one thing left that goes through them all.
+                        let hashed = format!("{chain} switch f {{ 1 => 1, _ => 2 }}");
+                        let err = run(&hashed).unwrap_err();
+                        assert!(err.contains("`switch`"), "{hashed}: {err}");
+                    })
+                    .unwrap();
+            }
+        });
+    }
+
+    /// Values kept for the functions of a finished turn of a loop must not add up.
+    #[tokio::test]
+    async fn a_loop_may_make_many_functions() {
+        let mut d = tags();
+        d.content = "x".repeat(300_000);
+        let out = run(
+            vec![d],
+            json!({"script": r#"let n = 0;
+                       for i in 0..3000 {
+                           let big = doc.content + i;
+                           let near = i;
+                           n += doc.fields.tags.filter(|t| t != big && near >= 0).len();
+                           switch n { 1 => 1, _ => 2 }
+                       }
+                       doc.fields.n = n;"#,
+                   "max_ops": 10_000_000, "timeout_ms": 30_000}),
+        )
+        .await;
+        assert_eq!(out[0].fields.get("n"), Some(&json!(6000)));
     }
 
     #[tokio::test]

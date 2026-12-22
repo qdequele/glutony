@@ -378,7 +378,7 @@ fn write_json(out: &mut Text, value: &Dynamic) -> fmt::Result {
 }
 
 /// `map` and `zip` store what the script's function returns, which can be the cell a
-/// captured variable lives in rather than its value ([`crate::captures`]).
+/// captured variable lives in rather than its value ([`crate::cells`]).
 fn map(engine: &mut Engine) {
     fn value(returned: Dynamic) -> Result<Dynamic> {
         let value = returned.flatten();
