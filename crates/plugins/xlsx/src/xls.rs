@@ -17,7 +17,7 @@ use std::ops::Range;
 use calamine::{Cell, Data};
 use meili_ingest_plugin_sdk::{DecodeBudget, PluginError};
 
-use crate::unreadable;
+use crate::{shared_records, unreadable};
 
 /// The first bytes of a compound file, which every `.xls` is.
 pub(crate) const MAGIC: &[u8] = &[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
@@ -162,11 +162,7 @@ impl SheetRecords {
         while let Some(record) = Record::read(stream, self.at)? {
             *read = read.saturating_add(record.next - record.at);
             if *read / MAX_PASSES > stream.len() {
-                return Err(PluginError::InvalidInput(format!(
-                    "{}: the sheets of this workbook share the same records; save the file \
-                     again from a spreadsheet application",
-                    crate::NAME
-                )));
+                return Err(shared_records());
             }
             self.at = record.next;
             match record.typ {
@@ -234,6 +230,18 @@ impl Area {
             u64::from(r1 - r0 + 1) * u64::from(c1 - c0 + 1)
         })
     }
+
+    /// The name of the last cell, as a spreadsheet shows it (`IV65536`).
+    fn last_cell(&self) -> String {
+        let (_, row, _, col) = self.0.unwrap_or_default();
+        let mut letters = Vec::new();
+        let mut col = col + 1;
+        while col > 0 {
+            letters.push(char::from(b'A' + ((col - 1) % 26) as u8));
+            col = (col - 1) / 26;
+        }
+        format!("{}{}", letters.iter().rev().collect::<String>(), row + 1)
+    }
 }
 
 /// What calamine allocates, at most, to open the workbook and hand out its largest
@@ -242,6 +250,7 @@ fn measure(stream: &[u8], budget: &DecodeBudget) -> Result<u64, PluginError> {
     let mut sheets = Vec::new();
     let mut strings = Vec::new();
     let mut codepage = 1200;
+    let mut version = 0;
     let mut at = 0;
     while let Some(record) = Record::read(stream, at)? {
         match record.typ {
@@ -249,7 +258,11 @@ fn measure(stream: &[u8], budget: &DecodeBudget) -> Result<u64, PluginError> {
                 return Err(unreadable("the workbook is password protected"));
             }
             0x0042 => codepage = record.u16(stream, 0)?,
-            0x0085 => sheets.push(record.u32(stream, 0)? as usize),
+            BOF => version = record.u16(stream, 0)?,
+            0x0085 => {
+                let name = sheet_name(&stream[record.data.clone()], version);
+                sheets.push((record.u32(stream, 0)? as usize, name));
+            }
             0x00FC => strings = shared_string_sizes(stream, &record, codepage)?,
             // One sheet's records overlap others, and were changed with them.
             0x0018 => return Err(overlap()),
@@ -264,7 +277,7 @@ fn measure(stream: &[u8], budget: &DecodeBudget) -> Result<u64, PluginError> {
     let mut held: u64 = 0;
     let mut largest: u64 = 0;
     let mut read = 0;
-    for start in sheets {
+    for (start, name) in sheets {
         let mut records = SheetRecords::new(start);
         let (mut values, mut formulas) = (Area::default(), Area::default());
         let (mut listed, mut text) = (0u64, 0u64);
@@ -326,15 +339,48 @@ fn measure(stream: &[u8], budget: &DecodeBudget) -> Result<u64, PluginError> {
             }
             budget.check_bytes(held.saturating_add(text))?;
         }
+        let list = listed * size_of::<Cell<Data>>() as u64;
         let grid = values.cells() * node + text;
+        let without_gaps = held.saturating_add(largest.max(list));
         held = held
             .saturating_add(grid)
             .saturating_add(formulas.cells() * formula);
         // The list the grid is filled from, or the copy the cells are read from.
-        largest = largest.max(grid.max(listed * size_of::<Cell<Data>>() as u64));
-        budget.check_bytes(held.saturating_add(largest))?;
+        largest = largest.max(grid.max(list));
+        if let Err(e) = budget.check_bytes(held.saturating_add(largest)) {
+            // Its cells fit, and the room calamine gives to the empty ones does not.
+            budget.check_bytes(without_gaps)?;
+            if values.cells() / 2 < listed {
+                return Err(e);
+            }
+            return Err(PluginError::InvalidInput(format!(
+                "{}: sheet {name:?} holds {listed} cells but its last used cell is {}, and an \
+                 .xls sheet is read with every empty cell before it: more than this worker \
+                 decodes in one step (PARSER_MAX_DECODED_MB); nothing was indexed. Delete the \
+                 stray cell, or save the file as .xlsx",
+                crate::NAME,
+                values.last_cell(),
+            )));
+        }
     }
     Ok(held.saturating_add(largest))
+}
+
+/// The name in a `BoundSheet` record, for a message: its length, then (from BIFF8 on) a
+/// flag telling characters of two bytes, then its text.
+fn sheet_name(record: &[u8], version: u16) -> String {
+    let text = |at| record.get(at..).unwrap_or_default();
+    let len = record.get(6).copied().unwrap_or(0).into();
+    if version < 0x0600 {
+        return text(7).iter().take(len).copied().map(char::from).collect();
+    }
+    if text(7).first().is_none_or(|flags| flags & 1 == 0) {
+        return text(8).iter().take(len).copied().map(char::from).collect();
+    }
+    let units = text(8).as_chunks::<2>().0.iter().take(len);
+    char::decode_utf16(units.map(|c| u16::from_le_bytes(*c)))
+        .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+        .collect()
 }
 
 fn overlap() -> PluginError {

@@ -61,9 +61,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use bytes::Bytes;
 use meili_ingest_plugin_json::limits::NODE_BYTES;
 use meili_ingest_plugin_json::{
-    DecodeBudget, DecodeLimits, FlattenConfig, decoded_size, documents_from_values, id_stem,
+    DecodeBudget, DecodeLimits, FlattenConfig, decoded_size, documents_within, id_stem,
 };
-use meili_ingest_plugin_sdk::MemoryLease;
 use meili_ingest_plugin_sdk::prelude::*;
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::{
@@ -492,7 +491,7 @@ fn render(batch: &RecordBatch) -> Result<Vec<u8>, PluginError> {
 /// exception, see [`WideDecimalsAsStrings`].
 ///
 /// The rows produced (after `max_rows`) and their decoded size are counted against
-/// `limits`; going over either fails with [`PluginError::InvalidInput`]. Before any
+/// `budget`; going over either fails with [`PluginError::InvalidInput`]. Before any
 /// page is decoded, the row groups' row counts and the page headers' value counts
 /// of repeated leaves ([`declared_levels`], one node each) are checked against them. Then each record
 /// batch is measured from its Arrow arrays ([`decoded_upper_bound`]) before it is
@@ -500,9 +499,9 @@ fn render(batch: &RecordBatch) -> Result<Vec<u8>, PluginError> {
 fn decode_payload(
     data: Vec<u8>,
     cfg: &Config,
-    limits: DecodeLimits,
+    batch_size: usize,
+    budget: &mut DecodeBudget,
     cancelled: &Arc<AtomicBool>,
-    memory: MemoryLease,
 ) -> Result<Vec<Value>, PluginError> {
     if data.len() < MAGIC.len() * 2 || !data.starts_with(MAGIC) || !data.ends_with(MAGIC) {
         return Err(PluginError::InvalidInput(format!(
@@ -511,9 +510,7 @@ fn decode_payload(
     }
 
     let data = Bytes::from(data);
-    let mut builder =
-        reader_builder(data.clone())?.with_batch_size(effective_batch_size(cfg, limits));
-    let mut budget = DecodeBudget::new(limits, NAME).with_memory(memory);
+    let mut builder = reader_builder(data.clone())?.with_batch_size(batch_size);
 
     let mask = match &cfg.columns {
         None => None,
@@ -681,20 +678,17 @@ impl Plugin for ParquetParserPlugin {
         let ctx = ctx.clone();
         // Decoding and flattening are CPU-bound: keep them off the async runtime.
         let docs = run_blocking(move || {
-            let rows = decode_payload(
-                data,
-                &cfg,
-                limits,
-                &ctx.cancellation_flag(),
-                ctx.memory().clone(),
-            )?;
+            let mut budget = DecodeBudget::new(limits, NAME).with_memory(ctx.memory().clone());
+            let cancelled = ctx.cancellation_flag();
+            let batch_size = effective_batch_size(&cfg, limits);
+            let rows = decode_payload(data, &cfg, batch_size, &mut budget, &cancelled)?;
             ctx.heartbeat(format!("{NAME}: {} rows decoded", rows.len()));
             let items = rows
                 .into_iter()
                 .enumerate()
                 .map(|(i, v)| (v, format!("{stem}_r{}", i + 1)))
                 .collect();
-            documents_from_values(&ctx, items, &flatten, &meta, NAME)
+            documents_within(&ctx, items, &flatten, &meta, NAME, &mut budget)
         })
         .await??;
         Ok(PluginOutput::Documents(docs))
@@ -1018,6 +1012,42 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn flattening_counts_against_the_same_limits_and_memory() {
+        // Each of the 100 fields gets a key that starts with its parent's name.
+        let fields: Vec<(Arc<Field>, ArrayRef)> = (0..100)
+            .map(|i| {
+                (
+                    Arc::new(Field::new(format!("f{i}"), DataType::Int64, false)),
+                    Arc::new(Int64Array::from(vec![1])) as ArrayRef,
+                )
+            })
+            .collect();
+        let parent = Arc::new(StructArray::from(fields)) as ArrayRef;
+        let batch = RecordBatch::try_from_iter([("p".repeat(20_000), parent)]).unwrap();
+        let mut data = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut data, batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let exec = async |limit, ctx: &ActivityContext| {
+            let input = PluginInput::Bytes(Blob::new(data.clone(), "x", None));
+            ParquetParserPlugin::with_limits(DecodeLimits {
+                max_decoded_bytes: limit,
+                ..DecodeLimits::default()
+            })
+            .execute(ctx, input, json!({}))
+            .await
+        };
+        let err = exec(1024 * 1024, &ActivityContext::noop())
+            .await
+            .expect_err("2 MB of keys");
+        assert_too_large(&err);
+        let pool = meili_ingest_plugin_sdk::MemoryPool::new(1 << 30);
+        let ctx = ActivityContext::noop().with_memory(pool.lease(Arc::default()));
+        exec(8 * 1024 * 1024, &ctx).await.unwrap();
+        assert!(pool.used() >= 4_000_000, "{} bytes", pool.used());
+    }
+
     /// Counts the bytes each thread holds, so a test can see how much one decode
     /// allocated on its way to an error.
     mod meter {
@@ -1092,7 +1122,9 @@ mod tests {
         let cfg = Config::parse(cfg).unwrap();
         let cancelled = Arc::new(AtomicBool::new(false));
         let (out, peak) = meter::peak_during(|| {
-            decode_payload(data, &cfg, limits, &cancelled, MemoryLease::unlimited())
+            let mut budget = DecodeBudget::new(limits, NAME);
+            let batch_size = effective_batch_size(&cfg, limits);
+            decode_payload(data, &cfg, batch_size, &mut budget, &cancelled)
         });
         (out.expect_err("over the limit"), peak)
     }

@@ -10,7 +10,7 @@
 use std::io::{BufRead, BufReader, Cursor, Read};
 
 use calamine::Data;
-use meili_ingest_plugin_sdk::{DecodeBudget, PluginError};
+use meili_ingest_plugin_sdk::{ActivityContext, DecodeBudget, PluginError};
 use quick_xml::Reader;
 use quick_xml::escape::{resolve_xml_entity, unescape};
 use quick_xml::events::{BytesRef, BytesStart, Event};
@@ -25,6 +25,7 @@ const MIMETYPE: &[u8] = b"application/vnd.oasis.opendocument.spreadsheet";
 /// Read every sheet of the workbook in `data`, in document order: its name and its
 /// cells. `new_sheet` gives the empty [`SheetCells`] a sheet is read into.
 pub(crate) fn read(
+    ctx: &ActivityContext,
     data: &[u8],
     budget: &mut DecodeBudget,
     new_sheet: impl Fn(&str) -> SheetCells,
@@ -48,7 +49,7 @@ pub(crate) fn read(
             Event::Start(e) if e.name() == QName("table:table") => {
                 if let Some(name) = attribute(&e, "table:name")? {
                     let mut cells = new_sheet(&name);
-                    read_table(&mut reader, budget, &mut cells)?;
+                    read_table(ctx, &mut reader, budget, &mut cells)?;
                     sheets.push((name, cells));
                 }
             }
@@ -98,6 +99,7 @@ fn count(e: &BytesStart<'_>, key: &str) -> Result<u64, PluginError> {
 
 /// Read the rows up to the end of the current `table:table`.
 fn read_table<R: BufRead>(
+    ctx: &ActivityContext,
     reader: &mut Reader<R>,
     budget: &mut DecodeBudget,
     cells: &mut SheetCells,
@@ -108,6 +110,7 @@ fn read_table<R: BufRead>(
         buf.clear();
         match reader.read_event_into(&mut buf).map_err(unreadable)? {
             Event::Start(e) if e.name() == QName("table:table-row") => {
+                ctx.check_cancelled()?;
                 let repeats = count(&e, "table:number-rows-repeated")?;
                 // Rows past the last one the format allows are dropped, as calamine does.
                 let end = u64::from(row).saturating_add(repeats).min(MAX_ROWS.into()) as u32;
@@ -281,7 +284,10 @@ mod tests {
 
     fn read_all(data: &[u8]) -> Vec<(String, SheetCells)> {
         let mut budget = DecodeBudget::new(DecodeLimits::default(), "x");
-        read(data, &mut budget, |_| SheetCells::keeping(None)).unwrap()
+        read(&ActivityContext::noop(), data, &mut budget, |_| {
+            SheetCells::keeping(None, true)
+        })
+        .unwrap()
     }
 
     #[test]
@@ -350,7 +356,10 @@ mod tests {
             <table:table-cell office:value-type="string"><text:p><text:s text:c="9999999999999"/></text:p></table:table-cell>
             </table:table-row></table:table>"#);
         let mut budget = DecodeBudget::new(DecodeLimits::default(), "x");
-        let err = read(&data, &mut budget, |_| SheetCells::keeping(None)).unwrap_err();
+        let err = read(&ActivityContext::noop(), &data, &mut budget, |_| {
+            SheetCells::keeping(None, true)
+        })
+        .unwrap_err();
         assert!(
             matches!(&err, PluginError::InvalidInput(m) if m.contains("PARSER_MAX_DECODED_MB")),
             "{err}"

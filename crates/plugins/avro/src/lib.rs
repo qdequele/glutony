@@ -57,9 +57,8 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::{DateTime, NaiveTime};
 use meili_ingest_plugin_json::limits::NODE_BYTES;
 use meili_ingest_plugin_json::{
-    DecodeBudget, DecodeLimits, FlattenConfig, documents_from_values, id_stem,
+    DecodeBudget, DecodeLimits, FlattenConfig, documents_within, id_stem,
 };
-use meili_ingest_plugin_sdk::MemoryLease;
 use meili_ingest_plugin_sdk::prelude::*;
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -658,14 +657,13 @@ fn header_codec(mut header: &[u8]) -> Option<Codec> {
 }
 
 /// Read every record of an OCF payload, honouring `max_records`. Each record is
-/// measured from its encoded bytes ([`Measure`]) and counted against `limits`
+/// measured from its encoded bytes ([`Measure`]) and counted against `budget`
 /// before it is decoded, so a record that cannot fit is refused without being
 /// materialised.
 fn decode_payload(
     data: &[u8],
     max_records: Option<usize>,
-    limits: DecodeLimits,
-    memory: MemoryLease,
+    budget: &mut DecodeBudget,
     cancelled: &Arc<AtomicBool>,
 ) -> Result<Vec<Value>, PluginError> {
     // apache-avro reads and validates the header (magic, schema, codec, marker),
@@ -688,7 +686,6 @@ fn decode_payload(
         PluginError::InvalidInput(format!("{NAME}: invalid Avro writer schema: {e}"))
     })?;
 
-    let mut budget = DecodeBudget::new(limits, NAME).with_memory(memory);
     let mut out = Vec::new();
     let bad_block = |why: &dyn std::fmt::Display| {
         PluginError::InvalidInput(format!("{NAME}: invalid Avro block: {why}"))
@@ -731,7 +728,7 @@ fn decode_payload(
             let mut walked = records;
             let mut measure = Measure {
                 names,
-                budget: &budget,
+                budget,
                 cancelled,
                 record,
                 nodes: 0,
@@ -852,20 +849,16 @@ impl Plugin for AvroParserPlugin {
         let ctx = ctx.clone();
         // Decoding and flattening are CPU-bound: keep them off the async runtime.
         let docs = run_blocking(move || {
-            let roots = decode_payload(
-                &data,
-                max_records,
-                limits,
-                ctx.memory().clone(),
-                &ctx.cancellation_flag(),
-            )?;
+            let mut budget = DecodeBudget::new(limits, NAME).with_memory(ctx.memory().clone());
+            let cancelled = ctx.cancellation_flag();
+            let roots = decode_payload(&data, max_records, &mut budget, &cancelled)?;
             drop(data);
             let items = roots
                 .into_iter()
                 .enumerate()
                 .map(|(i, v)| (v, format!("{stem}_r{}", i + 1)))
                 .collect();
-            documents_from_values(&ctx, items, &flatten, &meta, NAME)
+            documents_within(&ctx, items, &flatten, &meta, NAME, &mut budget)
         })
         .await??;
         Ok(PluginOutput::Documents(docs))
@@ -1422,8 +1415,7 @@ mod tests {
             decode_payload(
                 &data,
                 None,
-                DecodeLimits::default(),
-                MemoryLease::unlimited(),
+                &mut DecodeBudget::new(DecodeLimits::default(), NAME),
                 &cancelled,
             )
         })
@@ -1533,7 +1525,12 @@ mod tests {
         };
         let cancelled = Arc::new(AtomicBool::new(false));
         let (out, peak) = meter::peak_during(|| {
-            decode_payload(&data, None, limits, MemoryLease::unlimited(), &cancelled)
+            decode_payload(
+                &data,
+                None,
+                &mut DecodeBudget::new(limits, NAME),
+                &cancelled,
+            )
         });
         let err = out.expect_err("over the limit");
         assert!(
@@ -1733,8 +1730,7 @@ mod tests {
             let got = decode_payload(
                 &data,
                 None,
-                DecodeLimits::default(),
-                MemoryLease::unlimited(),
+                &mut DecodeBudget::new(DecodeLimits::default(), NAME),
                 &cancelled,
             )
             .unwrap();
@@ -1743,8 +1739,7 @@ mod tests {
             let two = decode_payload(
                 &data,
                 Some(2),
-                DecodeLimits::default(),
-                MemoryLease::unlimited(),
+                &mut DecodeBudget::new(DecodeLimits::default(), NAME),
                 &cancelled,
             )
             .unwrap();
@@ -1757,13 +1752,45 @@ mod tests {
             let err = decode_payload(
                 &bad,
                 None,
-                DecodeLimits::default(),
-                MemoryLease::unlimited(),
+                &mut DecodeBudget::new(DecodeLimits::default(), NAME),
                 &cancelled,
             )
             .unwrap_err();
             assert!(matches!(err, PluginError::InvalidInput(_)), "{err}");
         }
+    }
+
+    #[tokio::test]
+    async fn flattening_counts_against_the_same_limits_and_memory() {
+        // Each of the 100 fields gets a key that starts with its parent's name.
+        let fields: Vec<Value> = (0..100)
+            .map(|i| json!({"name": format!("f{i}"), "type": "null"}))
+            .collect();
+        let schema = json!({"type": "record", "name": "R", "fields": [{
+            "name": "p".repeat(20_000),
+            "type": {"type": "record", "name": "P", "fields": fields},
+        }]});
+        let data = raw_ocf(&schema.to_string(), 1, &[]);
+        let exec = async |limit, ctx: &ActivityContext| {
+            let input = PluginInput::Bytes(Blob::new(data.clone(), "x", None));
+            AvroParserPlugin::with_limits(DecodeLimits {
+                max_decoded_bytes: limit,
+                ..DecodeLimits::default()
+            })
+            .execute(ctx, input, json!({}))
+            .await
+        };
+        let err = exec(1024 * 1024, &ActivityContext::noop())
+            .await
+            .expect_err("2 MB of keys");
+        assert!(
+            matches!(&err, PluginError::InvalidInput(m) if m.contains("PARSER_MAX_DECODED_MB")),
+            "{err}"
+        );
+        let pool = meili_ingest_plugin_sdk::MemoryPool::new(1 << 30);
+        let ctx = ActivityContext::noop().with_memory(pool.lease(Arc::default()));
+        exec(8 * 1024 * 1024, &ctx).await.unwrap();
+        assert!(pool.used() >= 4_000_000, "{} bytes", pool.used());
     }
 
     #[tokio::test]

@@ -33,6 +33,8 @@ pub(crate) struct SheetCells {
     bounds: Option<Bounds>,
     /// Rows kept, counted from the first row holding a cell. All when `None`.
     keep_rows: Option<usize>,
+    /// Whether each row becomes a document.
+    documents: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -43,10 +45,12 @@ struct Bounds {
 }
 
 impl SheetCells {
-    /// An empty sheet that keeps the first `keep_rows` rows (all when `None`).
-    pub fn keeping(keep_rows: Option<usize>) -> Self {
+    /// An empty sheet that keeps the first `keep_rows` rows (all when `None`), to make a
+    /// document of each when `documents` is set.
+    pub fn keeping(keep_rows: Option<usize>, documents: bool) -> Self {
         Self {
             keep_rows,
+            documents,
             ..Self::default()
         }
     }
@@ -86,7 +90,8 @@ impl SheetCells {
         Ok(())
     }
 
-    /// Fill each of `rows` with the values of `runs`.
+    /// Fill each of `rows` with the values of `runs`. Repeats cost nothing in the file, so
+    /// they are refused as a whole when the documents they make would not fit.
     pub fn insert_rows<D: Borrow<Data>>(
         &mut self,
         budget: &mut DecodeBudget,
@@ -96,6 +101,9 @@ impl SheetCells {
         let (Some((first, _)), Some((last, _))) = (runs.first(), runs.last()) else {
             return Ok(());
         };
+        if self.documents {
+            budget.check_bytes(self.documents_size(&rows, runs))?;
+        }
         for row in rows {
             if !self.reach(row, first.start..last.end) {
                 // The rows after it are further down still.
@@ -112,6 +120,27 @@ impl SheetCells {
             }
         }
         Ok(())
+    }
+
+    /// What the documents of `rows` take, in the budget's measure: half their memory. 0
+    /// when nothing is repeated, for the budget then counts each cell of the file.
+    fn documents_size<D: Borrow<Data>>(&self, rows: &Range<u32>, runs: &[(Range<u32>, D)]) -> u64 {
+        if rows.len() < 2 && runs.iter().all(|(cols, _)| cols.len() < 2) {
+            return 0;
+        }
+        let first_row = self.bounds.map_or(rows.start, |b| b.first_row);
+        let keep = self.keep_rows.unwrap_or(usize::MAX);
+        let kept = keep.saturating_sub(rows.start.saturating_sub(first_row) as usize);
+        let kept = kept.min(rows.len()) as u64;
+        let (mut fields, mut texts) = (0, 0);
+        for (cols, value) in runs {
+            let len = text_len(value.borrow());
+            fields += cols.len() as u64;
+            // The field's name, its value, and its copy in the content.
+            texts += cols.len() as u64 * (block(1) + block(len) + len + 1);
+        }
+        let document = document_memory(fields) + 8 * block(1) + texts;
+        kept.saturating_mul(document) / 2
     }
 
     /// Record that `row` holds cells in `cols`, and tell whether the row is kept.
@@ -155,6 +184,22 @@ impl SheetCells {
     }
 }
 
+/// Memory a text of `len` bytes takes: the allocator hands out blocks of 16 bytes, two at
+/// least, and keeps 8 for itself.
+pub(crate) fn block(len: u64) -> u64 {
+    match len {
+        0 => 0,
+        _ => (len + 8).next_multiple_of(16).max(32),
+    }
+}
+
+/// Memory a document with `fields` fields takes besides its texts. The map of its fields
+/// is made of nodes with room for 11, all allocated at once, of which half may be used.
+pub(crate) fn document_memory(fields: u64) -> u64 {
+    const NODE: u64 = 11 * (size_of::<String>() + size_of::<serde_json::Value>()) as u64 + 32;
+    DOCUMENT_BYTES + NODE.max(fields * NODE.div_ceil(6))
+}
+
 /// Bytes of heap text a value takes once it is JSON.
 fn ref_text_len(value: &DataRef<'_>) -> u64 {
     match value {
@@ -166,7 +211,7 @@ fn ref_text_len(value: &DataRef<'_>) -> u64 {
 }
 
 /// [`ref_text_len`] of an owned value.
-fn text_len(value: &Data) -> u64 {
+pub(crate) fn text_len(value: &Data) -> u64 {
     match value {
         Data::String(s) | Data::DateTimeIso(s) | Data::DurationIso(s) => s.len() as u64,
         Data::DateTime(dt) => date_text_len(dt),
