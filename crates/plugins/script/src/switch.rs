@@ -33,7 +33,7 @@ const LAST: usize = u16::MAX as usize;
 /// its call come on top of the two operations a `switch` takes at least.
 const OPERATIONS: u64 = 3;
 
-/// Takes the place of a value that goes to the default case.
+/// What rhai does not hash: a value with it goes to the default case.
 #[derive(Debug, Clone)]
 struct Unmatched;
 
@@ -42,7 +42,7 @@ struct Unmatched;
 pub(crate) fn compile_marked(
     engine: &mut Engine,
     script: &str,
-    at: Vec<Position>,
+    at: HashSet<Position>,
 ) -> Option<Result<AST, ParseError>> {
     let (marked, at) = if let Some(marked) = mark(script, &at) {
         (marked, at)
@@ -52,7 +52,6 @@ pub(crate) fn compile_marked(
         (mark(&script, &at)?, at)
     };
     let marks: HashSet<_> = at.iter().filter_map(|at| after(*at, MARK_AT)).collect();
-    let at: HashSet<_> = at.into_iter().collect();
 
     // How deep its expressions go is checked already, and the marks add to it.
     let (depth, in_functions) = (engine.max_expr_depth(), engine.max_function_expr_depth());
@@ -71,15 +70,16 @@ pub(crate) fn compile_marked(
     engine.set_max_expr_depths(depth, in_functions);
     engine.set_max_operations(engine.max_operations().saturating_mul(OPERATIONS));
 
-    // What an error calls it.
-    engine.register_type_with_name::<Unmatched>("Fn");
     engine.register_fn("^", |mark: char, value: Dynamic| {
         if mark != MARK {
             let what = format!("^ (char, {})", value.type_name());
             return Err(EvalAltResult::ErrorFunctionNotFound(what, Position::NONE).into());
         }
         Ok::<_, Box<EvalAltResult>>(if reads_variables(&value) {
-            Dynamic::from(Unmatched)
+            // An error calls it a function.
+            let mut unmatched = FnPtr::new("switch_value")?;
+            unmatched.add_curry(Dynamic::from(Unmatched));
+            unmatched.into()
         } else {
             value
         })
@@ -95,7 +95,7 @@ fn after(at: Position, chars: u16) -> Option<Position> {
 }
 
 /// `script` with the [`KEYWORD`] at each of `at` replaced by [`MARKED`].
-fn mark(script: &str, at: &[Position]) -> Option<String> {
+fn mark(script: &str, at: &HashSet<Position>) -> Option<String> {
     let mut lines: Vec<_> = script.split('\n').map(String::from).collect();
     for at in at {
         let (line, position) = (at.line()?, at.position()?);
