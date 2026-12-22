@@ -51,8 +51,8 @@
 //!
 //! Steps of a minute or two that overlap look the same as memory held for good, and could
 //! keep a step out for hours. So one that has waited for ten minutes gets a long turn, of up
-//! to four, for which nothing is taken to last. If something does, that was in vain, and
-//! nobody gets another long turn for five times as long.
+//! to four, for which only memory held for longer than that is taken to be held for good.
+//! After one in vain, nobody gets another long turn for five times as long.
 //!
 //! The numbers are estimates, not allocator truth.
 
@@ -275,9 +275,15 @@ impl Shared {
         }
     }
 
-    /// Whether `turn` would find room once the steps that do not last are over.
-    fn has_hope(&self, state: &State, turn: &Turn, now: Instant) -> bool {
-        let lasts = |h: &&Held| h.key != turn.key && now >= h.since + self.turn;
+    /// How long a turn may last, and how old a lease is taken to last in one.
+    fn length(&self, long: bool) -> Duration {
+        if long { self.turn * LONG } else { self.turn }
+    }
+
+    /// Whether `turn` would find room, in a `long` turn or not, once the steps that do not
+    /// last are over.
+    fn has_hope(&self, state: &State, turn: &Turn, long: bool, now: Instant) -> bool {
+        let lasts = |h: &&Held| h.key != turn.key && now >= h.since + self.length(long);
         let lasting = self.sum(state.held.iter().filter(lasts));
         self.has_room(turn.need, lasting)
     }
@@ -297,8 +303,8 @@ impl Shared {
             };
             let first = &state.line[place];
             let lasted = now.saturating_duration_since(since);
-            let over = lasted >= if long { self.turn * LONG } else { self.turn };
-            if !over && first.is_near(now) && (long || self.has_hope(state, first, now)) {
+            let over = lasted >= self.length(long);
+            if !over && first.is_near(now) && self.has_hope(state, first, long, now) {
                 return;
             }
             state.turn = None;
@@ -323,7 +329,7 @@ impl Shared {
             rested && refused.is_some_and(|r| r.first + self.turn * PATIENCE <= now)
         };
         let mut line = state.line.iter();
-        let next = line.find(|t| t.is_near(now) && (long(t) || self.has_hope(state, t, now)));
+        let next = line.find(|t| t.is_near(now) && self.has_hope(state, t, long(t), now));
         state.turn = next.map(|t| Current {
             key: t.key,
             since: now,
@@ -347,7 +353,7 @@ impl Shared {
         }
         // Those that run since before are waited for, unless they last.
         let stays = |h: &&Held| {
-            let ends = h.since < began && (current.long || now < h.since + self.turn);
+            let ends = h.since < began && now < h.since + self.length(current.long);
             !(ends || own(h) || h.key == current.key)
         };
         let others = self.sum(state.held.iter().filter(stays));
@@ -597,7 +603,7 @@ impl Lease {
         let class = shared.class(self.need.load(Ordering::Relaxed));
         let mut ahead = state.line.iter().take_while(|t| t.key != self.key);
         !ahead.any(|t| {
-            shared.class(t.need) == class && t.is_near(now) && shared.has_hope(state, t, now)
+            shared.class(t.need) == class && t.is_near(now) && shared.has_hope(state, t, false, now)
         })
     }
 
@@ -1239,23 +1245,32 @@ mod tests {
 
     #[test]
     fn long_turns_in_vain_are_late_and_far_apart() {
-        let pool = production(TURN);
-        let holder = pool.lease(flag());
-        holder.grow_blocking(330 * MIB).unwrap();
-        let stuck = pool.lease_waiting(flag(), Duration::ZERO);
-        stuck.grow_blocking(727 * MIB).unwrap_err();
-        let mut state = pool.shared.state();
-        let began = Instant::now();
-        // The seconds of two hours it has a turn.
-        let turns: Vec<_> = (31..7_200)
-            .filter(|s| {
+        // The seconds of two hours a step has a turn next to one that never ends, or to
+        // steps that `follow` each other every so many seconds.
+        let turns = |follow: Option<u64>| -> Vec<u64> {
+            let pool = production(TURN);
+            let holder = pool.lease(flag());
+            holder.grow_blocking(330 * MIB).unwrap();
+            let stuck = pool.lease_waiting(flag(), Duration::ZERO);
+            stuck.grow_blocking(727 * MIB).unwrap_err();
+            let mut state = pool.shared.state();
+            let began = Instant::now();
+            let turns = (31..7_200).filter(|s| {
                 let now = began + Duration::from_secs(*s);
                 state.refused.values_mut().for_each(|r| r.last = now);
+                if follow.is_some_and(|every| s % every == 0) {
+                    state.held.iter_mut().for_each(|h| h.since = now);
+                }
                 pool.shared.pass_turns(&mut state, now);
-                state.turn.is_some()
-            })
-            .collect();
-        assert!((600..610).contains(&turns[0]), "{}", turns[0]);
+                state.turn.is_some_and(|t| t.long)
+            });
+            turns.collect()
+        };
+        // Waiting for one that lasts longer than the longest turn would help nobody.
+        assert_eq!(turns(None), [0; 0]);
+        let turns = turns(Some(100));
+        // Once the rest after a short one is over.
+        assert!((600..760).contains(&turns[0]), "{}", turns[0]);
         for since in &turns {
             let within = turns.iter().filter(|s| (*since..since + 1_440).contains(s));
             assert!(within.count() <= 241);
