@@ -22,7 +22,9 @@
 use std::fmt;
 
 use meili_ingest_plugin_sdk::DecodeLimits;
-use meili_ingest_plugin_sdk::limits::{DecodeBudget, NODE_BYTES, decoded_size, document_size};
+use meili_ingest_plugin_sdk::limits::{
+    DecodeBudget, NODE_BYTES, map_memory, text_memory, value_memory,
+};
 use meili_ingest_plugin_sdk::prelude::*;
 use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use serde::Deserialize;
@@ -57,24 +59,6 @@ const OPTIONS: Options = Options::ENABLE_TABLES
 
 /// Memory one node of the parser's tree takes ([`parser_nodes`]).
 const PARSER_NODE_BYTES: u64 = 48;
-
-/// What `bytes` of working memory count for in a [`DecodeBudget`]: half, because the
-/// budget draws everything twice from the worker's memory. What is decoded can take twice
-/// its size once allocated; this is what the allocator hands out already.
-fn working(bytes: u64) -> u64 {
-    bytes.div_ceil(2)
-}
-
-/// What a copy of `doc` counts for: its decoded size, or its memory when that is more.
-fn copy_size(doc: &Document) -> u64 {
-    let fields = doc.fields.iter();
-    let decoded: u64 = fields
-        .map(|(key, value)| {
-            std::mem::size_of::<String>() as u64 + key.len() as u64 + decoded_size(value)
-        })
-        .sum();
-    decoded.max(working(document_size(doc)))
-}
 
 /// The Markdown extractor plugin. Stateless; construct with [`MarkdownExtractorPlugin::new`].
 #[derive(Debug, Clone, Default)]
@@ -182,8 +166,9 @@ impl Measure<'_> {
     }
 
     fn charge<E: serde::de::Error>(&mut self, text: usize) -> Result<(), E> {
-        let node = std::mem::size_of::<serde_yaml::Value>() as u64 + NODE_BYTES;
-        self.budget.add_bytes(node + 2 * text as u64).map_err(|e| {
+        // Twice: map nodes are half empty, and small texts take a whole block.
+        let node = 2 * (std::mem::size_of::<serde_yaml::Value>() as u64 + NODE_BYTES);
+        self.budget.hold(node + 4 * text as u64).map_err(|e| {
             *self.refused = Some(e);
             E::custom("front matter too large")
         })
@@ -262,8 +247,9 @@ fn parse_front_matter(
     budget: &mut DecodeBudget,
 ) -> Result<Option<serde_json::Map<String, serde_json::Value>>, PluginError> {
     let mut refused = None;
+    let before = budget.held();
     let measure = Measure {
-        budget,
+        budget: &mut *budget,
         refused: &mut refused,
     };
     let measured = measure.deserialize(serde_yaml::Deserializer::from_str(yaml));
@@ -274,7 +260,16 @@ fn parse_front_matter(
         tracing::warn!(plugin = NAME, error = %e, "ignoring invalid YAML front matter");
         return Ok(None);
     }
-    Ok(front_matter_object(yaml))
+    let object = front_matter_object(yaml);
+    budget.release(budget.held() - before);
+    if let Some(map) = &object {
+        let values = map.iter();
+        let texts: u64 = values
+            .map(|(key, value)| text_memory(key.len()) + value_memory(value))
+            .sum();
+        budget.hold(map_memory(map.len()) + texts)?;
+    }
+    Ok(object)
 }
 
 /// The JSON object a front matter block holds, if it is one.
@@ -422,52 +417,586 @@ fn check_nesting(ctx: &ActivityContext, body: &str) -> Result<(), PluginError> {
     ctx.check_cancelled()
 }
 
+/// Tags that open an HTML block wherever they start a line. The parser knows more; a tag
+/// missing here only makes [`Blocks`] less sure of what follows it.
+const BLOCK_TAGS: [&str; 24] = [
+    "blockquote",
+    "center",
+    "details",
+    "div",
+    "dl",
+    "figure",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "hr",
+    "li",
+    "ol",
+    "p",
+    "section",
+    "summary",
+    "table",
+    "tbody",
+    "td",
+    "th",
+    "tr",
+    "ul",
+];
+
+/// The start of an HTML block the parser ends at a text of its own, and that text.
+const RAW_HTML: [(&str, &str); 7] = [
+    ("pre", "</pre>"),
+    ("style", "</style>"),
+    ("script", "</script>"),
+    ("textarea", "</textarea>"),
+    ("!--", "-->"),
+    ("?", "?>"),
+    ("![CDATA[", "]]>"),
+];
+
+/// Kinds of HTML blocks: [`RAW_HTML`], `<!DOCTYPE`, and those a blank line ends.
+const HTML_KINDS: usize = RAW_HTML.len() + 2;
+const HTML_DECLARATION: usize = RAW_HTML.len();
+const HTML_UNTIL_BLANK: usize = RAW_HTML.len() + 1;
+
+/// The start of a line, up to its first character that is neither a blank nor a marker.
+struct Line<'a> {
+    /// Columns of blanks it starts with.
+    blanks: usize,
+    /// What follows them, without the line break.
+    rest: &'a str,
+    /// Column of what follows the markers, and that text.
+    column: usize,
+    content: &'a str,
+    has_marker: bool,
+    has_quote: bool,
+    has_tab: bool,
+    /// Quotes, when there is no other marker.
+    quotes: usize,
+    /// The marker of its first list item, and the blanks before it.
+    item: Option<(u8, usize)>,
+}
+
+impl<'a> Line<'a> {
+    fn new(line: &'a str) -> Self {
+        let line = line.trim_end_matches(['\n', '\r']);
+        let bytes = line.as_bytes();
+        let mut new = Line {
+            blanks: 0,
+            rest: "",
+            column: 0,
+            content: "",
+            has_marker: false,
+            has_quote: false,
+            has_tab: false,
+            quotes: 0,
+            item: None,
+        };
+        let mut only_quotes = true;
+        let mut start = None;
+        let mut i = 0;
+        while let Some(&b) = bytes.get(i) {
+            let digits = bytes[i..].iter().take_while(|b| b.is_ascii_digit()).count();
+            let after = matches!(bytes.get(i + digits + 1), None | Some(b' ' | b'\t'));
+            let width = match (b, bytes.get(i + digits)) {
+                (b' ', _) => 1,
+                (b'\t', _) => {
+                    new.has_tab = true;
+                    new.column += 3 - new.column % 4;
+                    1
+                }
+                (b'>' | b':', _) => 1,
+                (b'-' | b'+' | b'*', _) if after => 1,
+                (_, Some(b'.' | b')')) if digits > 0 && after => digits + 1,
+                _ => break,
+            };
+            if !matches!(b, b' ' | b'\t') {
+                if start.is_none() && !matches!(b, b'>' | b':') {
+                    new.item = Some((bytes[i + digits], new.column));
+                }
+                start.get_or_insert((new.column, i));
+                new.has_marker = true;
+                new.has_quote |= b == b'>';
+                only_quotes &= b == b'>';
+                new.quotes += 1;
+            }
+            new.column += width;
+            i += width;
+        }
+        let (blanks, at) = start.unwrap_or((new.column, i));
+        new.blanks = blanks;
+        new.rest = &line[at..];
+        new.content = &line[i..];
+        if !only_quotes || blanks >= 4 {
+            new.quotes = 0;
+        }
+        // Further to the right it may be text, and what follows it code.
+        if blanks >= 4 || new.column > blanks + 5 {
+            new.item = None;
+        }
+        new
+    }
+
+    fn is_blank(&self) -> bool {
+        self.rest
+            .trim_matches([' ', '\t', '\x0b', '\x0c'])
+            .is_empty()
+    }
+}
+
+/// A block that may be open, whose lines the parser does not look into.
+#[derive(Clone, Copy, PartialEq)]
+struct Verbatim {
+    /// Fewest and most columns the lists around it may ask of every line.
+    least: usize,
+    most: usize,
+    /// It is in a quote, which ends at the first line without a `>`.
+    quoted: bool,
+}
+
+impl Verbatim {
+    /// One that `line` may open.
+    fn opened_by(line: &Line<'_>) -> Self {
+        Self {
+            least: line.column.saturating_sub(3),
+            most: line.column,
+            quoted: line.has_quote,
+        }
+    }
+
+    /// Whether `line` may end what is around the block, and the block with it.
+    fn may_end_before(&self, line: &Line<'_>) -> bool {
+        if self.quoted {
+            !line.has_quote
+        } else {
+            !line.rest.is_empty() && line.blanks < self.most
+        }
+    }
+
+    fn ends_before(&self, line: &Line<'_>) -> bool {
+        if self.quoted {
+            !line.has_quote
+        } else {
+            !line.rest.is_empty() && line.blanks < self.least
+        }
+    }
+}
+
+/// A run of three or more backticks or tildes: which, and how many.
+type FenceMark = (u8, usize);
+
+/// The fence `text` starts with, and what follows it.
+fn fence_mark(text: &str) -> Option<(FenceMark, &str)> {
+    let mark = *text.as_bytes().first()?;
+    let len = text.bytes().take_while(|&b| b == mark).count();
+    (matches!(mark, b'`' | b'~') && len >= 3).then(|| ((mark, len), &text[len..]))
+}
+
+/// The kind of HTML block that starts with `text`, and whether that is certain.
+fn html_kind(text: &str) -> Option<(usize, bool)> {
+    let tag = text.strip_prefix('<')?;
+    let starts_with = |name: &str| {
+        let (start, after) = tag.as_bytes().split_at_checked(name.len())?;
+        let same = start.eq_ignore_ascii_case(name.as_bytes());
+        same.then(|| after.first().copied())
+    };
+    for (kind, (name, _)) in RAW_HTML.iter().enumerate() {
+        let open = match starts_with(name) {
+            Some(None | Some(b' ' | b'\t' | b'\x0b' | b'\x0c' | b'>')) => true,
+            Some(_) => !name.as_bytes()[0].is_ascii_alphabetic(),
+            None => false,
+        };
+        if open {
+            return Some((kind, true));
+        }
+    }
+    let mut bytes = tag.bytes();
+    match bytes.next()? {
+        b'!' if bytes.next()?.is_ascii_alphabetic() => Some((HTML_DECLARATION, true)),
+        b'/' => Some((HTML_UNTIL_BLANK, false)),
+        b if b.is_ascii_alphabetic() => {
+            let known = BLOCK_TAGS
+                .iter()
+                .any(|name| matches!(starts_with(name), Some(None | Some(b' ' | b'\t' | b'>'))));
+            Some((HTML_UNTIL_BLANK, known))
+        }
+        _ => None,
+    }
+}
+
+/// What the parser may be in after the lines read so far. Several can be possible: which
+/// one it is can depend on the lists around it, which are not followed.
+struct Blocks {
+    /// Anything the parser looks into for markup.
+    text: bool,
+    fence: Option<(FenceMark, Verbatim)>,
+    html: [Option<Verbatim>; HTML_KINDS],
+    /// Too many possibilities to follow: every line counts as text from here on.
+    lost: bool,
+}
+
+impl Blocks {
+    fn new(text: bool) -> Self {
+        Self {
+            text,
+            fence: None,
+            html: [None; HTML_KINDS],
+            lost: false,
+        }
+    }
+
+    fn add_fence(&mut self, mark: FenceMark, new: Verbatim) {
+        match &mut self.fence {
+            Some((known, open)) if *known == mark && open.quoted == new.quoted => {
+                open.least = open.least.min(new.least);
+                open.most = open.most.max(new.most);
+            }
+            Some(_) => self.lost = true,
+            None => self.fence = Some((mark, new)),
+        }
+    }
+
+    fn add_html(&mut self, kind: usize, new: Verbatim) {
+        match &mut self.html[kind] {
+            Some(open) if open.quoted == new.quoted => {
+                open.least = open.least.min(new.least);
+                open.most = open.most.max(new.most);
+            }
+            Some(_) => self.lost = true,
+            open => *open = Some(new),
+        }
+    }
+
+    /// Whether `line` ends an HTML block of `kind`, itself included.
+    fn ends_html(kind: usize, line: &Line<'_>) -> bool {
+        match kind {
+            HTML_UNTIL_BLANK => line.is_blank(),
+            HTML_DECLARATION => line.rest.contains('>'),
+            _ => line.rest.contains(RAW_HTML[kind].1),
+        }
+    }
+
+    /// Read `line`. `Some` when the parser cannot look for markup in it: the nodes it
+    /// makes at most.
+    fn read(&mut self, line: &Line<'_>, has_cr: bool) -> Option<u64> {
+        if self.lost {
+            return None;
+        }
+        let mut next = Blocks::new(false);
+        let mut as_text = self.text;
+        let mut stripped = false;
+        if let Some((mark, open)) = self.fence {
+            as_text |= open.may_end_before(line);
+            if !open.ends_before(line) {
+                stripped |= open.most > 0;
+                let closes = matches!(fence_mark(line.rest), Some(((b, len), after))
+                    if b == mark.0 && len >= mark.1 && after.bytes().all(|b| b == b' '));
+                let may_close = open.quoted || (!line.has_marker && line.blanks < open.most + 4);
+                let must_close = !open.quoted && line.blanks < open.least + 4;
+                next.text |= closes && may_close;
+                if !(closes && may_close && must_close) {
+                    next.add_fence(mark, open);
+                }
+            }
+        }
+        for (kind, open) in self.html.iter().enumerate() {
+            let Some(open) = open else { continue };
+            as_text |= open.may_end_before(line);
+            if !open.ends_before(line) {
+                stripped |= open.most > 0;
+                if Self::ends_html(kind, line) {
+                    next.text = true;
+                } else {
+                    next.add_html(kind, *open);
+                }
+            }
+        }
+        let mut opens = false;
+        if as_text {
+            opens = Self::read_text(line, &mut next);
+        }
+        let only_fence = self.html.iter().all(Option::is_none);
+        *self = next;
+        let own_line = 1 + u64::from(has_cr) + 2 * u64::from(line.has_tab && stripped);
+        if !as_text {
+            // Lines the parser takes nothing off join into one text.
+            let joins = only_fence && !stripped && !has_cr;
+            Some(if joins { 0 } else { own_line })
+        } else {
+            // The block, its first line, the blanks before it, and what a fence says of its
+            // language.
+            let blanks = 2 * u64::from(line.blanks > 0);
+            let language = u64::from(!line.rest.starts_with('<'));
+            opens.then_some(own_line + 1 + blanks + language)
+        }
+    }
+
+    /// Add to `next` what `line` leads to when it is read as text. True when it surely
+    /// starts a block the parser does not look into.
+    fn read_text(line: &Line<'_>, next: &mut Blocks) -> bool {
+        // Further to the right, it may as well continue a paragraph or be code.
+        let certain = !line.has_marker && line.blanks < 4;
+        let new = Verbatim::opened_by(line);
+        if let Some((mark, after)) = fence_mark(line.content)
+            && !(mark.0 == b'`' && after.contains('`'))
+        {
+            next.add_fence(mark, new);
+            next.text |= !certain;
+            return certain;
+        }
+        if let Some((kind, known)) = html_kind(line.content) {
+            let certain = certain && known;
+            if kind != HTML_UNTIL_BLANK && Self::ends_html(kind, line) {
+                next.text = true;
+            } else {
+                next.add_html(kind, new);
+            }
+            next.text |= !certain;
+            return certain;
+        }
+        next.text = true;
+        false
+    }
+}
+
 /// Most nodes the parser's tree can have for `body`. The parser builds all of it before
 /// it gives its first event, so this has to be known without it.
 ///
-/// Counts only what makes nodes: line breaks, inline markup and the markers that open
-/// quotes and lists. Other punctuation is text to the parser, and code, JSON and prose
-/// are full of it.
-fn parser_nodes(body: &str) -> u64 {
-    let bytes = body.as_bytes();
+/// Counts only what makes nodes: lines, inline markup and the markers that open quotes
+/// and lists. Other punctuation is text to the parser, and code, JSON and prose are full
+/// of it. Inside a fence or an HTML block markup is text too ([`Blocks`]).
+///
+/// Also returns how many lines are link definitions, which make no node: the parser keeps
+/// them in a table ([`definitions_memory`]).
+fn parser_nodes(body: &str) -> (u64, u64) {
+    let mut blocks = Blocks::new(true);
     let mut nodes = 1;
-    // Nothing on this line yet but blanks and markers.
+    let mut definitions = 0;
+    // No paragraph is open that the line would be part of.
+    let mut starts_block = true;
+    // Of the line before: the nodes it makes, those more it would make as a table row, and
+    // its quotes and list item.
+    let mut previous = 0;
+    let mut previous_row = 0;
+    let mut quotes = 0;
+    let mut item = None;
+    let mut in_table = false;
+    for text in body.split_inclusive('\n') {
+        let line = Line::new(text);
+        let has_cr = text.ends_with("\r\n");
+        // Ends a line for some blocks only.
+        let inside = text.trim_end_matches('\n');
+        let inside = inside
+            .strip_suffix('\r')
+            .filter(|_| has_cr)
+            .unwrap_or(inside);
+        blocks.lost |= inside.contains('\r');
+        let started_block = std::mem::replace(&mut starts_block, line.is_blank());
+        if let Some(n) = blocks.read(&line, has_cr) {
+            nodes += n;
+            previous_row = 0;
+            quotes = 0;
+            item = None;
+            in_table = false;
+            continue;
+        }
+        if line.is_blank() {
+            // Only code keeps the blanks of an empty line.
+            nodes += if text == "\n" { 0 } else { 4 };
+            previous_row = 0;
+            quotes = 0;
+            in_table = false;
+            continue;
+        }
+        if started_block && !blocks.lost && is_definition(inside) {
+            definitions += 1;
+            previous = 0;
+            previous_row = 0;
+            quotes = 0;
+            item = None;
+            in_table = false;
+            starts_block = true;
+            continue;
+        }
+        let (mut n, cells) = line_nodes(text, line.item.is_some());
+        n += 2 * u64::from(line.has_tab);
+        // Quotes the line before had open already.
+        n -= line.quotes.min(quotes) as u64;
+        quotes = line.quotes;
+        // One more item of the same list.
+        n -= u64::from(line.item.is_some() && line.item == item);
+        item = line.item;
+        let is_rule = |b| matches!(b, b'|' | b'-' | b':' | b' ' | b'\t');
+        if previous_row > 0 && line.content.bytes().all(is_rule) && text.contains('-') {
+            // The line before was the header: it is read a second time, as one.
+            in_table = true;
+            n += previous + previous_row;
+        }
+        let row = if text.contains('|') { 1 + cells } else { 0 };
+        if blocks.lost {
+            // A lone `\r` may end the header, and the rule under it, in this very line.
+            n = 2 * n + 2 * row;
+        } else if in_table {
+            n += row.max(2);
+        }
+        previous_row = row;
+        nodes += n;
+        previous = n;
+    }
+    (nodes, definitions)
+}
+
+/// Whether `line` is all of a link definition in its plainest form:
+/// `[label]: destination "title"`.
+fn is_definition(line: &str) -> bool {
+    let plain = |s: &str, not: &[char]| !s.is_empty() && !s.contains(not);
+    let Some((label, rest)) = line.strip_prefix('[').and_then(|l| l.split_once("]:")) else {
+        return false;
+    };
+    let rest = rest.trim_matches([' ', '\t']);
+    let (destination, title) = rest.split_once([' ', '\t']).unwrap_or((rest, "\"\""));
+    let title = title.trim_start_matches([' ', '\t']);
+    let title = title.strip_prefix('"').and_then(|t| t.strip_suffix('"'));
+    let destination = destination
+        .strip_prefix('<')
+        .and_then(|d| d.strip_suffix('>'))
+        .unwrap_or(destination);
+    !label.starts_with('^')
+        && !label.trim().is_empty()
+        && plain(label, &['[', ']', '\\'])
+        && plain(destination, &['<', '>', '(', ')', '\\'])
+        && title.is_some_and(|t| !t.contains(['"', '\\']))
+}
+
+/// Memory one slot of the parser's table of link definitions takes.
+const DEFINITION_BYTES: u64 = 89;
+
+/// Memory of the parser's table of `count` link definitions. It is a power of two in size,
+/// seven eighths full at most, and next to the one half its size while it grows.
+fn definitions_memory(count: u64) -> u64 {
+    match count {
+        0 => 0,
+        _ => (count.div_ceil(7) * 8).next_power_of_two() * DEFINITION_BYTES * 3 / 2,
+    }
+}
+
+/// Most nodes a line the parser reads as text makes, without those of its tabs; and how many
+/// more its cells make if it is in a table. `is_item` when it surely starts with a list item.
+fn line_nodes(line: &str, is_item: bool) -> (u64, u64) {
+    let bytes = line.as_bytes();
+    let is_blank = |b: Option<u8>| b.is_none_or(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'));
+    // Its text, and either the block it starts or the break before the next line.
+    let mut nodes = 2;
+    let mut cells = 0;
+    // The box of a task is one node, brackets and all.
+    let marker = bytes.iter().position(|b| !b" \t0123456789".contains(b));
+    let box_end = marker
+        .filter(|_| is_item)
+        .and_then(|m| match bytes.get(m..m + 6) {
+            Some(
+                [
+                    b'-' | b'+' | b'*' | b'.' | b')',
+                    b' ',
+                    b'[',
+                    b' ' | b'x' | b'X',
+                    b']',
+                    b' ',
+                ],
+            ) => Some(m + 4),
+            _ => None,
+        });
+    // Nothing yet but blanks and markers.
     let mut leading = true;
+    // No text since the start of the line, or since the last node.
+    let mut no_text = true;
+    let mut escaped = false;
+    let mut after_escaped = false;
     for (i, &b) in bytes.iter().enumerate() {
         let previous = i.checked_sub(1).and_then(|i| bytes.get(i)).copied();
         let next = bytes.get(i + 1).copied();
-        let after_marker = matches!(next, None | Some(b' ' | b'\t' | b'\n' | b'\r'));
+        // A node, and one for the text before it.
+        let node = 1 + u64::from(!no_text);
+        let was_escaped = std::mem::take(&mut escaped);
+        let after_escaped = std::mem::replace(&mut after_escaped, was_escaped);
+        let mut ends_node = false;
         nodes += match b {
-            // The other half of a line break.
-            b'\n' if previous == Some(b'\r') => 0,
-            // A block, the text before the break and the break.
-            b'\n' | b'\r' => 3,
+            // Escaped, it is text; but a run of backticks is still a node.
+            _ if was_escaped && b != b'`' => 0,
+            b'\r' if next.is_some_and(|n| n != b'\n') => 2,
+            b'>' if leading => 1,
             // A list and its item.
-            b'>' | b':' if leading => 2,
-            b'-' | b'+' if leading && after_marker => 2,
+            b':' if leading => 2,
+            b'-' | b'+' | b'*' if leading && is_blank(next) => 2,
             b'.' | b')' if leading && previous.is_some_and(|p| p.is_ascii_digit()) => 2,
-            // Blanks left over from a tab become a text of their own.
-            b'\t' if leading => 1,
             // One node each, and one for the text before the run.
-            b'*' | b'_' | b'~' if previous == Some(b) => 1,
+            b'*' | b'_' | b'~' if previous == Some(b) && !after_escaped => 1,
+            // Neither opens nor closes anything.
+            b'*' | b'_' | b'~' if is_blank(previous) && is_blank(next) => 0,
+            b'_' if previous.is_some_and(|p| p.is_ascii_alphanumeric())
+                && next.is_some_and(|n| n.is_ascii_alphanumeric()) =>
+            {
+                0
+            }
+            b'*' | b'_' | b'~' => node,
             // A run of them is one node.
-            b'`' if previous == Some(b) => 0,
-            // Only escapes, entities and images split the text.
-            b'\\' if !next.is_some_and(|n| n.is_ascii_punctuation()) => 0,
-            b'&' if !next.is_some_and(|n| n == b'#' || n.is_ascii_alphabetic()) => 0,
-            b'!' if next != Some(b'[') => 0,
-            b'*' | b'_' | b'~' | b'`' | b'\\' | b'&' | b'!' | b'[' | b']' | b'<' | b'|' => 2,
+            b'`' => {
+                ends_node = true;
+                if previous == Some(b) && !was_escaped {
+                    0
+                } else {
+                    node
+                }
+            }
+            // Escapes split the text.
+            b'\\' if next.is_some_and(|n| n.is_ascii_punctuation()) => {
+                escaped = true;
+                1
+            }
+            // With the character an entity stands for, kept aside.
+            b'&' if next.is_some_and(|n| n == b'#' || n.is_ascii_alphabetic()) => node + 1,
+            // One node with the `[` after it, which counts the text before both.
+            b'!' if next == Some(b'[') => {
+                ends_node = no_text;
+                0
+            }
+            b']' if Some(i) == box_end => {
+                ends_node = true;
+                0
+            }
+            b'[' | b']' | b'<' => {
+                ends_node = true;
+                node
+            }
+            // A cell and its text; those at both ends of a row only close it.
+            b'|' if !leading && !is_blank_to_end(&bytes[i + 1..]) => {
+                cells += 2;
+                0
+            }
             _ => 0,
         };
-        leading = match b {
-            b'\n' | b'\r' => true,
-            // The label of a footnote, whose text can start with more markers.
-            b':' if previous == Some(b']') => true,
-            b' ' | b'\t' | b'>' | b'-' | b'+' | b'*' | b':' | b'.' | b')' => leading,
-            _ => leading && b.is_ascii_digit(),
+        let is_marker = match b {
+            b'>' | b':' => true,
+            b'-' | b'+' | b'*' => is_blank(next),
+            _ => false,
         };
+        no_text = ends_node || (no_text && leading && (is_marker || is_blank(Some(b))));
+        leading = !was_escaped
+            && match b {
+                b'\r' => true,
+                // The label of a footnote, whose text can start with more markers.
+                b':' if previous == Some(b']') => true,
+                b' ' | b'\t' | b'.' | b')' => leading,
+                _ => leading && (is_marker || b.is_ascii_digit()),
+            };
     }
-    nodes
+    (nodes, cells)
+}
+
+fn is_blank_to_end(rest: &[u8]) -> bool {
+    rest.iter().all(|b| b.is_ascii_whitespace())
 }
 
 /// One heading-delimited part of the file.
@@ -478,6 +1007,19 @@ struct Section {
 }
 
 impl Section {
+    /// Memory it takes besides its rendered text. The unused end of a large one is never
+    /// touched, so it is not counted.
+    fn spare_memory(&self) -> u64 {
+        const LARGE: usize = 128 * 1024;
+        let block = text_memory(self.buf.capacity().min(self.buf.len() + LARGE));
+        let heading = self
+            .heading
+            .as_ref()
+            .map_or(0, |h| text_memory(h.capacity()));
+        let len = self.buf.len() as u64;
+        std::mem::size_of::<Self>() as u64 + heading + block.saturating_sub(len)
+    }
+
     /// Trim and squeeze runs of blank lines down to one.
     fn content(&self) -> String {
         let mut out = String::with_capacity(self.buf.len());
@@ -728,12 +1270,13 @@ fn extract(
     let meta = base_meta(&blob);
 
     let mut budget = DecodeBudget::new(limits, NAME).with_memory(ctx.memory().clone());
-    budget.add_bytes(working(blob.data.len() as u64))?;
-    let source = blob.text_lossy();
+    let input = blob.data.len() as u64;
+    budget.hold_leased(input)?;
+    let text = blob.text_lossy();
+    budget.hold(text.len() as u64)?;
     drop(blob);
-    // Next to it, the text; then, in place of the blob, what is rendered.
-    budget.add_bytes(working(source.len() as u64))?;
-    let source = source.strip_prefix('\u{feff}').unwrap_or(&source);
+    budget.release(input);
+    let source = text.strip_prefix('\u{feff}').unwrap_or(&text);
 
     let (mut fields, body) = match split_front_matter(source).filter(|_| cfg.front_matter) {
         Some((yaml, body)) => match parse_front_matter(yaml, &mut budget)? {
@@ -752,27 +1295,35 @@ fn extract(
     };
 
     check_nesting(ctx, body)?;
-    budget.add_bytes(working(parser_nodes(body) * PARSER_NODE_BYTES))?;
+    let (nodes, definitions) = parser_nodes(body);
+    let tree = nodes * PARSER_NODE_BYTES + definitions_memory(definitions);
+    budget.hold(tree)?;
     let mut renderer = Renderer::new(cfg);
     let mut sections_seen = 1;
+    // Text of the current section, as counted.
+    let mut rendered = 0;
     for (i, event) in Parser::new_ext(body, OPTIONS).enumerate() {
         if i.is_multiple_of(CANCEL_CHECK_EVERY_EVENTS) {
             ctx.check_cancelled()?;
         }
-        if matches!(event, Event::Start(Tag::Item)) {
-            // The indentation `start_item` writes, which the source need not contain.
-            budget.add_bytes(working(2 * renderer.lists.len() as u64))?;
-        }
         renderer.event(event);
         if renderer.sections.len() > sections_seen {
-            budget.add_bytes(std::mem::size_of::<Section>() as u64)?;
+            // The one just finished takes more than its text.
+            let finished = &renderer.sections[sections_seen - 1];
+            budget.hold((finished.buf.len() - rendered) as u64 + finished.spare_memory())?;
+            rendered = 0;
             sections_seen = renderer.sections.len();
             if sections_seen.is_multiple_of(HEARTBEAT_EVERY_SECTIONS) {
                 ctx.heartbeat(format!("section {sections_seen}"));
             }
         }
+        let text = renderer.buf().len();
+        budget.hold(text.saturating_sub(rendered) as u64)?;
+        rendered = rendered.max(text);
     }
     ctx.check_cancelled()?;
+    budget.release(tree + text.len() as u64);
+    drop(text);
 
     // What every document carries besides its own texts.
     let template = Document {
@@ -780,14 +1331,11 @@ fn extract(
         meta,
         ..Document::default()
     };
-    let copied = copy_size(&template);
     let mut docs = Vec::new();
     if cfg.split_on_headings {
         // One by one, so that the text of a section goes as its document comes.
         for section in renderer.sections {
-            let heading = section.heading.as_ref();
-            let own = section.buf.len() + 2 * heading.map_or(0, String::len) + base.len();
-            budget.add_bytes(copied + own as u64)?;
+            let rendered = section.buf.len() as u64;
             let content = section.content();
             if content.is_empty() {
                 continue;
@@ -797,12 +1345,14 @@ fn extract(
             doc.content = content;
             doc.title = section.heading.clone().or_else(|| fm_title.clone());
             doc.meta.section = section.heading;
+            budget.release(rendered);
+            budget.hold_document(&doc)?;
             docs.push(doc);
         }
     } else {
         // The document that joins the sections; each goes as it is added.
-        let text: usize = renderer.sections.iter().map(|s| s.buf.len() + 2).sum();
-        budget.add_bytes(copied + text as u64)?;
+        let rendered: usize = renderer.sections.iter().map(|s| s.buf.len() + 2).sum();
+        budget.hold(rendered as u64)?;
         let mut content = String::new();
         for section in renderer.sections {
             let part = section.content();
@@ -818,6 +1368,8 @@ fn extract(
             doc.id = Document::with_id(base, "").id;
             doc.content = content;
             doc.title = fm_title.or(renderer.first_h1);
+            budget.release(2 * rendered as u64);
+            budget.hold_document(&doc)?;
             docs.push(doc);
         }
     }
@@ -1104,7 +1656,7 @@ Hard break above.
         let err = parse_front_matter(&yaml, &mut budget).unwrap_err();
         assert!(matches!(err, PluginError::InvalidInput(_)), "{err:?}");
         assert!(
-            budget.bytes() < 5 * MIB,
+            budget.held() <= limits.max_memory(),
             "stopped at the limit, not after the expansion"
         );
     }
@@ -1213,7 +1765,7 @@ Hard break above.
     #[tokio::test]
     async fn markup_that_fills_the_parser_tree_is_charged() {
         // 600 KB, for 29 MB of tree.
-        for md in ["*a", "[a]", "a\n\n", "- a\n", "|a"] {
+        for md in ["*a", "[a]", "a\n\n", "- a\n", "a|a\n-|-\n\n"] {
             let m = refused(&md.repeat(600_000 / md.len()), 6 * MIB).await;
             assert!(m.contains("PARSER_MAX_DECODED_MB"), "{md:?}: {m}");
         }
@@ -1238,7 +1790,97 @@ Hard break above.
             let nodes = Parser::new_ext(&md, OPTIONS)
                 .filter(|e| !matches!(e, Event::End(_)))
                 .count() as u64;
-            assert!(nodes <= parser_nodes(&md), "{nodes} {:.40?}", md);
+            assert!(nodes <= parser_nodes(&md).0, "{nodes} {:.40?}", md);
+        }
+    }
+
+    #[test]
+    fn markup_is_counted_wherever_a_fence_or_an_html_block_may_have_ended() {
+        for start in [
+            // Closed by its fence, or by the end of the list or quote around it.
+            "```\na\n```\n",
+            "  ~~~~ js\n~~~\n ~~~~~  \n",
+            "- a\n  ```\n  b\n",
+            "> ```\n> a\n\n",
+            "- > ```\n",
+            "- a\n\n    ```\n    b\n    ```\n",
+            // Not a fence.
+            "``` a`b\n",
+            "a\n    ```\n",
+            "\\```\n",
+            // An HTML block hides the fence, then ends.
+            "<div>\n```\n\n",
+            "<!-- a\n\n```\n-->\n",
+            "<pre>\n```\n</pre>\n",
+            "- <div>\n",
+            "> <!--\n\n",
+            "<!-- a -->\n",
+            "a\n<b>\n",
+            "a\r```\r",
+            "a\u{b}\n- b\n  ```\n\u{b}\n",
+        ] {
+            let md = format!("{start}{}", "*b* `c` [d]\n".repeat(100));
+            let nodes = Parser::new_ext(&md, OPTIONS)
+                .filter(|e| !matches!(e, Event::End(_)))
+                .count() as u64;
+            assert!(nodes > 150, "{start:?} leaves markup open: {nodes}");
+            assert!(nodes <= parser_nodes(&md).0, "{start:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn text_the_parser_does_not_look_into_is_not_counted_as_markup() {
+        let fence = |lines: &str, times| format!("# a\n\n```\n{}```\n", lines.repeat(times));
+        for md in [
+            fence("\t\t\t\t[\n\t\t\t\t\t2.35,\n\t\t\t\t],\n", 40_000),
+            fence("/******************************/\nvoid f(void);\n", 20_000),
+            fence("| col_a | col_b | 1 |\n", 40_000),
+            fence("card=************4242\n", 40_000),
+            "```js\nconst a = [1, 2]; // *x* _y_ <b>\n```\n\n".repeat(20_000),
+            "<div><b>a</b><i>b</i><img src='*_*'></div>\n\nb\n\n".repeat(20_000),
+            format!("<!--\n{}\n\n<d>\n-->\n", "**a** [b] `c` ".repeat(9)).repeat(10_000),
+        ] {
+            let limits = DecodeLimits {
+                max_decoded_bytes: 3 * md.len() as u64,
+                ..DecodeLimits::default()
+            };
+            let docs = MarkdownExtractorPlugin::with_limits(limits)
+                .execute(&ActivityContext::noop(), input(&md), serde_json::json!({}))
+                .await;
+            assert!(docs.is_ok(), "{:?}: {:?}", &md[..40], docs.err());
+        }
+    }
+
+    /// Six million of them take 1.1 GB, and their file is let through.
+    #[test]
+    fn link_definitions_are_counted_for_their_table() {
+        let md = "[1]: https://e.com/a_b\n[a b]: </x> \"A *t*\"\n\n[c]: d\n";
+        assert_eq!(parser_nodes(&md.repeat(1_000)), (1, 3_000));
+        let limit = DecodeLimits::default().max_memory();
+        assert!(definitions_memory(6_000_000) < limit * 2 / 3);
+        assert!(definitions_memory(8_000_000) > limit);
+        // Those that may be text are counted as such.
+        for text in ["a\n[b]: c\n", "[^a]: b\n", "[a]: b c\n", "[a](b)]: c\n"] {
+            assert_eq!(parser_nodes(text).1, 0, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn ordinary_blocks_are_counted_for_the_nodes_they_make() {
+        for (md, nodes) in [
+            ("> > quoted mail line\n> reply\n\n", 6),
+            ("## Section\n\nIts text, in one line.\n\n", 4),
+            ("![alt](https://cdn.example.com/1.png \"title\")\n\n", 5),
+            ("A \\_escaped\\_ \\*char\\*\n", 6),
+            ("<https://example.com/1> and https://e.com/a_b_c_1\n", 3),
+            ("- [x] done\n- [ ] todo\n", 8),
+            ("123456\n", 2),
+            ("a | b * c\n", 2),
+            ("<details>\n<summary>*a*</summary>\n[b]\n</details>\n\n", 6),
+            ("```js\na = [b, *c]\n```\n\n", 3),
+        ] {
+            let (counted, _) = parser_nodes(&md.repeat(1_000));
+            assert!(counted <= nodes * 1_000 + 10, "{md:?}: {counted}");
         }
     }
 

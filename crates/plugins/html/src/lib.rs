@@ -16,12 +16,14 @@
 //! The HTML standard gives parsers steps that scan every open element, or rebuild
 //! every unclosed formatting element, once per tag. A crafted page of a few hundred KB
 //! can turn them into hours of CPU or gigabytes of nodes, so the page is parsed one tag
-//! at a time ([`parse_page`]), off the async runtime, and refused when it nests deeper
-//! than [`MAX_DEPTH`], gives one tag more than [`MAX_ATTRIBUTES`] attributes, or takes
-//! more memory than the worker's [`DecodeLimits`] allow.
+//! at a time ([`parse_page`]), off the async runtime, and refused when that takes more
+//! than [`MAX_STEPS`] steps, when it gives one tag more than [`MAX_ATTRIBUTES`]
+//! attributes, or when it takes more memory than the worker's [`DecodeLimits`] allow.
+//! Deep nesting alone is no reason: pages generated without end tags nest thousands of
+//! levels and parse in no time.
 
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashSet, VecDeque};
 
 use ego_tree::iter::Edge;
 use ego_tree::{NodeId, NodeRef};
@@ -88,14 +90,98 @@ const BLOCK_TAGS: &[&str] = &[
 /// Elements separated from their siblings by a tab (table cells).
 const CELL_TAGS: &[&str] = &["td", "th"];
 
-/// Deepest nesting a page may have. Browsers flatten a page past 512 levels, and real
-/// pages stay under 100; the margin is for old pages that never close their `<font>`s,
-/// each of which nests the rest of the page one level deeper.
-const MAX_DEPTH: u32 = 4_096;
+/// Most open elements the tags of a page may make the parser look at ([`Work`]). Each
+/// takes a few ns, so this is a few minutes: what a step has by default. A page of 450,000
+/// `<div>`s left open gets there; a page of a gigabyte whose tags are closed does not.
+const MAX_STEPS: u64 = 100_000_000_000;
 
-/// Most ancestors walked to count depths again in one page ([`Depths`]). A page of
-/// [`MAX_DEPTH`] unclosed blocks, each moved up once, needs 17 million.
-const MAX_RECOUNT_STEPS: usize = 100_000_000;
+/// Fewest changes to the tree between two looks at how deep the parser is. A look takes as
+/// long as the page is deep, so there are more between them in a deep one.
+const LOOK_EVERY_CHANGES: u64 = 32;
+
+/// Start tags that make the parser look through the open elements, for one to close first
+/// or one that forbids them.
+const SEARCHING_TAGS: &[&str] = &[
+    "address",
+    "article",
+    "aside",
+    "blockquote",
+    "body",
+    "button",
+    "caption",
+    "center",
+    "col",
+    "colgroup",
+    "dd",
+    "details",
+    "dialog",
+    "dir",
+    "div",
+    "dl",
+    "dt",
+    "fieldset",
+    "figcaption",
+    "figure",
+    "footer",
+    "form",
+    "frameset",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "header",
+    "hgroup",
+    "hr",
+    "html",
+    "image",
+    "input",
+    "li",
+    "listing",
+    "main",
+    "menu",
+    "nav",
+    "nobr",
+    "ol",
+    "optgroup",
+    "option",
+    "p",
+    "plaintext",
+    "pre",
+    "rb",
+    "rp",
+    "rt",
+    "rtc",
+    "search",
+    "section",
+    "select",
+    "summary",
+    "table",
+    "tbody",
+    "td",
+    "template",
+    "tfoot",
+    "th",
+    "thead",
+    "tr",
+    "ul",
+    "xmp",
+];
+
+/// End tags that make the parser look through all the open elements, wherever the one they
+/// close is.
+const SEARCHING_END_TAGS: &[&str] = &["body", "form", "html", "option", "template"];
+
+/// Elements the parser opens again when a block around them ends before they do. It looks
+/// for the last of them among the open elements at every tag and text.
+const FORMATTING_TAGS: &[&str] = &[
+    "a", "b", "big", "code", "em", "font", "i", "nobr", "s", "small", "strike", "strong", "tt", "u",
+];
+
+/// Different formatting tags remembered: the parser compares each with the ones before it,
+/// but keeps three of the same at most.
+const KNOWN_FORMATTING: usize = 8;
 
 /// Most attributes one tag may carry. The tokenizer compares each new attribute with
 /// all the previous ones; real tags have a few dozen at most.
@@ -112,18 +198,17 @@ const CANCEL_CHECK_EVERY_NODES: usize = 1_000;
 const TREE_NODE_BYTES: u64 =
     (std::mem::size_of::<Node>() + 5 * std::mem::size_of::<usize>()) as u64;
 
-/// Memory the entry of a node takes in the half-full map of [`Depths`].
-const DEPTH_BYTES: u64 = 2 * std::mem::size_of::<(NodeId, u32)>() as u64;
-
 /// Memory one attribute takes: its qualified name and its value.
 const ATTRIBUTE_BYTES: u64 = std::mem::size_of::<(html5ever::QualName, StrTendril)>() as u64;
 
-/// What `bytes` of working memory count for in a [`DecodeBudget`]: half, because the
-/// budget draws everything twice from the worker's memory. What is decoded can take twice
-/// its size once allocated; this is what the allocator hands out already.
-fn working(bytes: u64) -> u64 {
-    bytes.div_ceil(2)
-}
+/// Memory the heap block of a text or of the attributes of an element takes beside them.
+const BLOCK_BYTES: u64 = 32;
+
+/// Memory a link takes beside its text, in each of the two places it is kept.
+const LINK_BYTES: u64 = 2 * std::mem::size_of::<String>() as u64;
+
+/// Longest text the tree holds in the node itself.
+const INLINE_TEXT_BYTES: usize = 8;
 
 /// The HTML extractor plugin. Stateless; construct with [`HtmlExtractorPlugin::new`].
 #[derive(Debug, Clone, Default)]
@@ -462,83 +547,156 @@ impl PageParser {
     }
 }
 
-/// How many nodes each node of the tree is nested in.
+/// What the parser has done, in open elements looked at.
 ///
-/// Closing a misnested formatting tag moves the block inside it up, and what is added to
-/// that block later is then counted from where the block was: the depth is never too low,
-/// but it can be too high. So before a page is refused, the depth is counted again.
-struct Depths {
-    /// Depth of the nodes that can have children.
-    known: HashMap<NodeId, u32>,
-    /// Ancestors that may still be walked to count depths again.
-    recount: usize,
+/// It keeps those to itself, so they are read from the tree: the elements around the last
+/// node made are open, or were a few tags ago.
+struct Work<'a> {
+    /// Steps left.
+    left: u64,
+    /// Elements around `current`, and how many of them until the first formatting one.
+    depth: u64,
+    to_formatting: u64,
+    changes_until_look: u64,
+    /// Where the parser is: the last node made, or what is around the last one closed. But
+    /// for comments: one after the end of the page hangs from its root, whatever is open.
+    current: Option<NodeId>,
+    /// The last formatting tags that differ from each other.
+    formatting: VecDeque<&'a str>,
+    /// How many times one was not among those.
+    different: u64,
 }
 
-impl Depths {
-    fn new() -> Self {
+impl<'a> Work<'a> {
+    fn new(most: u64) -> Self {
         Self {
-            known: HashMap::new(),
-            recount: MAX_RECOUNT_STEPS,
+            left: most,
+            depth: 0,
+            to_formatting: 0,
+            changes_until_look: 0,
+            current: None,
+            formatting: VecDeque::with_capacity(KNOWN_FORMATTING),
+            different: 0,
         }
     }
 
-    /// Whether a node just made is nested deeper than [`MAX_DEPTH`].
-    fn add_is_too_deep(&mut self, node: NodeRef<'_, Node>) -> bool {
-        self.add(node) > MAX_DEPTH && (self.recount == 0 || self.count_again(node) > MAX_DEPTH)
+    /// Count what the parser did for `piece`, which made the last `added` nodes of `page`.
+    /// False when it was too much.
+    fn count(&mut self, piece: &'a str, added: usize, page: &Html) -> bool {
+        let steps = self.tag_steps(piece, page);
+        let mut made = page.tree.nodes().rev().take(added);
+        if let Some(node) = made.find(|n| !n.value().is_comment()) {
+            self.current = Some(node.id());
+        }
+        let changes = 1 + added as u64;
+        if self.changes_until_look < changes {
+            self.look(page);
+            self.changes_until_look = LOOK_EVERY_CHANGES.max(self.depth / 8);
+        }
+        self.changes_until_look = self.changes_until_look.saturating_sub(changes);
+        let steps = steps + self.to_formatting;
+        let enough = self.left >= steps;
+        self.left = self.left.saturating_sub(steps);
+        enough
     }
 
-    /// Depth of a node just made: one more than its parent's. The parent is almost always
-    /// known already; the few that a tag makes in another order are walked over.
-    fn add(&mut self, node: NodeRef<'_, Node>) -> u32 {
-        let mut depth = 0;
-        for ancestor in node.ancestors() {
-            depth += 1;
-            if let Some(known) = self.known.get(&ancestor.id()) {
-                depth += known;
-                break;
+    /// `current` and what is around it, from the inside.
+    fn open<'p>(&self, page: &'p Html) -> impl Iterator<Item = NodeRef<'p, Node>> + use<'p> {
+        let current = self.current.and_then(|id| page.tree.get(id));
+        current
+            .into_iter()
+            .flat_map(|n| std::iter::once(n).chain(n.ancestors()))
+    }
+
+    fn look(&mut self, page: &Html) {
+        self.depth = 0;
+        self.to_formatting = 0;
+        for node in self.open(page) {
+            self.depth += 1;
+            if self.to_formatting == 0 && is_one_of(node, FORMATTING_TAGS) {
+                self.to_formatting = self.depth;
             }
         }
-        if can_have_children(node) {
-            self.known.insert(node.id(), depth);
-        }
-        depth
     }
 
-    /// The real depth of `node`, noted for it and its ancestors, so that the nodes added
-    /// next to it are right at once.
-    fn count_again(&mut self, node: NodeRef<'_, Node>) -> u32 {
-        let depth = node.ancestors().count();
-        self.recount = self.recount.saturating_sub(depth);
-        let depth = u32::try_from(depth).unwrap_or(u32::MAX);
-        let path = std::iter::once(node).chain(node.ancestors());
-        for (up, n) in (0..=depth).zip(path) {
-            if can_have_children(n) {
-                self.known.insert(n.id(), depth - up);
+    /// Open elements the parser looked at for the tag `piece` starts with.
+    fn tag_steps(&mut self, piece: &'a str, page: &Html) -> u64 {
+        let Some(tag) = piece.strip_prefix('<') else {
+            return 0;
+        };
+        let (tag, ends) = match tag.strip_prefix('/') {
+            Some(tag) => (tag, true),
+            None => (tag, false),
+        };
+        let len = tag.bytes().take_while(u8::is_ascii_alphanumeric).count();
+        let name = &tag[..len];
+        let is_in = |names: &[&str]| names.iter().any(|n| n.eq_ignore_ascii_case(name));
+        if ends {
+            if is_in(SEARCHING_END_TAGS) {
+                return self.depth;
             }
+            let found = self
+                .open(page)
+                .zip(1..)
+                .find(|(n, _)| is_one_of(*n, &[name]));
+            return match found {
+                Some((closed, steps)) => {
+                    self.current = closed.parent().map(|n| n.id());
+                    steps
+                }
+                None => self.depth,
+            };
         }
-        depth
+        if is_in(SEARCHING_TAGS) {
+            return self.depth;
+        }
+        if is_in(FORMATTING_TAGS) {
+            let tag = tag.split_inclusive('>').next().unwrap_or(tag);
+            if !self.formatting.contains(&tag) {
+                self.formatting.truncate(KNOWN_FORMATTING - 1);
+                self.formatting.push_front(tag);
+                self.different += 1;
+            }
+            // Compared with each of those left open.
+            return self.depth.min(self.different);
+        }
+        0
     }
 }
 
-fn can_have_children(node: NodeRef<'_, Node>) -> bool {
-    !matches!(node.value(), Node::Text(_) | Node::Comment(_))
+fn is_one_of(node: NodeRef<'_, Node>, names: &[&str]) -> bool {
+    node.value()
+        .as_element()
+        .is_some_and(|e| names.iter().any(|n| n.eq_ignore_ascii_case(e.name())))
+}
+
+/// Memory a node of the tree takes, but for its texts.
+fn node_memory(node: &Node) -> u64 {
+    let more = match node {
+        Node::Element(e) if !e.attrs.is_empty() => {
+            BLOCK_BYTES + e.attrs.len() as u64 * ATTRIBUTE_BYTES
+        }
+        Node::Text(t) if t.len() > INLINE_TEXT_BYTES => BLOCK_BYTES,
+        _ => 0,
+    };
+    TREE_NODE_BYTES + more
 }
 
 /// Parse a page as [`Html::parse_document`] does, one tag at a time, so that it can be
-/// stopped: by cancellation, by a page nested deeper than [`MAX_DEPTH`], by a tag of too
-/// many attributes, or by a tree that outgrows `budget`.
+/// stopped: by cancellation, by a page that takes more than `most_steps` ([`Work`]), by a
+/// tag of too many attributes, or by a tree that outgrows `budget`.
 ///
-/// The depth is read from the tree rather than from the tags, so an unclosed `<p>` or
-/// `<li>`, which the parser closes itself, does not count. Nodes are charged after the
-/// tag that made them: one tag adds at most [`MAX_DEPTH`] of them.
+/// Nodes are charged after the tag that made them: one tag adds at most one for every
+/// formatting element left open, and those are work to open.
 fn parse_page(
     ctx: &ActivityContext,
     source: &str,
+    most_steps: u64,
     budget: &mut DecodeBudget,
 ) -> Result<Html, PluginError> {
     let bytes = source.as_bytes();
     let mut parser = PageParser::new();
-    let mut depths = Depths::new();
+    let mut work = Work::new(most_steps);
     let mut start = 0;
     let mut nodes_seen = 0;
     while start < source.len() {
@@ -548,26 +706,20 @@ fn parse_page(
             .iter()
             .position(|&b| b == b'<')
             .map_or(limit, |p| start + 1 + p);
-        parser.parse(&source[start..end])?;
+        let piece = &source[start..end];
+        parser.parse(piece)?;
         start = end;
 
         let html = parser.html();
         let nodes = html.tree.nodes();
-        let total = nodes.len();
-        let added: Vec<_> = nodes.rev().take(total - nodes_seen).collect();
-        nodes_seen = total;
-        let elements: u64 = added
-            .iter()
-            .filter_map(|n| n.value().as_element())
-            .map(|e| DEPTH_BYTES + e.attrs.len() as u64 * ATTRIBUTE_BYTES)
-            .sum();
-        budget.add_bytes(working(added.len() as u64 * TREE_NODE_BYTES + elements))?;
-        // Oldest first, so that parents come before their children.
-        if added.iter().rev().any(|n| depths.add_is_too_deep(*n)) {
+        let added = nodes.len() - nodes_seen;
+        nodes_seen = nodes.len();
+        let made = nodes.rev().take(added);
+        budget.hold(made.map(|n| node_memory(n.value())).sum())?;
+        if !work.count(piece, added, &html) {
             return Err(PluginError::InvalidInput(format!(
-                "{NAME}: the page nests more than {MAX_DEPTH} elements inside each other, the \
-                 most this plugin parses; nothing was indexed. Close the tags the page leaves \
-                 open"
+                "{NAME}: the page leaves so many tags open inside each other that parsing it \
+                 would take many minutes; nothing was indexed. Close the tags of the page"
             )));
         }
     }
@@ -697,16 +849,32 @@ fn append_text(
     ctx: &ActivityContext,
     node: NodeRef<'_, Node>,
     out: &mut String,
+    budget: &mut DecodeBudget,
 ) -> Result<(), PluginError> {
+    let mut counted = 0;
     for (i, edge) in node.traverse().enumerate() {
         if i.is_multiple_of(CANCEL_CHECK_EVERY_NODES) {
             ctx.check_cancelled()?;
         }
+        // What was appended last, and the text about to be.
+        let more = match edge {
+            Edge::Open(n) => n.value().as_text().map_or(0, |t| t.len()),
+            Edge::Close(_) => 0,
+        };
+        budget.hold((out.len() - counted + more) as u64)?;
+        counted = out.len() + more;
         match edge {
             Edge::Open(n) => match n.value() {
                 // Newlines inside a text node are plain whitespace in HTML; only
                 // block elements start new lines.
-                Node::Text(t) => out.push_str(&t.replace(['\n', '\r'], " ")),
+                Node::Text(t) => {
+                    for (i, line) in t.split(['\n', '\r']).enumerate() {
+                        if i > 0 {
+                            out.push(' ');
+                        }
+                        out.push_str(line);
+                    }
+                }
                 Node::Element(el) => {
                     let name = el.name();
                     if BLOCK_TAGS.contains(&name) {
@@ -732,9 +900,15 @@ fn append_text(
 
 /// Extract readable text under `root`: one line per block, whitespace collapsed
 /// within a line, blank lines dropped.
-fn text_of(ctx: &ActivityContext, root: NodeRef<'_, Node>) -> Result<String, PluginError> {
+fn text_of(
+    ctx: &ActivityContext,
+    root: NodeRef<'_, Node>,
+    budget: &mut DecodeBudget,
+) -> Result<String, PluginError> {
     let mut raw = String::new();
-    append_text(ctx, root, &mut raw)?;
+    append_text(ctx, root, &mut raw, budget)?;
+    // The text once collapsed is never longer.
+    budget.hold(raw.len() as u64)?;
     let mut out = String::new();
     for (i, line) in raw.lines().enumerate() {
         if i.is_multiple_of(CANCEL_CHECK_EVERY_NODES) {
@@ -749,11 +923,13 @@ fn text_of(ctx: &ActivityContext, root: NodeRef<'_, Node>) -> Result<String, Plu
             separator = "\t";
         }
     }
+    budget.release(2 * raw.len() as u64);
+    budget.hold(out.len() as u64)?;
     Ok(out)
 }
 
 /// Unique, non-empty `href`s of the `<a>` elements under `root`, in document order.
-fn links_of(root: ElementRef<'_>) -> Result<Vec<String>, PluginError> {
+fn links_of(root: ElementRef<'_>, budget: &mut DecodeBudget) -> Result<Vec<String>, PluginError> {
     let sel = selector("a[href]")?;
     let mut seen = HashSet::new();
     let mut links = Vec::new();
@@ -765,6 +941,7 @@ fn links_of(root: ElementRef<'_>) -> Result<Vec<String>, PluginError> {
             .filter(|h| !h.is_empty())
             && seen.insert(href.to_owned())
         {
+            budget.hold(2 * (BLOCK_BYTES + href.len() as u64 + LINK_BYTES))?;
             links.push(href.to_owned());
         }
     }
@@ -793,15 +970,19 @@ fn extract(
     let base = base_id(&blob);
     let mut meta = base_meta(&blob);
     let mut budget = DecodeBudget::new(limits, NAME).with_memory(ctx.memory().clone());
-    budget.add_bytes(working(blob.data.len() as u64))?;
+    let input = blob.data.len() as u64;
+    budget.hold_leased(input)?;
     let source = decode_html(&blob.data, blob.charset.as_deref());
+    let page = source.len() as u64;
+    budget.hold(page)?;
     drop(blob);
-    // The page and the texts of its tree; then, in place of the page and of the blob, the
-    // text extracted from them and the document.
-    budget.add_bytes(working(2 * source.len() as u64))?;
+    budget.release(input);
 
-    let mut doc = parse_page(ctx, &source, &mut budget)?;
+    // The texts of the tree, scripts and all.
+    budget.hold(page)?;
+    let mut doc = parse_page(ctx, &source, MAX_STEPS, &mut budget)?;
     drop(source);
+    budget.release(page);
     ctx.check_cancelled()?;
 
     // Head-level information first: it may live inside elements we are about to drop.
@@ -830,13 +1011,13 @@ fn extract(
     let (content, links) = match content_root(&doc)? {
         Some(root) => {
             let links = if cfg.extract_links {
-                links_of(root)?
+                links_of(root, &mut budget)?
             } else {
                 Vec::new()
             };
-            (text_of(ctx, *root)?, links)
+            (text_of(ctx, *root, &mut budget)?, links)
         }
-        None => (text_of(ctx, doc.tree.root())?, Vec::new()),
+        None => (text_of(ctx, doc.tree.root(), &mut budget)?, Vec::new()),
     };
     ctx.heartbeat("html parsed");
 
@@ -858,6 +1039,9 @@ fn extract(
             .fields
             .insert("links".into(), serde_json::Value::from(links));
     }
+    drop(doc);
+    budget.release(budget.held());
+    budget.hold_document(&document)?;
     tracing::debug!(
         plugin = NAME,
         chars = document.content.len(),
@@ -1066,15 +1250,15 @@ mod tests {
     }
 
     /// The walk used to recurse once per level, so a page nested deeper than the thread
-    /// stack aborted the whole worker process. The deepest page accepted must fit a
-    /// small stack.
+    /// stack aborted the whole worker process. Nothing limits the depth of a page that is
+    /// quick to parse, so it must fit a small stack whatever it is.
     #[test]
-    fn the_deepest_accepted_page_does_not_overflow_the_stack() {
-        let depth = MAX_DEPTH as usize - 10;
+    fn a_very_deep_page_does_not_overflow_the_stack() {
+        let depth = 100_000;
         let html = format!(
-            "<html><body>{}deep text{}</body></html>",
-            "<div>".repeat(depth),
-            "</div>".repeat(depth)
+            "<html><body>{}<h1>deep</h1> text{}</body></html>",
+            "<span>".repeat(depth),
+            "</span>".repeat(depth)
         );
         let doc = std::thread::Builder::new()
             .stack_size(256 * 1024)
@@ -1092,7 +1276,8 @@ mod tests {
             .unwrap()
             .unwrap()
             .unwrap();
-        assert_eq!(doc.content, "deep text");
+        assert_eq!(doc.content, "deep\ntext");
+        assert_eq!(doc.title.as_deref(), Some("deep"));
     }
 
     async fn refused(html: &str, limits: DecodeLimits) -> String {
@@ -1106,34 +1291,79 @@ mod tests {
         }
     }
 
-    /// Each `<div>` makes the parser scan all the open ones: 400 KB took seconds, and a
-    /// few MB would have taken hours.
-    #[tokio::test]
-    async fn an_absurdly_nested_page_is_refused() {
-        let m = refused(&"<div>".repeat(20_000), DecodeLimits::default()).await;
-        assert!(m.contains("nests more than 4096"), "{m}");
+    fn parse_within(html: &str, most_steps: u64) -> Result<Html, PluginError> {
+        let mut budget = DecodeBudget::new(DecodeLimits::default(), NAME);
+        parse_page(&ActivityContext::noop(), html, most_steps, &mut budget)
+    }
+
+    /// Each of these makes the parser look through the open elements: a few MB would take
+    /// hours.
+    #[test]
+    fn a_page_that_takes_too_much_work_is_refused() {
+        for (before, unit) in [
+            ("", "<div>"),
+            ("", "<ul><li>line\n"),
+            ("", "<blockquote>x"),
+            ("", "<span>x</i>"),
+            ("", "<span></i></i>"),
+            ("<b>", "<div>x<br>"),
+            ("", "<font id=@>x"),
+            ("", "<span><input>"),
+        ] {
+            let page: String = (0..3_000)
+                .map(|i| unit.replace('@', &i.to_string()))
+                .collect();
+            let page = format!("{before}{page}");
+            let err = parse_within(&page, 3_000_000).err();
+            assert!(
+                matches!(&err, Some(PluginError::InvalidInput(m)) if m.contains("tags open")),
+                "{unit}: {err:?}"
+            );
+            assert!(parse_within(&page, 100_000_000).is_ok(), "{unit}");
+        }
+        let open: String = (0..2_000).map(|i| format!("<b a{i}>")).collect();
+        let page = format!("{open}{}", "<b x></b>".repeat(3_000));
+        assert!(parse_within(&page, 5_000_000).is_err());
+    }
+
+    /// These nest as deep, but the parser finds what it looks for at once.
+    #[test]
+    fn a_deep_page_that_takes_no_work_is_not_refused() {
+        for unit in [
+            "<font color=red>[INFO] line of a log<br>\n",
+            "<span class=l>line\n",
+            "<a name=x>Section\n",
+            "<font color=red><b>bold</b> <i>it</i> x\n",
+            "<b><span>x</span></b> <span>",
+        ] {
+            assert!(
+                parse_within(&unit.repeat(3_000), 3_000_000).is_ok(),
+                "{unit}"
+            );
+        }
+        // Ordinary pages stay under a few dozen steps a tag.
+        assert!(parse_within(&large_sloppy_page(), 10_000_000).is_ok());
     }
 
     /// A comment after `</body>` hangs from `<html>`, however many elements are open: the
     /// last node made says nothing of the depth of the page.
-    #[tokio::test]
-    async fn shallow_nodes_do_not_hide_how_deep_the_page_is() {
-        for divs in 1..=17 {
+    #[test]
+    fn shallow_nodes_do_not_hide_how_deep_the_page_is() {
+        for divs in 1..=33 {
             let unit = format!("{}</body><!--x-->", "<div>".repeat(divs));
-            let page = unit.repeat(MAX_DEPTH as usize / divs + 1);
-            let m = refused(&page, DecodeLimits::default()).await;
-            assert!(m.contains("nests more than"), "{divs}: {m}");
+            let page = unit.repeat(3_000 / divs + 1);
+            assert!(parse_within(&page, 3_000_000).is_err(), "{divs}");
         }
     }
 
-    /// Generated pages that never close their inline tags nest one level per line.
+    /// Generated pages that never close their tags nest one level per line.
     #[tokio::test]
-    async fn thousands_of_unclosed_inline_tags_are_extracted() {
-        for tag in ["<span>", "<font color=red>"] {
-            let html: String = (0..2_100).map(|i| format!("{tag}line {i}<br>\n")).collect();
+    async fn thousands_of_unclosed_tags_are_extracted() {
+        for tag in ["<span>", "<font color=red>", "<div class=row>", "<ul><li>"] {
+            let html: String = (0..5_000).map(|i| format!("{tag}line {i}<br>\n")).collect();
             let doc = extract(&html).await;
-            assert_eq!(doc.content.lines().count(), 2_100, "{tag}");
-            assert!(doc.content.ends_with("line 2099"), "{tag}");
+            assert_eq!(doc.content.lines().count(), 5_000, "{tag}");
+            assert!(doc.content.ends_with("line 4999"), "{tag}");
         }
     }
 
@@ -1186,7 +1416,8 @@ mod tests {
         let page = Html::parse_document("<h1>a</h1>");
         let err = first_text(&ctx, page.select(&selector("h1").unwrap())).unwrap_err();
         assert!(matches!(err, PluginError::Cancelled), "{err:?}");
-        let err = text_of(&ctx, page.tree.root()).unwrap_err();
+        let mut budget = DecodeBudget::new(DecodeLimits::default(), NAME);
+        let err = text_of(&ctx, page.tree.root(), &mut budget).unwrap_err();
         assert!(matches!(err, PluginError::Cancelled), "{err:?}");
     }
 
@@ -1201,6 +1432,36 @@ mod tests {
             let mut out = String::new();
             push_collapsed(text, &mut out);
             assert_eq!(out, expected, "{text:?}");
+        }
+    }
+
+    /// The page, its texts and the text extracted are counted at their size, and scripts
+    /// only as long as the tree holds them.
+    #[tokio::test]
+    async fn pages_are_counted_for_what_they_take() {
+        for (unit, max) in [
+            (
+                "<p>Some words, and <b>more</b> of them.</p>\n".to_owned(),
+                10,
+            ),
+            (
+                format!("<script>{}</script><p>x</p>\n", "f(1);".repeat(400)),
+                1,
+            ),
+        ] {
+            let page = unit.repeat(2_000_000 / unit.len());
+            let limits = DecodeLimits {
+                max_decoded_bytes: max * page.len() as u64,
+                ..DecodeLimits::default()
+            };
+            let out = HtmlExtractorPlugin::with_limits(limits)
+                .execute(
+                    &ActivityContext::noop(),
+                    input(&page),
+                    serde_json::json!({}),
+                )
+                .await;
+            assert!(out.is_ok(), "{unit:.20}: {out:?}");
         }
     }
 
@@ -1250,8 +1511,7 @@ mod tests {
     }
 
     fn parse(html: &str) -> Result<Html, PluginError> {
-        let mut budget = DecodeBudget::new(DecodeLimits::default(), NAME);
-        parse_page(&ActivityContext::noop(), html, &mut budget)
+        parse_within(html, MAX_STEPS)
     }
 
     /// What the parser takes for a comment, a script or text decides what is a tag, so
@@ -1335,7 +1595,7 @@ mod tests {
         ctx.cancellation_flag()
             .store(true, std::sync::atomic::Ordering::Relaxed);
         let mut budget = DecodeBudget::new(DecodeLimits::default(), NAME);
-        let err = parse_page(&ctx, PAGE, &mut budget).unwrap_err();
+        let err = parse_page(&ctx, PAGE, MAX_STEPS, &mut budget).unwrap_err();
         assert!(matches!(err, PluginError::Cancelled), "{err:?}");
     }
 
@@ -1381,8 +1641,7 @@ mod tests {
             &long_text,
         ];
         for page in pages {
-            let mut budget = DecodeBudget::new(DecodeLimits::default(), NAME);
-            let ours = parse_page(&ActivityContext::noop(), page, &mut budget).unwrap();
+            let ours = parse(page).unwrap();
             let theirs = Html::parse_document(page);
             assert_eq!(ours.html(), theirs.html(), "{:.80}", page);
         }

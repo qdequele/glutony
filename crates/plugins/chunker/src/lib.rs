@@ -29,11 +29,16 @@
 //! spread over the chunks. When all the chunks of a step would not fit the worker's
 //! [`DecodeLimits`], those of every document leave them out.
 //!
-//! What the chunks take beyond the documents they replace, copies included, is charged to
-//! the [`DecodeLimits`] before it is built: a small document with a large field, or an
-//! `overlap` close to `chunk_size`, can otherwise multiply into gigabytes.
+//! The memory the chunks take next to the documents, copies included, is charged to the
+//! [`DecodeLimits`] before it is taken ([`Room`]): a small document with a large field, or
+//! an `overlap` close to `chunk_size`, can otherwise multiply into gigabytes.
 
-use meili_ingest_plugin_sdk::limits::{DecodeBudget, decoded_size, document_size};
+use std::borrow::Cow;
+use std::io;
+
+use meili_ingest_plugin_sdk::limits::{
+    DOCUMENT_BYTES, DOCUMENT_JSON_BYTES, DecodeBudget, document_memory, document_size, text_memory,
+};
 use meili_ingest_plugin_sdk::prelude::*;
 use meili_ingest_plugin_sdk::{Blob, DecodeLimits};
 use serde::Deserialize;
@@ -41,10 +46,6 @@ use serde_json::{Map, Value};
 
 /// Plugin name referenced by `steps[].plugin`.
 pub const NAME: &str = "chunker";
-
-/// Working memory splitting takes per byte of content: the text as `char`s (4 bytes
-/// each), and the pieces it is cut into before they are packed.
-const SCRATCH_PER_BYTE: u64 = 8;
 
 /// Most bytes the long texts among one document's fields may take once copied onto all
 /// its chunks. A record of 50 KB stays well below, one of 100 KB goes over.
@@ -130,108 +131,85 @@ impl Config {
 }
 
 // ---------------------------------------------------------------------------
-// Splitting primitives (all indices are char indices)
+// Splitting primitives. Lengths are in chars, positions in bytes; no list of the pieces
+// is made, as those of a text of short lines take many times its size.
 // ---------------------------------------------------------------------------
 
-/// Sliding-window ranges over `chars`. Every index in `0..chars.len()` is
-/// covered by at least one range; consecutive ranges overlap by up to
-/// `overlap` chars; each range has at most `chunk_size` chars.
-fn fixed_ranges(chars: &[char], chunk_size: usize, overlap: usize) -> Vec<(usize, usize)> {
-    let n = chars.len();
-    let mut ranges = Vec::new();
-    let mut start = 0;
-    while start < n {
-        if n - start <= chunk_size {
-            ranges.push((start, n));
-            break;
-        }
-        let end = start + chunk_size;
-        // Cut on whitespace, but never so early that the next window would not advance.
-        let lower = (start + (chunk_size / 2).max(overlap + 1)).min(end);
-        let cut = (lower..=end)
+/// Sliding windows over `text`, as byte ranges. Every char is covered by at least one;
+/// consecutive ones overlap by up to `overlap` chars; each has at most `chunk_size`.
+fn fixed_ranges(
+    text: &str,
+    chunk_size: usize,
+    overlap: usize,
+) -> impl Iterator<Item = (usize, usize)> {
+    // Cut on whitespace, but never so early that the next window would not advance.
+    let shortest = (chunk_size / 2).max(overlap + 1).min(chunk_size);
+    let mut next = (!text.is_empty()).then_some(0);
+    std::iter::from_fn(move || {
+        let start = next.take()?;
+        let Some((len, _)) = text[start..].char_indices().nth(chunk_size) else {
+            return Some((start, text.len()));
+        };
+        let window = &text[start..start + len];
+        let cut = window
+            .char_indices()
             .rev()
-            .find(|&i| i > start && chars[i - 1].is_whitespace())
-            .unwrap_or(end);
-        ranges.push((start, cut));
-        start = cut - overlap;
-    }
-    ranges
+            .take(chunk_size - shortest + 1)
+            .find(|(_, c)| c.is_whitespace())
+            .map_or(len, |(at, c)| at + c.len_utf8());
+        let repeated = match overlap {
+            0 => cut,
+            n => window[..cut]
+                .char_indices()
+                .nth_back(n - 1)
+                .map_or(cut, |(at, _)| at),
+        };
+        next = Some(start + repeated);
+        Some((start, start + cut))
+    })
 }
 
-/// Split text into sentences: terminators `.`, `!`, `?` followed by whitespace
-/// (or end of text) end a sentence, as does any newline. Sentences are trimmed
-/// and empty ones dropped.
-fn split_sentences(text: &str) -> Vec<String> {
-    let chars: Vec<char> = text.chars().collect();
-    let mut out = Vec::new();
-    let mut current = String::new();
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        if c == '\n' {
-            push_unit(&mut out, &mut current);
-        } else {
-            current.push(c);
-            if matches!(c, '.' | '!' | '?') {
-                let next_is_terminator = chars
-                    .get(i + 1)
-                    .is_some_and(|n| matches!(n, '.' | '!' | '?'));
-                let ends = chars.get(i + 1).is_none_or(|n| n.is_whitespace());
-                if !next_is_terminator && ends {
-                    push_unit(&mut out, &mut current);
-                }
+/// Sentences of `text`: terminators `.`, `!`, `?` followed by whitespace (or end of text)
+/// end a sentence, as does any newline. Sentences are trimmed and empty ones dropped.
+fn sentences(text: &str) -> impl Iterator<Item = &str> {
+    let of_line = |line| {
+        let mut rest: &str = line;
+        std::iter::from_fn(move || {
+            let end = rest
+                .match_indices(['.', '!', '?'])
+                .map(|(at, _)| at + 1)
+                .find(|&end| rest[end..].starts_with(char::is_whitespace))
+                .unwrap_or(rest.len());
+            let (sentence, after) = rest.split_at(end);
+            rest = after;
+            (end > 0).then_some(sentence)
+        })
+    };
+    let all = text.split('\n').flat_map(of_line).map(str::trim);
+    all.filter(|s| !s.is_empty())
+}
+
+/// Paragraphs of `text`, split on blank (whitespace-only) lines, with `\n` line ends.
+fn paragraphs(text: &str) -> impl Iterator<Item = Cow<'_, str>> {
+    let mut at = 0;
+    let mut lines = text.split_inclusive('\n');
+    std::iter::from_fn(move || {
+        let mut start = None;
+        for line in lines.by_ref() {
+            let from = at;
+            at += line.len();
+            if !line.trim().is_empty() {
+                start.get_or_insert(from);
+            } else if let Some(start) = start {
+                return Some(&text[start..from]);
             }
         }
-        i += 1;
-    }
-    push_unit(&mut out, &mut current);
-    out
-}
-
-/// Split text into paragraphs on blank (whitespace-only) lines.
-fn split_paragraphs(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut current = String::new();
-    for line in text.lines() {
-        if line.trim().is_empty() {
-            push_unit(&mut out, &mut current);
-        } else {
-            if !current.is_empty() {
-                current.push('\n');
-            }
-            current.push_str(line);
-        }
-    }
-    push_unit(&mut out, &mut current);
-    out
-}
-
-fn push_unit(out: &mut Vec<String>, current: &mut String) {
-    let trimmed = current.trim();
-    if !trimmed.is_empty() {
-        out.push(trimmed.to_owned());
-    }
-    current.clear();
-}
-
-/// Hard-split any unit longer than `chunk_size` (whitespace-aware, no overlap).
-fn cap_units(units: Vec<String>, chunk_size: usize) -> Vec<String> {
-    let mut out = Vec::with_capacity(units.len());
-    for unit in units {
-        let chars: Vec<char> = unit.chars().collect();
-        if chars.len() <= chunk_size {
-            out.push(unit);
-            continue;
-        }
-        for (s, e) in fixed_ranges(&chars, chunk_size, 0) {
-            let piece: String = chars[s..e].iter().collect();
-            let piece = piece.trim();
-            if !piece.is_empty() {
-                out.push(piece.to_owned());
-            }
-        }
-    }
-    out
+        start.map(|start| &text[start..])
+    })
+    .map(|paragraph| match paragraph.trim() {
+        p if p.contains("\r\n") => Cow::Owned(p.replace("\r\n", "\n")),
+        p => Cow::Borrowed(p),
+    })
 }
 
 /// A packed chunk: its text plus how many leading chars came from the overlap
@@ -244,167 +222,167 @@ struct Packed {
 
 /// Trailing `overlap` chars of `text`, advanced to the next word boundary so the
 /// prefix never starts mid-word.
-fn tail_overlap(text: &str, overlap: usize) -> String {
+fn tail_overlap(text: &str, overlap: usize) -> &str {
     if overlap == 0 {
-        return String::new();
+        return "";
     }
-    let chars: Vec<char> = text.chars().collect();
-    if chars.len() <= overlap {
-        return text.to_owned();
-    }
-    let start = chars.len() - overlap;
-    let tail = &chars[start..];
-    // If we landed inside a word, skip to the next whitespace.
-    let adjusted = if chars[start - 1].is_whitespace() {
-        tail
-    } else {
-        match tail.iter().position(|c| c.is_whitespace()) {
-            Some(ws) => &tail[ws..],
-            None => &[],
-        }
+    let Some((start, _)) = text.char_indices().nth_back(overlap - 1) else {
+        return text;
     };
-    adjusted.iter().collect::<String>().trim_start().to_owned()
+    let (before, tail) = text.split_at(start);
+    // If we landed inside a word, skip to the next whitespace.
+    let adjusted = match before.chars().next_back() {
+        None => return text,
+        Some(c) if c.is_whitespace() => tail,
+        Some(_) => tail.find(char::is_whitespace).map_or("", |at| &tail[at..]),
+    };
+    adjusted.trim_start()
 }
 
-/// Greedily pack units (each ≤ `chunk_size` chars) into chunks of at most
-/// `chunk_size` chars, joined by `sep`, seeding each new chunk with the
-/// trailing overlap of the previous one.
-///
-/// Each chunk's text is charged to `budget` before it is started.
-fn pack_units(
-    units: &[String],
-    sep: &str,
-    chunk_size: usize,
-    overlap: usize,
-    budget: &mut DecodeBudget,
-) -> Result<Vec<Packed>, PluginError> {
-    let sep_len = sep.chars().count();
-    let mut chunks: Vec<Packed> = Vec::new();
-    let mut cur = String::new();
-    let mut cur_len = 0usize;
-    let mut cur_overlap = 0usize;
-    let mut cur_units = 0usize;
+/// Greedily packs units into chunks of at most `chunk_size` chars, joined by `sep`,
+/// seeding each new chunk with the trailing overlap of the previous one.
+struct Packer<'a> {
+    sep: &'a str,
+    sep_len: usize,
+    cfg: &'a Config,
+    chunks: Vec<Packed>,
+    current: String,
+    len: usize,
+    overlap_len: usize,
+    units: usize,
+}
 
-    for unit in units {
+impl<'a> Packer<'a> {
+    fn new(sep: &'a str, cfg: &'a Config) -> Self {
+        Self {
+            sep,
+            sep_len: sep.chars().count(),
+            cfg,
+            chunks: Vec::new(),
+            current: String::new(),
+            len: 0,
+            overlap_len: 0,
+            units: 0,
+        }
+    }
+
+    /// Add `unit`, cut if it is longer than a chunk (whitespace-aware, no overlap).
+    fn add(&mut self, unit: &str, room: &mut Room) -> Result<(), PluginError> {
+        for (start, end) in fixed_ranges(unit, self.cfg.chunk_size, 0) {
+            let piece = unit[start..end].trim();
+            if !piece.is_empty() {
+                self.push(piece, room)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn push(&mut self, unit: &str, room: &mut Room) -> Result<(), PluginError> {
         let unit_len = unit.chars().count();
-        budget.add_bytes((sep.len() + unit.len()) as u64)?;
-        let joined_len = if cur.is_empty() {
+        room.take_text(self.sep.len() + unit.len())?;
+        let joined_len = if self.current.is_empty() {
             unit_len
         } else {
-            cur_len + sep_len + unit_len
+            self.len + self.sep_len + unit_len
         };
-        if cur_units > 0 && joined_len > chunk_size {
-            chunks.push(Packed {
-                text: std::mem::take(&mut cur),
-                overlap_len: cur_overlap,
-            });
+        if self.units > 0 && joined_len > self.cfg.chunk_size {
+            self.end_chunk(room)?;
             // Seed the next chunk with the previous tail, shrunk so the unit still fits.
-            let last = &chunks[chunks.len() - 1].text;
-            let mut prefix = tail_overlap(last, overlap);
+            let last = self.chunks.last().map_or("", |c| c.text.as_str());
+            let mut prefix = tail_overlap(last, self.cfg.overlap);
             let mut prefix_len = prefix.chars().count();
-            let room = chunk_size.saturating_sub(unit_len + sep_len);
-            if prefix_len > room {
-                prefix = tail_overlap(&prefix, room);
+            let left = self.cfg.chunk_size.saturating_sub(unit_len + self.sep_len);
+            if prefix_len > left {
+                prefix = tail_overlap(prefix, left);
                 prefix_len = prefix.chars().count();
             }
-            budget.add_bytes(prefix.len() as u64)?;
-            cur_overlap = prefix_len;
-            cur_len = prefix_len;
-            cur = prefix;
-            cur_units = 0;
+            room.take_text(prefix.len())?;
+            self.current.push_str(prefix);
+            self.overlap_len = prefix_len;
+            self.len = prefix_len;
+            self.units = 0;
         }
-        if !cur.is_empty() {
-            cur.push_str(sep);
-            cur_len += sep_len;
+        if !self.current.is_empty() {
+            self.current.push_str(self.sep);
+            self.len += self.sep_len;
         }
-        cur.push_str(unit);
-        cur_len += unit_len;
-        cur_units += 1;
+        self.current.push_str(unit);
+        self.len += unit_len;
+        self.units += 1;
+        Ok(())
     }
-    if cur_units > 0 {
-        chunks.push(Packed {
-            text: cur,
-            overlap_len: cur_overlap,
-        });
-    }
-    Ok(chunks)
-}
 
-/// Merge a trailing chunk shorter than `min_chunk_size` into the previous one.
-fn merge_short_tail(mut chunks: Vec<Packed>, sep: &str, min_chunk_size: usize) -> Vec<String> {
-    if chunks.len() >= 2 {
-        let last_len = chunks[chunks.len() - 1].text.chars().count();
-        if last_len < min_chunk_size
-            && let Some(last) = chunks.pop()
+    fn end_chunk(&mut self, room: &mut Room) -> Result<(), PluginError> {
+        room.take_chunk()?;
+        let mut text = std::mem::take(&mut self.current);
+        text.shrink_to_fit();
+        self.chunks.push(Packed {
+            text,
+            overlap_len: self.overlap_len,
+        });
+        Ok(())
+    }
+
+    /// The chunks, a trailing one shorter than `min_chunk_size` merged into the previous.
+    fn finish(mut self, room: &mut Room) -> Result<Vec<String>, PluginError> {
+        if self.units > 0 {
+            self.end_chunk(room)?;
+        }
+        let mut chunks = self.chunks;
+        if chunks.len() >= 2
+            && let Some(last) = chunks.pop_if(|c| c.text.chars().count() < self.cfg.min_chunk_size)
             && let Some(prev) = chunks.last_mut()
         {
-            let fresh: String = last.text.chars().skip(last.overlap_len).collect();
-            let fresh = fresh.trim_start();
+            let fresh = last.text.char_indices().nth(last.overlap_len);
+            let fresh = fresh.map_or("", |(at, _)| last.text[at..].trim_start());
             if !fresh.is_empty() {
-                prev.text.push_str(sep);
+                prev.text.push_str(self.sep);
                 prev.text.push_str(fresh);
             }
         }
+        Ok(chunks.into_iter().map(|p| p.text).collect())
     }
-    chunks.into_iter().map(|p| p.text).collect()
 }
 
-/// Chunk `content` according to `cfg`, charging the text of the chunks to `budget`.
-fn chunk_text(
-    content: &str,
-    cfg: &Config,
-    budget: &mut DecodeBudget,
-) -> Result<Vec<String>, PluginError> {
-    let trimmed = content.trim();
-    if trimmed.is_empty() {
-        return Ok(Vec::new());
-    }
-    if trimmed.chars().count() <= cfg.chunk_size {
-        budget.add_bytes(trimmed.len() as u64)?;
-        return Ok(vec![trimmed.to_owned()]);
-    }
-    let chunks = match cfg.strategy {
+/// Chunk `content`, longer than a chunk and without blanks around, according to `cfg`. The
+/// chunks are charged to `room`.
+fn chunk_text(content: &str, cfg: &Config, room: &mut Room) -> Result<Vec<String>, PluginError> {
+    match cfg.strategy {
         Strategy::Fixed => {
-            let chars: Vec<char> = trimmed.chars().collect();
-            let mut ranges = fixed_ranges(&chars, cfg.chunk_size, cfg.overlap);
-            if ranges.len() >= 2 {
-                let (ls, le) = ranges[ranges.len() - 1];
-                if le - ls < cfg.min_chunk_size {
-                    ranges.pop();
-                    if let Some(prev) = ranges.last_mut() {
-                        prev.1 = le;
-                    }
-                }
-            }
             let mut chunks = Vec::new();
-            for (s, e) in ranges {
-                let piece = &chars[s..e];
-                budget.add_bytes(piece.iter().map(|c| c.len_utf8() as u64).sum())?;
-                let text = piece.iter().collect::<String>().trim().to_owned();
+            let mut ranges = fixed_ranges(content, cfg.chunk_size, cfg.overlap).peekable();
+            while let Some((start, mut end)) = ranges.next() {
+                // A last one that is too short is merged into this one.
+                let short_tail = |&(s, e): &(usize, usize)| {
+                    e == content.len() && content[s..e].chars().count() < cfg.min_chunk_size
+                };
+                if let Some((_, tail_end)) = ranges.next_if(short_tail) {
+                    end = tail_end;
+                }
+                let text = content[start..end].trim();
                 if !text.is_empty() {
-                    chunks.push(text);
+                    room.take_text(text.len())?;
+                    room.take_chunk()?;
+                    chunks.push(text.to_owned());
                 }
             }
-            chunks
+            Ok(chunks)
         }
         Strategy::Sentence => {
-            let units = cap_units(split_sentences(trimmed), cfg.chunk_size);
-            merge_short_tail(
-                pack_units(&units, " ", cfg.chunk_size, cfg.overlap, budget)?,
-                " ",
-                cfg.min_chunk_size,
-            )
+            let mut packer = Packer::new(" ", cfg);
+            for sentence in sentences(content) {
+                packer.add(sentence, room)?;
+            }
+            packer.finish(room)
         }
         Strategy::Paragraph => {
-            let units = cap_units(split_paragraphs(trimmed), cfg.chunk_size);
-            merge_short_tail(
-                pack_units(&units, "\n\n", cfg.chunk_size, cfg.overlap, budget)?,
-                "\n\n",
-                cfg.min_chunk_size,
-            )
+            let mut packer = Packer::new("\n\n", cfg);
+            for paragraph in paragraphs(content) {
+                packer.add(&paragraph, room)?;
+            }
+            packer.finish(room)
         }
-    };
-    Ok(chunks)
+    }
 }
 
 /// Looks for texts in a document's content, in linear time overall.
@@ -448,37 +426,119 @@ impl<'a> Finder<'a> {
     }
 }
 
-/// What a document takes, counted two ways.
+/// What a document takes: here, and in the next step, which reads its JSON next to it.
 #[derive(Debug, Clone, Copy, Default)]
 struct Size {
-    /// In the unit of the [`DecodeBudget`], which draws it twice from the worker's
-    /// memory: the decoded size a parser counts, or half of `memory` when that is more.
-    weight: u64,
-    /// As the allocator hands it out.
     memory: u64,
+    json: u64,
 }
 
 impl Size {
-    fn of(doc: &Document) -> Self {
-        let memory = document_size(doc);
-        let texts = [Some(&doc.id), Some(&doc.content), doc.title.as_ref()];
-        let texts: usize = texts.into_iter().flatten().map(String::len).sum();
-        let fields = doc.fields.iter().map(entry_size).sum::<u64>();
-        let extra = doc.meta.extra.iter().map(entry_size).sum::<u64>();
+    fn new(memory: u64, doc: &Document) -> Self {
+        let mut json = Length(0);
+        // Writing to a counter cannot fail.
+        let _ = serde_json::to_writer(&mut json, doc);
         Self {
-            weight: (texts as u64 + fields + extra).max(memory / 2),
             memory,
+            json: json.0,
         }
     }
 
     fn add(&mut self, other: Self) {
-        self.weight = self.weight.saturating_add(other.weight);
         self.memory = self.memory.saturating_add(other.memory);
+        self.json = self.json.saturating_add(other.json);
+    }
+
+    fn both(self) -> u64 {
+        self.memory.saturating_add(self.json)
     }
 }
 
-fn entry_size((key, value): (&String, &Value)) -> u64 {
-    std::mem::size_of::<String>() as u64 + key.len() as u64 + decoded_size(value)
+/// Counts what is written to it.
+struct Length(u64);
+
+impl io::Write for Length {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0 += buf.len() as u64;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The memory left for the chunks next to the documents they are cut from.
+///
+/// Both together stay within the memory a step may hold, and so do the chunks and their
+/// JSON in the next step. Documents of one chunk each always pass: they were let through
+/// by the step that made them, and take little more.
+struct Room {
+    budget: DecodeBudget,
+    limits: DecodeLimits,
+    /// The documents the step was given.
+    input: Size,
+    /// JSON of the chunks' texts.
+    json: u64,
+    chunks: u64,
+}
+
+impl Room {
+    fn new(budget: DecodeBudget, limits: DecodeLimits, input: Size) -> Self {
+        Self {
+            budget,
+            limits,
+            input,
+            json: 0,
+            chunks: 0,
+        }
+    }
+
+    /// Fail unless there is room for `more` than what was taken.
+    fn check(&self, more: Size) -> Result<(), PluginError> {
+        let most = |input: u64| {
+            let grown = input.saturating_add(self.limits.max_decoded_bytes / 8);
+            self.limits.max_memory().max(grown)
+        };
+        let taken = Size {
+            memory: self.budget.held(),
+            json: self.json,
+        };
+        let mut all = self.input;
+        all.add(taken);
+        all.add(more);
+        if all.memory > most(self.input.memory) || all.both() > most(self.input.both()) {
+            return self.budget.check_memory(u64::MAX);
+        }
+        Ok(())
+    }
+
+    fn take(&mut self, more: Size) -> Result<(), PluginError> {
+        self.check(more)?;
+        self.json += more.json;
+        self.budget.hold(more.memory)
+    }
+
+    fn take_text(&mut self, len: usize) -> Result<(), PluginError> {
+        self.take(Size {
+            memory: len as u64,
+            json: len as u64,
+        })
+    }
+
+    /// Take what a chunk needs beside its text, and leave enough for the documents the
+    /// chunks will be: a list of tiny ones is cheap, the documents are not.
+    fn take_chunk(&mut self) -> Result<(), PluginError> {
+        self.chunks += 1;
+        self.check(Size {
+            memory: self.chunks * (DOCUMENT_BYTES + 2 * text_memory(1)),
+            json: self.chunks * DOCUMENT_JSON_BYTES,
+        })?;
+        self.take(Size {
+            memory: std::mem::size_of::<Packed>() as u64 + text_memory(0),
+            json: 0,
+        })
+    }
 }
 
 /// Whether `value` is a text longer than a chunk.
@@ -532,13 +592,9 @@ struct Cut {
 }
 
 impl Cut {
-    /// Cut `doc`, whose content is not blank. The texts are charged to `budget`.
-    fn new(
-        doc: &mut Document,
-        cfg: &Config,
-        budget: &mut DecodeBudget,
-    ) -> Result<Self, PluginError> {
-        let before = Size::of(doc);
+    /// Cut `doc`, whose content is not blank. The texts are charged to `room`.
+    fn new(doc: &mut Document, cfg: &Config, room: &mut Room) -> Result<Self, PluginError> {
+        let before = Size::new(document_memory(doc), doc);
         let trimmed = doc.content.trim();
         let (texts, content) = if trimmed.chars().nth(cfg.chunk_size).is_none() {
             if trimmed.len() < doc.content.len() {
@@ -546,7 +602,7 @@ impl Cut {
             }
             (None, String::new())
         } else {
-            let texts = chunk_text(trimmed, cfg, budget)?;
+            let texts = chunk_text(trimmed, cfg, room)?;
             (Some(texts), std::mem::take(&mut doc.content))
         };
         if !cfg.keep_parent_fields {
@@ -574,38 +630,16 @@ impl Cut {
     /// What the chunks take beside their texts and beyond what the document did: they
     /// take its place.
     fn growth(&self, doc: &Document) -> Size {
-        let one = Size::of(doc);
+        let one = Size::new(document_size(doc), doc);
         let chunks = self.len() as u64;
         Size {
-            weight: (one.weight.saturating_mul(chunks)).saturating_sub(self.before.weight),
             memory: (one.memory.saturating_mul(chunks)).saturating_sub(self.before.memory),
+            json: match self.texts {
+                Some(_) => (one.json.saturating_mul(chunks)).saturating_sub(self.before.json),
+                None => 0,
+            },
         }
     }
-}
-
-/// Fail unless the chunks may take `more` than what `budget` has counted, next to the
-/// `input` bytes the documents came with.
-///
-/// The limit is what the chunks add to the documents, which the previous step was allowed
-/// to make; both together stay within the memory a step at its limit takes. Documents of
-/// one chunk each, which add next to nothing, always pass.
-fn check_room(
-    budget: &DecodeBudget,
-    limits: DecodeLimits,
-    input: u64,
-    more: Size,
-) -> Result<(), PluginError> {
-    budget.check_bytes(more.weight)?;
-    let max = limits.max_decoded_bytes;
-    let most = max.saturating_mul(2).max(input.saturating_add(max / 8));
-    if input
-        .saturating_add(budget.bytes())
-        .saturating_add(more.memory)
-        > most
-    {
-        return budget.check_bytes(u64::MAX);
-    }
-    Ok(())
 }
 
 /// Turn `docs` into their chunks, in place: the list and the last copy of each document
@@ -616,18 +650,20 @@ fn build_chunks(
     cuts: Vec<Cut>,
 ) -> Result<Vec<Document>, PluginError> {
     let total = cuts.iter().map(Cut::len).sum::<usize>();
+    // The contents they were cut from make room for the copies.
+    let cuts: Vec<_> = cuts.into_iter().map(|cut| cut.texts).collect();
     docs.reserve_exact(total.saturating_sub(docs.len()));
     docs.resize_with(total, Document::default);
     // From the end, so that no chunk lands on a document still to come.
     let mut free = total;
-    for (i, cut) in cuts.into_iter().enumerate().rev() {
+    for (i, texts) in cuts.into_iter().enumerate().rev() {
         ctx.check_cancelled()?;
         if i > 0 && i.is_multiple_of(HEARTBEAT_EVERY) {
             ctx.heartbeat(format!("{NAME}: {} of {total} chunks", total - free));
         }
         let mut doc = std::mem::take(&mut docs[i]);
         let id = doc.id.clone();
-        let texts = match cut.texts {
+        let texts = match texts {
             Some(texts) => texts,
             None => vec![std::mem::take(&mut doc.content)],
         };
@@ -661,8 +697,12 @@ fn chunk_input(
         other => other.into_documents()?,
     };
     docs.retain(|d| !d.content.trim().is_empty());
-    let input = docs.iter().map(document_size).sum();
-    let mut budget = DecodeBudget::new(limits, NAME).with_memory(ctx.memory().clone());
+    let mut input = Size::default();
+    for doc in &docs {
+        input.add(Size::new(document_memory(doc), doc));
+    }
+    let budget = DecodeBudget::new(limits, NAME).with_memory(ctx.memory().clone());
+    let mut room = Room::new(budget, limits, input);
 
     let mut cuts = Vec::with_capacity(docs.len());
     let mut growth = Size::default();
@@ -673,11 +713,7 @@ fn chunk_input(
         if i > 0 && i.is_multiple_of(HEARTBEAT_EVERY) {
             ctx.heartbeat(format!("{NAME}: {i}/{count} documents"));
         }
-        let scratch = doc.content.len() as u64 * SCRATCH_PER_BYTE;
-        ctx.memory().grow_blocking(scratch)?;
-        let cut = Cut::new(doc, cfg, &mut budget)?;
-        ctx.memory().shrink(scratch);
-        check_room(&budget, limits, input, Size::default())?;
+        let cut = Cut::new(doc, cfg, &mut room)?;
         let copied = long_bytes(&doc.fields, cfg).saturating_mul(cut.len() as u64);
         if copied > MAX_COPIED_TEXT {
             left_out += leave_out_held(&mut doc.fields, &cut.content, cfg);
@@ -688,7 +724,7 @@ fn chunk_input(
 
     // Many documents that each pass can still be too much together. Then all of them leave
     // their long texts out, so that a batch does not come out half with and half without.
-    if check_room(&budget, limits, input, growth).is_err() {
+    if room.check(growth).is_err() {
         growth = Size::default();
         for (doc, cut) in docs.iter_mut().zip(&cuts) {
             ctx.check_cancelled()?;
@@ -697,7 +733,7 @@ fn chunk_input(
             }
             growth.add(cut.growth(doc));
         }
-        check_room(&budget, limits, input, growth).map_err(|e| explain(e, &docs))?;
+        room.check(growth).map_err(|e| explain(e, &docs))?;
     }
     if left_out > 0 {
         tracing::info!(
@@ -707,7 +743,7 @@ fn chunk_input(
             "left long texts that the content repeats out of the chunks"
         );
     }
-    budget.add_bytes(growth.weight)?;
+    room.take(growth)?;
     build_chunks(ctx, docs, cuts)
 }
 
@@ -825,8 +861,11 @@ mod tests {
     }
 
     fn chunks_of(content: &str, cfg: &Config) -> Vec<String> {
-        let mut budget = DecodeBudget::new(DecodeLimits::default(), NAME);
-        chunk_text(content, cfg, &mut budget).unwrap()
+        chunk_text(content.trim(), cfg, &mut room(DecodeLimits::default())).unwrap()
+    }
+
+    fn room(limits: DecodeLimits) -> Room {
+        Room::new(DecodeBudget::new(limits, NAME), limits, Size::default())
     }
 
     fn small_limits(max_decoded_bytes: u64) -> DecodeLimits {
@@ -980,9 +1019,9 @@ mod tests {
     /// are too much together.
     #[tokio::test]
     async fn chunks_of_a_large_batch_leave_out_the_long_texts_the_content_holds() {
-        // 52 articles of 80 KB made 780 MB of copies with the default limits.
+        // 80 articles of 80 KB would make 1.1 GB of copies, and as much JSON.
         for (count, len, max) in [
-            (52, 80_000, DecodeLimits::default().max_decoded_bytes),
+            (80, 80_000, DecodeLimits::default().max_decoded_bytes),
             (40, 10_000, 4 * 1024 * 1024),
         ] {
             let mut docs: Vec<_> = (0..count).map(|_| record(len)).collect();
@@ -998,6 +1037,63 @@ mod tests {
         }
     }
 
+    /// Texts copied on every chunk count for the memory they take, not for their share of
+    /// the decoded size: these take 18 MB, and as much again in JSON.
+    #[tokio::test]
+    async fn copies_that_fit_in_memory_are_kept() {
+        let docs: Vec<_> = (0..20)
+            .map(|i| {
+                let mut parent = record(20_000);
+                parent.id = format!("p{i}");
+                parent
+                    .fields
+                    .insert("html".into(), json!("<p>".repeat(6_700)));
+                parent
+            })
+            .collect();
+        let out = run_limited(docs, json!({}), 16 * 1024 * 1024)
+            .await
+            .unwrap();
+        assert!(out.len() > 800, "{}", out.len());
+        assert!(out.iter().all(|c| c.fields.contains_key("html")));
+    }
+
+    /// The pieces of a text of short lines take nothing, and a list of chunks too long to
+    /// become documents is refused before it is made.
+    #[test]
+    fn tiny_pieces_and_chunks_do_not_fill_the_memory() {
+        let limits = small_limits(8 * 1024 * 1024);
+        let lines = "a\n".repeat(2_000_000);
+        let mut taken = room(limits);
+        assert!(chunk_text(lines.trim(), &cfg(json!({})), &mut taken).is_ok());
+        assert!(taken.budget.held() < 6 * 1024 * 1024);
+
+        for strategy in ["fixed", "sentence"] {
+            let config = cfg(json!({"strategy": strategy, "chunk_size": 1, "overlap": 0}));
+            let mut taken = room(limits);
+            assert!(chunk_text(lines.trim(), &config, &mut taken).is_err());
+            assert!(taken.budget.held() < 3 * 1024 * 1024, "{strategy}");
+        }
+    }
+
+    /// The positions are in bytes and the sizes in chars.
+    #[test]
+    fn pieces_are_cut_where_they_should() {
+        let cut = |text: &'static str, size, overlap| {
+            let ranges = fixed_ranges(text, size, overlap);
+            ranges.map(|(s, e)| &text[s..e]).collect::<Vec<_>>()
+        };
+        assert_eq!(cut("éé éé éé", 4, 1), ["éé ", " éé ", " éé"]);
+        assert_eq!(cut("ééééé", 2, 1), ["éé", "éé", "éé", "éé"]);
+        assert_eq!(cut("", 2, 0), [""; 0]);
+        let found: Vec<_> = sentences("A. b... c!?\n v1.2 \n\nd").collect();
+        assert_eq!(found, ["A.", "b...", "c!?", "v1.2", "d"]);
+        let found: Vec<_> = paragraphs("\n a\r\nb \r\n \t\r\nc\nd").collect();
+        assert_eq!(found, ["a\nb", "c\nd"]);
+        assert_eq!(tail_overlap("één twéé dr", 5), "dr");
+        assert_eq!(tail_overlap("één", 3), "één");
+    }
+
     /// What a parser was allowed to make, the chunker takes: chunks replace the rows.
     #[tokio::test]
     async fn rows_of_one_chunk_each_are_never_refused() {
@@ -1010,7 +1106,7 @@ mod tests {
                 row
             })
             .collect();
-        let made: u64 = rows.iter().map(|r| Size::of(r).weight).sum();
+        let made: u64 = rows.iter().map(|r| document_size(r) / 2).sum();
         let out = run_limited(rows.clone(), json!({}), made).await.unwrap();
         assert_eq!(out.len(), rows.len());
         for (i, (chunk, row)) in out.iter().zip(&rows).enumerate() {
@@ -1406,7 +1502,7 @@ mod tests {
                 "Para three."
             ]
         );
-        assert_eq!(split_paragraphs(text).len(), 3);
+        assert_eq!(paragraphs(text).count(), 3);
     }
 
     #[test]
