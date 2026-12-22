@@ -32,7 +32,7 @@
 //! The numbers are estimates, not allocator truth: size the pool below the process limit.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -183,6 +183,7 @@ impl MemoryPool {
                 id,
                 shared: self.shared.clone(),
                 held: Mutex::new(0),
+                peak: AtomicU64::new(0),
                 cancelled,
                 wait,
                 refused: AtomicBool::new(false),
@@ -196,6 +197,8 @@ struct Lease {
     id: u64,
     shared: Arc<Shared>,
     held: Mutex<u64>,
+    /// The most it held at once.
+    peak: AtomicU64,
     cancelled: Arc<AtomicBool>,
     wait: Duration,
     /// A growth gave up waiting.
@@ -236,6 +239,7 @@ impl Lease {
         }
         state.used = used;
         *held = after;
+        self.peak.fetch_max(after, Ordering::Relaxed);
         true
     }
 
@@ -353,6 +357,13 @@ impl MemoryLease {
         self.inner.as_ref().map_or(0, |l| *l.held())
     }
 
+    /// The most bytes this lease held at once.
+    pub fn peak(&self) -> u64 {
+        self.inner
+            .as_ref()
+            .map_or(0, |l| l.peak.load(Ordering::Relaxed))
+    }
+
     /// Whether a growth of this lease gave up because the pool stayed full.
     pub fn was_refused(&self) -> bool {
         self.inner
@@ -446,6 +457,7 @@ mod tests {
         b.grow_blocking(80).unwrap();
         b.shrink(1_000);
         assert_eq!((pool.used(), b.held()), (0, 0));
+        assert_eq!(b.peak(), 100, "what was given back still counts");
     }
 
     #[test]

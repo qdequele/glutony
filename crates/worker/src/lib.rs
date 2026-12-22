@@ -14,6 +14,7 @@ pub mod connection;
 pub mod dag;
 pub mod egress_probe;
 pub mod fetch_guard;
+pub mod malloc;
 pub mod registry;
 pub mod source_activity;
 pub mod source_workflow;

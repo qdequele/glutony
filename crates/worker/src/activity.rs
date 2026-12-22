@@ -483,6 +483,16 @@ impl StepActivities {
         plugin_ctx: &PluginContext,
         input: StepActivityInput,
     ) -> Result<StepActivityOutput, PluginError> {
+        let result = self.step(plugin_ctx, input).await;
+        release_freed_memory(plugin_ctx.memory()).await;
+        result
+    }
+
+    async fn step(
+        &self,
+        plugin_ctx: &PluginContext,
+        input: StepActivityInput,
+    ) -> Result<StepActivityOutput, PluginError> {
         let started = Instant::now();
         let plugin = self.registry.resolve(&input.plugin)?;
         let manifest = plugin.manifest();
@@ -732,6 +742,17 @@ fn memory_wait(ctx: &ActivityContext) -> Duration {
     }
 }
 
+/// A step that never held this much leaves too little behind to be worth a trim.
+const TRIM_ABOVE: u64 = 64 * 1024 * 1024;
+
+/// Give what a large step freed back to the system while it still holds its share of the
+/// worker's memory: the next step to get that share allocates on top of what malloc kept.
+async fn release_freed_memory(memory: &MemoryLease) {
+    if memory.peak() >= TRIM_ABOVE {
+        let _ = tokio::task::spawn_blocking(crate::malloc::trim).await;
+    }
+}
+
 /// When a step that waited in vain for memory is tried again; `None` when that is not
 /// why it failed.
 fn memory_retry_delay(err: &PluginError, memory: &MemoryLease) -> Option<Duration> {
@@ -938,7 +959,9 @@ impl StepActivities {
         input: FanOutActivityInput,
     ) -> Result<FanOutActivityOutput, ActivityError> {
         let memory = self.memory.lease_waiting(Arc::default(), memory_wait(&ctx));
-        self.fan_out(input, &memory).await.map_err(|e| {
+        let result = self.fan_out(input, &memory).await;
+        release_freed_memory(&memory).await;
+        result.map_err(|e| {
             let retry_in = memory_retry_delay(&e, &memory);
             step_activity_error(e, 0, retry_in)
         })

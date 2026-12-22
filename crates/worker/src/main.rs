@@ -19,30 +19,8 @@ use tracing_subscriber::EnvFilter;
 
 fn main() -> anyhow::Result<()> {
     // Before the runtime starts its threads.
-    limit_malloc_arenas();
+    meili_ingest_worker::malloc::limit_arenas();
     run()
-}
-
-/// Let malloc use two arenas, unless the operator set `MALLOC_ARENA_MAX`.
-///
-/// glibc gives every thread its own arena, up to eight per core, and what a step frees
-/// stays in the arena of the thread it ran on: a worker that is within its memory budget
-/// can still grow past its limit. Other C libraries have no such arenas.
-fn limit_malloc_arenas() {
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    {
-        use std::ffi::c_int;
-        /// `M_ARENA_MAX` of glibc's `malloc.h`.
-        const M_ARENA_MAX: c_int = -8;
-        unsafe extern "C" {
-            fn mallopt(param: c_int, value: c_int) -> c_int;
-        }
-        if std::env::var_os("MALLOC_ARENA_MAX").is_none() {
-            // SAFETY: the signature is glibc's, both arguments are plain integers, and
-            // no other thread exists yet. A refusal (0) leaves malloc as it was.
-            unsafe { mallopt(M_ARENA_MAX, 2) };
-        }
-    }
 }
 
 #[tokio::main]

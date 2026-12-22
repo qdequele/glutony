@@ -50,7 +50,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use futures::StreamExt as _;
 use futures::stream::BoxStream;
-use meili_ingest_plugin_sdk::limits::NODE_BYTES;
+use meili_ingest_plugin_sdk::limits::{DOCUMENT_BYTES, NODE_BYTES, map_memory, text_memory};
 use meili_ingest_plugin_sdk::{
     Blob, ContentRef, Document, MemoryLease, PluginError, PluginInput, PluginOutput,
 };
@@ -1190,9 +1190,16 @@ impl BlobStore {
             return Ok(output);
         }
         let key = Self::spill_key(job_id, step_id, kind);
-        let bytes = serde_json::to_vec(&output)?;
-        tracing::debug!(job_id = %job_id, step_id = %step_id, ?kind, size = bytes.len(), key = %key, "spilling step output to blob store");
-        self.put(&key, Bytes::from(bytes)).await?;
+        let size = match output {
+            PluginOutput::Documents(docs) => self.put_documents(&key, docs).await?,
+            output => {
+                let bytes = serde_json::to_vec(&output)?;
+                let size = bytes.len();
+                self.put(&key, Bytes::from(bytes)).await?;
+                size
+            }
+        };
+        tracing::debug!(job_id = %job_id, step_id = %step_id, ?kind, size, key = %key, "spilled step output to blob store");
         Ok(PluginOutput::Ref(ContentRef::Staged {
             uri: key,
             mime: Some(SPILLED_OUTPUT_MIME.to_owned()),
@@ -1200,6 +1207,46 @@ impl BlobStore {
             origin: None,
             charset: None,
         }))
+    }
+
+    /// Write `PluginOutput::Documents(docs)` as JSON at `key` and return its size. The
+    /// documents are most of what a parsing step holds, and their JSON about as much
+    /// again: each is freed once serialized, and the JSON leaves a part at a time.
+    async fn put_documents(&self, key: &str, docs: Vec<Document>) -> Result<usize, BlobError> {
+        let mut size = 0;
+        let mut upload: Option<Upload> = None;
+        let mut json = br#"{"type":"documents","value":["#.to_vec();
+        for (i, doc) in docs.into_iter().enumerate() {
+            if i > 0 {
+                json.push(b',');
+            }
+            serde_json::to_writer(&mut json, &doc)?;
+            drop(doc);
+            if json.len() < SPOOL_PART {
+                continue;
+            }
+            let upload = match &mut upload {
+                Some(upload) => upload,
+                none => none.insert(Upload::start(self, key).await?),
+            };
+            let mut full = Bytes::from(std::mem::take(&mut json));
+            while full.len() >= SPOOL_PART {
+                size += SPOOL_PART;
+                upload.put_part(full.split_to(SPOOL_PART)).await?;
+            }
+            json = Vec::with_capacity(SPOOL_PART + SPOOL_PART / 8);
+            json.extend_from_slice(&full);
+        }
+        json.extend_from_slice(b"]}");
+        size += json.len();
+        match upload {
+            None => self.put(key, Bytes::from(json)).await?,
+            Some(mut upload) => {
+                upload.put_part(Bytes::from(json)).await?;
+                upload.complete().await?;
+            }
+        }
+        Ok(size)
     }
 
     /// Undo [`BlobStore::spill_output`]: a `Ref(Staged{ mime == SPILLED_OUTPUT_MIME })`
@@ -1638,8 +1685,8 @@ impl LeasedBuf {
     }
 }
 
-/// Size of the parts [`BlobStore::spool_ref`] uploads: above the 5 MiB minimum of S3,
-/// and all equal but the last, as R2 wants them.
+/// Size of the parts [`BlobStore::spool_ref`] and [`BlobStore::spill_output`] upload:
+/// above the 5 MiB minimum of S3, and all equal but the last, as R2 wants them.
 const SPOOL_PART: usize = 8 * 1024 * 1024;
 
 /// A multipart upload, aborted unless it completes: a store keeps (and bills) the parts
@@ -1656,10 +1703,10 @@ impl Upload {
         Ok(Self(Some(upload)))
     }
 
-    async fn put_part(&mut self, part: Vec<u8>) -> Result<(), BlobError> {
+    async fn put_part(&mut self, part: impl Into<PutPayload>) -> Result<(), BlobError> {
         if let Some(upload) = &mut self.0 {
             upload
-                .put_part(PutPayload::from(part))
+                .put_part(part.into())
                 .await
                 .map_err(BlobError::from_store)?;
         }
@@ -1689,30 +1736,90 @@ impl Drop for Upload {
     }
 }
 
-/// Estimated memory of the values `json` decodes to, without decoding it: its text,
-/// plus a node for every value and a `String` for every key, which a list of small
-/// numbers or empty objects is mostly made of.
+/// What a JSON object or array of a spilled output decodes to.
+#[derive(Clone, Copy)]
+enum Container {
+    /// A Rust struct: a document, its metadata, or the output around them.
+    Struct,
+    /// A list of structs.
+    Structs,
+    /// A map of free-form values (a document's `fields`, its metadata's `extra`, or an
+    /// object inside one), with its entries so far.
+    Map(usize),
+    /// A list inside a map.
+    Values,
+}
+
+/// Estimated memory a spilled output takes once decoded from `json`, without decoding it.
+/// Counts like [`document_size`](meili_ingest_plugin_sdk::limits::document_size): whole
+/// map nodes for every object of a document's fields, a block for every text.
 fn decoded_json_size(json: &[u8]) -> u64 {
-    let (mut values, mut keys) = (1u64, 0u64);
-    let (mut in_string, mut escaped) = (false, false);
-    for byte in json {
-        if in_string {
-            match byte {
-                _ if escaped => escaped = false,
-                b'\\' => escaped = true,
-                b'"' => in_string = false,
-                _ => {}
-            }
-            continue;
-        }
+    let mut size = 0;
+    let mut open: Vec<Container> = Vec::new();
+    // The last key of a struct, and whether the next string is a key.
+    let mut key: &[u8] = b"";
+    let mut at_key = false;
+    let mut at = 0;
+    while let Some(&byte) = json.get(at) {
+        at += 1;
+        let inside = open.last().copied().unwrap_or(Container::Struct);
         match byte {
-            b'"' => in_string = true,
-            b',' | b'[' | b'{' => values += 1,
-            b':' => keys += 1,
+            b'"' => {
+                let start = at;
+                while let Some(&b) = json.get(at)
+                    && b != b'"'
+                {
+                    at += if b == b'\\' { 2 } else { 1 };
+                }
+                let text = &json[start.min(json.len())..at.min(json.len())];
+                at += 1;
+                if at_key && matches!(inside, Container::Struct) {
+                    // Decoded into the struct itself.
+                    key = text;
+                } else {
+                    size += text_memory(text.len());
+                }
+                at_key = false;
+            }
+            b'{' => {
+                open.push(match inside {
+                    Container::Map(_) | Container::Values => Container::Map(0),
+                    Container::Struct if matches!(key, b"fields" | b"extra") => Container::Map(0),
+                    Container::Struct => Container::Struct,
+                    Container::Structs => {
+                        size += DOCUMENT_BYTES;
+                        Container::Struct
+                    }
+                });
+                at_key = true;
+            }
+            b'[' => open.push(match inside {
+                Container::Map(_) | Container::Values => {
+                    size += NODE_BYTES;
+                    Container::Values
+                }
+                Container::Struct | Container::Structs => Container::Structs,
+            }),
+            b',' => match inside {
+                Container::Values => size += NODE_BYTES,
+                Container::Structs => {}
+                Container::Struct | Container::Map(_) => at_key = true,
+            },
+            b':' => {
+                if let Some(Container::Map(entries)) = open.last_mut() {
+                    *entries += 1;
+                }
+            }
+            b'}' | b']' => {
+                if let Some(Container::Map(entries)) = open.pop() {
+                    size += map_memory(entries);
+                }
+                at_key = false;
+            }
             _ => {}
         }
     }
-    json.len() as u64 + values * NODE_BYTES + keys * std::mem::size_of::<String>() as u64
+    size
 }
 
 /// Longest filename extension kept in a staged upload's key.
@@ -2230,18 +2337,46 @@ mod tests {
     }
 
     #[test]
-    fn the_estimate_of_decoded_json_covers_small_values() {
-        use meili_ingest_plugin_sdk::limits::decoded_size;
-        for value in [
-            serde_json::json!(vec![1; 1000]),
-            serde_json::json!(vec![serde_json::json!({"a": {}, "b": [[], "x\"y,z"]}); 100]),
-            serde_json::json!("plain"),
+    fn the_estimate_of_a_spilled_output_is_what_its_documents_take() {
+        use meili_ingest_plugin_sdk::limits::document_size;
+        let mut nested = Document::with_id("a", "say \"hi\", {[:]} \\");
+        nested.title = Some("fields".into());
+        nested.meta.source = Some("extra".into());
+        nested.meta.extra = [("raw".to_owned(), serde_json::json!({"fields": [1, {}]}))].into();
+        nested.fields = serde_json::json!({
+            "tags": ["x", "y,z", [], null],
+            "deep": {"a": {"b": {"c": "d\"e"}}},
+            "none": {},
+            "wide": (0..40).map(|i| (format!("k{i}"), i.into())).collect::<serde_json::Map<_, _>>(),
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let row = |columns: usize| {
+            let mut doc = Document::with_id("catalogue_r1", "1 2 3");
+            doc.meta.filename = Some("catalogue.csv".into());
+            doc.fields = (0..columns).map(|i| (format!("c{i}"), i.into())).collect();
+            doc
+        };
+        for docs in [
+            vec![nested; 10],
+            vec![row(0); 50],
+            vec![row(2); 50],
+            vec![row(30); 50],
         ] {
-            let json = serde_json::to_vec(&value).unwrap();
+            let real: u64 = docs.iter().map(document_size).sum();
+            let json = serde_json::to_vec(&PluginOutput::Documents(docs.clone())).unwrap();
             let estimate = decoded_json_size(&json);
-            let actual = decoded_size(&value);
-            assert!(estimate >= actual, "{estimate} < {actual}");
-            assert!(estimate <= 3 * actual, "{estimate} vs {actual}");
+            assert!(estimate >= real, "{estimate} < {real}");
+            assert!(estimate <= real * 11 / 10, "{estimate} vs {real}");
+            // The branches of a fan-out are read back the same way.
+            let many = PluginOutput::Many(vec![PluginOutput::Documents(docs)]);
+            let nested = decoded_json_size(&serde_json::to_vec(&many).unwrap());
+            assert!(nested >= estimate, "{nested} < {estimate}");
+        }
+        // Cut short or not an output at all: an estimate, never a panic.
+        for json in [&b"\"a\\"[..], b"\"", b"]}", b"{\"fields\":{\"a", b""] {
+            decoded_json_size(json);
         }
     }
 
@@ -2773,6 +2908,31 @@ mod tests {
                 .is_ok()
         );
         assert_eq!(store.hydrate_output(spilled).await.unwrap(), output);
+    }
+
+    #[tokio::test]
+    async fn spilled_documents_are_written_in_parts_as_the_json_of_the_output() {
+        let store = BlobStore::memory();
+        let big = |id: &str, bytes: usize| Document::with_id(id, "é\"".repeat(bytes / 4));
+        for docs in [
+            vec![],
+            docs(3),
+            // Several documents per part, then one spanning several parts.
+            (0..20).map(|i| big(&format!("d{i}"), 1 << 20)).collect(),
+            vec![big("a", 3 * SPOOL_PART), big("b", 10)],
+        ] {
+            let output = PluginOutput::Documents(docs);
+            let json = serde_json::to_vec(&output).unwrap();
+            let job = Uuid::new_v4();
+            let spilled = store
+                .spill_output(job, "s", None, output.clone(), 0)
+                .await
+                .unwrap();
+            let key = BlobStore::staged_key(job, "steps/s/output.json");
+            let written = store.get(&key).await.unwrap();
+            assert!(written == json, "{} vs {}", written.len(), json.len());
+            assert!(store.hydrate_output(spilled).await.unwrap() == output);
+        }
     }
 
     /// A staged PDF of another job, and the JSON of a `PluginOutput` pointing at it.

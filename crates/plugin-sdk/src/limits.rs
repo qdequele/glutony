@@ -18,11 +18,12 @@ use crate::{Document, PluginError};
 /// Default of `PARSER_MAX_ROWS`.
 pub const DEFAULT_MAX_ROWS: u64 = 1_000_000;
 
-/// Default of `PARSER_MAX_DECODED_MB`, in bytes (640 MiB): a plain CSV of
-/// [`DEFAULT_MAX_ROWS`] rows and three columns takes about 600. The documents built from
-/// the values and the step output that carries them roughly double that at peak, which
-/// keeps one step inside a 2 GiB worker.
-pub const DEFAULT_MAX_DECODED_BYTES: u64 = 640 * 1024 * 1024;
+/// Default of `PARSER_MAX_DECODED_MB`, in bytes (704 MiB): a plain CSV of
+/// [`DEFAULT_MAX_ROWS`] rows and three columns takes about 675, one of 94 MiB and five
+/// columns or 48 MiB and thirty about 700. Allocated, that is up to 1.5 GiB while it is
+/// parsed and up to 1.6 GiB when the next step reads it back next to its JSON: one step
+/// stays inside a 2 GiB worker.
+pub const DEFAULT_MAX_DECODED_BYTES: u64 = 704 * 1024 * 1024;
 
 /// Bounds on one decode. See the [module docs](self).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,9 +47,13 @@ impl Default for DecodeLimits {
 /// Memory one decoded value node takes before its heap data.
 pub const NODE_BYTES: u64 = std::mem::size_of::<Value>() as u64;
 
-/// Estimated memory a decoded [`Value`] takes: one [`NODE_BYTES`] per node, plus
-/// the text of strings and object keys. It is what [`DecodeLimits::max_decoded_bytes`]
-/// is measured in.
+/// Size of a decoded [`Value`]: one [`NODE_BYTES`] per node, plus the text of strings
+/// and object keys. It is what [`DecodeLimits::max_decoded_bytes`] is measured in.
+///
+/// Not what the allocator hands out: maps are allocated by the node and texts by the
+/// block (see [`map_memory`], [`text_memory`]). A [`DecodeBudget`] draws twice this size
+/// from the worker's memory, which covers both; for memory that is not drawn twice, use
+/// [`document_size`].
 pub fn decoded_size(value: &Value) -> u64 {
     match value {
         Value::String(s) => NODE_BYTES + s.len() as u64,
@@ -66,8 +71,55 @@ pub fn decoded_size(value: &Value) -> u64 {
     }
 }
 
-/// Estimated memory a [`Document`] takes: the struct, its texts, its fields and its
-/// metadata.
+/// Memory the heap block of a text of `len` bytes takes: malloc adds a header of 8 bytes
+/// and hands out multiples of 16, 32 at least.
+pub fn text_memory(len: usize) -> u64 {
+    if len == 0 {
+        return 0;
+    }
+    (len as u64 + 8).next_multiple_of(16).max(32)
+}
+
+/// Memory the nodes of a JSON object of `entries` entries take, without the texts and
+/// nested values they point to.
+///
+/// The map is a B-tree whose nodes have room for eleven entries, all allocated at once:
+/// an object of one key takes as much as one of eleven. Entries come in order (a file's
+/// columns, the keys of a spilled output), and a full node is then split seven entries
+/// after the last split, so larger objects have about seven entries per node.
+pub fn map_memory(entries: usize) -> u64 {
+    const FULL: u64 = 11;
+    const LEAF: u64 =
+        FULL * (std::mem::size_of::<String>() + std::mem::size_of::<Value>()) as u64 + 24;
+    const INNER: u64 = LEAF + (FULL + 1) * std::mem::size_of::<usize>() as u64;
+    match entries as u64 {
+        0 => 0,
+        n if n <= FULL => LEAF,
+        n => {
+            let leaves = 1 + (n - FULL).div_ceil(7);
+            leaves * LEAF + leaves.div_ceil(7) * INNER
+        }
+    }
+}
+
+/// Heap memory `value` takes beside its own node.
+fn heap_memory(value: &Value) -> u64 {
+    match value {
+        Value::String(s) => text_memory(s.len()),
+        Value::Array(items) => items.iter().map(|v| NODE_BYTES + heap_memory(v)).sum(),
+        Value::Object(map) => object_memory(map.len(), map.iter()),
+        _ => 0,
+    }
+}
+
+/// Heap memory a map of `len` `entries` takes.
+fn object_memory<'a>(len: usize, entries: impl Iterator<Item = (&'a String, &'a Value)>) -> u64 {
+    let texts = entries.map(|(k, v)| text_memory(k.len()) + heap_memory(v));
+    map_memory(len) + texts.sum::<u64>()
+}
+
+/// Memory a [`Document`] takes, as the allocator hands it out: the struct, its texts, its
+/// fields and its metadata.
 pub fn document_size(doc: &Document) -> u64 {
     let meta = &doc.meta;
     let texts = [
@@ -79,26 +131,19 @@ pub fn document_size(doc: &Document) -> u64 {
         &meta.parent_id,
         &meta.language,
     ];
-    let pair = |(k, v): (&String, &Value)| {
-        std::mem::size_of::<String>() as u64 + k.len() as u64 + decoded_size(v)
-    };
+    let texts = texts.into_iter().flatten().chain([&doc.id, &doc.content]);
     DOCUMENT_BYTES
-        + (doc.id.len() + doc.content.len()) as u64
-        + texts
-            .into_iter()
-            .flatten()
-            .map(|t| t.len() as u64)
-            .sum::<u64>()
-        + doc.fields.iter().map(pair).sum::<u64>()
-        + meta.extra.iter().map(pair).sum::<u64>()
+        + texts.map(|t| text_memory(t.len())).sum::<u64>()
+        + object_memory(doc.fields.len(), doc.fields.iter())
+        + object_memory(meta.extra.len(), meta.extra.iter())
 }
 
 /// Memory one [`Document`] takes before its heap data.
 pub const DOCUMENT_BYTES: u64 = std::mem::size_of::<Document>() as u64;
 
-/// How much of the worker's memory pool one decoded byte takes: the values, then the
-/// documents and the serialized output built from them (see
-/// [`DEFAULT_MAX_DECODED_BYTES`]).
+/// How much of the worker's memory pool one decoded byte takes: map nodes are half
+/// empty, small texts take a whole block, and the input is still held next to what is
+/// built from it (see [`DEFAULT_MAX_DECODED_BYTES`]).
 const POOL_FACTOR: u64 = 2;
 
 /// The memory lease grows by at least this much at a time, so a decode loop does not
@@ -250,11 +295,35 @@ mod tests {
         };
         doc.fields.insert("k".into(), json!("vv"));
         doc.meta.section = Some("four".into());
-        let string = std::mem::size_of::<String>() as u64;
+        // Four short texts of one 32-byte block each, a longer one, and one map node.
         assert_eq!(
             document_size(&doc),
-            DOCUMENT_BYTES + 3 + 100 + 4 + (string + 1 + NODE_BYTES + 2)
+            DOCUMENT_BYTES + 4 * 32 + 112 + map_memory(1)
         );
+        doc.meta.extra.insert("k".into(), json!({"a": [1, 2]}));
+        assert_eq!(
+            document_size(&doc),
+            DOCUMENT_BYTES + 6 * 32 + 112 + 3 * map_memory(1) + 2 * NODE_BYTES
+        );
+    }
+
+    #[test]
+    fn an_object_takes_whole_map_nodes() {
+        assert_eq!(map_memory(0), 0);
+        // Eleven entries of 56 bytes and the node's own fields, in a 640-byte block.
+        assert_eq!(map_memory(1), 640);
+        assert_eq!(map_memory(11), 640);
+        // The twelfth splits the node in two, under a parent with twelve edges.
+        assert_eq!(map_memory(12), 2 * 640 + 736);
+        // Splits at 12, 19 and 26 entries.
+        assert_eq!(map_memory(30), 4 * 640 + 736);
+    }
+
+    #[test]
+    fn a_text_takes_a_whole_block() {
+        for (len, memory) in [(0, 0), (1, 32), (24, 32), (25, 48), (1000, 1008)] {
+            assert_eq!(text_memory(len), memory, "{len}");
+        }
     }
 
     #[test]

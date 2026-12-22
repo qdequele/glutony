@@ -1218,19 +1218,65 @@ mod tests {
     #[test]
     fn the_counted_size_covers_the_documents_built() {
         use meili_ingest_plugin_sdk::memory::MemoryPool;
-        let pool = MemoryPool::new(1 << 30);
-        let ctx = ActivityContext::noop().with_memory(pool.lease(Default::default()));
-        let mut data = String::from("id,name,price\n");
-        for i in 0..5_000 {
-            data.push_str(&format!("{i},product {i},{i}.5,extra\n"));
+        for columns in [3, 5, 12, 30] {
+            let pool = MemoryPool::new(1 << 30);
+            let ctx = ActivityContext::noop().with_memory(pool.lease(Default::default()));
+            let line = |cell: &dyn Fn(usize) -> String| {
+                (0..columns).map(cell).collect::<Vec<_>>().join(",") + "\n"
+            };
+            let mut data = line(&|c| format!("column {c}"));
+            for i in 0..5_000 {
+                data.push_str(&line(&|c| format!("item {i} {c}")));
+            }
+            let blob = Blob::new(data.into_bytes(), "text/csv", Some("p.csv".into()));
+            let docs = parse_csv(&ctx, &blob, &Config::default(), DecodeLimits::default()).unwrap();
+            let built: u64 = docs.iter().map(document_size).sum();
+            let drawn = pool.used();
+            // Twelve columns are the worst case: their map has just split its only node.
+            assert!(
+                drawn >= built / 10 * 9,
+                "{columns} columns: {drawn} < {built}"
+            );
+            assert!(drawn < built * 2, "{columns} columns: {drawn} vs {built}");
         }
-        let blob = Blob::new(data.into_bytes(), "text/csv", Some("p.csv".into()));
-        let docs = parse_csv(&ctx, &blob, &Config::default(), DecodeLimits::default()).unwrap();
-        let built: u64 = docs.iter().map(document_size).sum();
-        // Drawn at twice the decoded size, by steps of 1 MiB.
-        let drawn = pool.used() / 2;
-        assert!(drawn >= built, "{drawn} < {built}");
-        assert!(drawn < built * 11 / 10 + (1 << 20), "{drawn} vs {built}");
+    }
+
+    /// Run by hand (`--ignored`): these files, at the edge of what the default limits
+    /// take, went from upload to index in a worker capped at 2 GiB.
+    #[test]
+    #[ignore = "builds 700 MB of documents per file"]
+    fn large_ordinary_files_are_within_the_default_limits() {
+        let accepted = |header: &str, rows: usize, row: &dyn Fn(usize) -> String| {
+            let mut data = format!("{header}\n");
+            for i in 0..rows {
+                data.push_str(&row(i));
+                data.push('\n');
+            }
+            let blob = Blob::new(data.into_bytes(), "text/csv", Some("catalogue.csv".into()));
+            let ctx = ActivityContext::noop();
+            parse_csv(&ctx, &blob, &Config::default(), DecodeLimits::default()).map(|d| d.len())
+        };
+        let three = accepted("id,name,price", 1_000_000, &|i| {
+            format!("{i},product {i},{}.5", i % 1000)
+        });
+        assert_eq!(three.unwrap(), 1_000_000);
+        // 75 MiB of five columns.
+        let five = accepted("id,name,description,category,price", 543_000, &|i| {
+            format!(
+                "{i},product {i},{},category {},{}",
+                "d".repeat(100),
+                i % 50,
+                i % 1000
+            )
+        });
+        assert_eq!(five.unwrap(), 543_000);
+        // 30 MiB of thirty columns.
+        let header: Vec<String> = (0..30).map(|c| format!("c{c}")).collect();
+        let thirty = accepted(&header.join(","), 178_000, &|i| {
+            let cells: Vec<String> = (0..30).map(|c| (i * 31 + c * 977).to_string()).collect();
+            cells.join(",")
+        });
+        assert_eq!(thirty.unwrap(), 178_000);
     }
 
     #[tokio::test]
