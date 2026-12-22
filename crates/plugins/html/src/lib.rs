@@ -93,6 +93,10 @@ const CELL_TAGS: &[&str] = &["td", "th"];
 /// each of which nests the rest of the page one level deeper.
 const MAX_DEPTH: u32 = 4_096;
 
+/// Most ancestors walked to count depths again in one page ([`Depths`]). A page of
+/// [`MAX_DEPTH`] unclosed blocks, each moved up once, needs 17 million.
+const MAX_RECOUNT_STEPS: usize = 100_000_000;
+
 /// Most attributes one tag may carry. The tokenizer compares each new attribute with
 /// all the previous ones; real tags have a few dozen at most.
 const MAX_ATTRIBUTES: usize = 20_000;
@@ -100,14 +104,26 @@ const MAX_ATTRIBUTES: usize = 20_000;
 /// Most bytes handed to the parser between two looks at the tree and at cancellation.
 const PIECE_BYTES: usize = 64 * 1024;
 
-/// Memory one node of the parsed tree takes before its attributes: the node, its links
-/// to its parent, siblings and children, and its entry in the half-full map of [`Depths`].
-const TREE_NODE_BYTES: u64 = (std::mem::size_of::<Node>()
-    + 5 * std::mem::size_of::<usize>()
-    + 2 * std::mem::size_of::<(NodeId, u32)>()) as u64;
+/// Nodes of the tree between two cancellation checks.
+const CANCEL_CHECK_EVERY_NODES: usize = 1_000;
+
+/// Memory one node of the parsed tree takes before its attributes: the node, and its
+/// links to its parent, siblings and children.
+const TREE_NODE_BYTES: u64 =
+    (std::mem::size_of::<Node>() + 5 * std::mem::size_of::<usize>()) as u64;
+
+/// Memory the entry of a node takes in the half-full map of [`Depths`].
+const DEPTH_BYTES: u64 = 2 * std::mem::size_of::<(NodeId, u32)>() as u64;
 
 /// Memory one attribute takes: its qualified name and its value.
 const ATTRIBUTE_BYTES: u64 = std::mem::size_of::<(html5ever::QualName, StrTendril)>() as u64;
+
+/// What `bytes` of working memory count for in a [`DecodeBudget`]: half, because the
+/// budget draws everything twice from the worker's memory. What is decoded can take twice
+/// its size once allocated; this is what the allocator hands out already.
+fn working(bytes: u64) -> u64 {
+    bytes.div_ceil(2)
+}
 
 /// The HTML extractor plugin. Stateless; construct with [`HtmlExtractorPlugin::new`].
 #[derive(Debug, Clone, Default)]
@@ -447,13 +463,30 @@ impl PageParser {
 }
 
 /// How many nodes each node of the tree is nested in.
-#[derive(Default)]
+///
+/// Closing a misnested formatting tag moves the block inside it up, and what is added to
+/// that block later is then counted from where the block was: the depth is never too low,
+/// but it can be too high. So before a page is refused, the depth is counted again.
 struct Depths {
     /// Depth of the nodes that can have children.
     known: HashMap<NodeId, u32>,
+    /// Ancestors that may still be walked to count depths again.
+    recount: usize,
 }
 
 impl Depths {
+    fn new() -> Self {
+        Self {
+            known: HashMap::new(),
+            recount: MAX_RECOUNT_STEPS,
+        }
+    }
+
+    /// Whether a node just made is nested deeper than [`MAX_DEPTH`].
+    fn add_is_too_deep(&mut self, node: NodeRef<'_, Node>) -> bool {
+        self.add(node) > MAX_DEPTH && (self.recount == 0 || self.count_again(node) > MAX_DEPTH)
+    }
+
     /// Depth of a node just made: one more than its parent's. The parent is almost always
     /// known already; the few that a tag makes in another order are walked over.
     fn add(&mut self, node: NodeRef<'_, Node>) -> u32 {
@@ -465,11 +498,30 @@ impl Depths {
                 break;
             }
         }
-        if !matches!(node.value(), Node::Text(_) | Node::Comment(_)) {
+        if can_have_children(node) {
             self.known.insert(node.id(), depth);
         }
         depth
     }
+
+    /// The real depth of `node`, noted for it and its ancestors, so that the nodes added
+    /// next to it are right at once.
+    fn count_again(&mut self, node: NodeRef<'_, Node>) -> u32 {
+        let depth = node.ancestors().count();
+        self.recount = self.recount.saturating_sub(depth);
+        let depth = u32::try_from(depth).unwrap_or(u32::MAX);
+        let path = std::iter::once(node).chain(node.ancestors());
+        for (up, n) in (0..=depth).zip(path) {
+            if can_have_children(n) {
+                self.known.insert(n.id(), depth - up);
+            }
+        }
+        depth
+    }
+}
+
+fn can_have_children(node: NodeRef<'_, Node>) -> bool {
+    !matches!(node.value(), Node::Text(_) | Node::Comment(_))
 }
 
 /// Parse a page as [`Html::parse_document`] does, one tag at a time, so that it can be
@@ -486,7 +538,7 @@ fn parse_page(
 ) -> Result<Html, PluginError> {
     let bytes = source.as_bytes();
     let mut parser = PageParser::new();
-    let mut depths = Depths::default();
+    let mut depths = Depths::new();
     let mut start = 0;
     let mut nodes_seen = 0;
     while start < source.len() {
@@ -504,16 +556,14 @@ fn parse_page(
         let total = nodes.len();
         let added: Vec<_> = nodes.rev().take(total - nodes_seen).collect();
         nodes_seen = total;
-        let attributes: usize = added
+        let elements: u64 = added
             .iter()
             .filter_map(|n| n.value().as_element())
-            .map(|e| e.attrs.len())
+            .map(|e| DEPTH_BYTES + e.attrs.len() as u64 * ATTRIBUTE_BYTES)
             .sum();
-        budget.add_bytes(
-            added.len() as u64 * TREE_NODE_BYTES + attributes as u64 * ATTRIBUTE_BYTES,
-        )?;
+        budget.add_bytes(working(added.len() as u64 * TREE_NODE_BYTES + elements))?;
         // Oldest first, so that parents come before their children.
-        if added.iter().rev().any(|n| depths.add(*n) > MAX_DEPTH) {
+        if added.iter().rev().any(|n| depths.add_is_too_deep(*n)) {
             return Err(PluginError::InvalidInput(format!(
                 "{NAME}: the page nests more than {MAX_DEPTH} elements inside each other, the \
                  most this plugin parses; nothing was indexed. Close the tags the page leaves \
@@ -530,18 +580,73 @@ fn selector(css: &str) -> Result<Selector, PluginError> {
         .map_err(|e| PluginError::NonRetryable(format!("invalid selector {css:?}: {e}")))
 }
 
-/// Collapse all whitespace runs into single spaces and trim.
-fn collapse(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+/// Append `text` to `out` with all whitespace runs collapsed into single spaces, trimmed.
+///
+/// Word by word: a list of the words first would take many times the text when they are
+/// short.
+fn push_collapsed(text: &str, out: &mut String) {
+    for (i, word) in text.split_whitespace().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
 }
 
-/// Text of the first element matching `css`, collapsed; `None` when missing or blank.
-fn first_text(doc: &Html, css: &str) -> Result<Option<String>, PluginError> {
-    let sel = selector(css)?;
-    Ok(doc
-        .select(&sel)
-        .map(|e| collapse(&e.text().collect::<String>()))
-        .find(|t| !t.is_empty()))
+/// Text of the first of `elements` that is not blank, collapsed.
+///
+/// Elements can be nested in each other by the thousand, so no part of the page is read
+/// twice: what is inside a blank one is blank too.
+fn first_text<'a>(
+    ctx: &ActivityContext,
+    elements: impl Iterator<Item = ElementRef<'a>>,
+) -> Result<Option<String>, PluginError> {
+    let mut blank = HashSet::new();
+    for element in elements {
+        ctx.check_cancelled()?;
+        if blank.contains(&element.id()) {
+            continue;
+        }
+        if has_text(ctx, element, &mut blank)? {
+            let mut out = String::new();
+            push_collapsed(&element.text().collect::<String>(), &mut out);
+            return Ok(Some(out));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether there is more than whitespace under `root`. When there is not, the nodes
+/// below it that have children join `blank`, whose members are not looked into.
+fn has_text(
+    ctx: &ActivityContext,
+    root: ElementRef<'_>,
+    blank: &mut HashSet<NodeId>,
+) -> Result<bool, PluginError> {
+    let mut seen = Vec::new();
+    let mut next = root.first_child();
+    let mut visited = 0_usize;
+    while let Some(node) = next {
+        visited += 1;
+        if visited.is_multiple_of(CANCEL_CHECK_EVERY_NODES) {
+            ctx.check_cancelled()?;
+        }
+        if matches!(node.value(), Node::Text(t) if !t.trim().is_empty()) {
+            return Ok(true);
+        }
+        let below = node.first_child().filter(|_| !blank.contains(&node.id()));
+        if below.is_some() {
+            seen.push(node.id());
+        }
+        next = below.or_else(|| {
+            std::iter::once(node)
+                .chain(node.ancestors())
+                .take_while(|n| n.id() != root.id())
+                .find_map(|n| n.next_sibling())
+        });
+    }
+    blank.extend(seen);
+    Ok(false)
 }
 
 /// Elements matching `sel` that are still attached to the document, in document order.
@@ -588,8 +693,15 @@ fn remove_noise(doc: &mut Html) -> Result<(), PluginError> {
 /// Iterative on purpose: the parser puts no limit on nesting depth, and a walk that
 /// recursed once per level would overflow the thread stack (aborting the worker
 /// process) on a page of a few hundred thousand nested tags.
-fn append_text(node: NodeRef<'_, Node>, out: &mut String) {
-    for edge in node.traverse() {
+fn append_text(
+    ctx: &ActivityContext,
+    node: NodeRef<'_, Node>,
+    out: &mut String,
+) -> Result<(), PluginError> {
+    for (i, edge) in node.traverse().enumerate() {
+        if i.is_multiple_of(CANCEL_CHECK_EVERY_NODES) {
+            ctx.check_cancelled()?;
+        }
         match edge {
             Edge::Open(n) => match n.value() {
                 // Newlines inside a text node are plain whitespace in HTML; only
@@ -615,24 +727,29 @@ fn append_text(node: NodeRef<'_, Node>, out: &mut String) {
             }
         }
     }
+    Ok(())
 }
 
 /// Extract readable text under `root`: one line per block, whitespace collapsed
 /// within a line, blank lines dropped.
-fn text_of(root: NodeRef<'_, Node>) -> String {
+fn text_of(ctx: &ActivityContext, root: NodeRef<'_, Node>) -> Result<String, PluginError> {
     let mut raw = String::new();
-    append_text(root, &mut raw);
-    raw.lines()
-        .map(|line| {
-            line.split('\t')
-                .map(collapse)
-                .filter(|cell| !cell.is_empty())
-                .collect::<Vec<_>>()
-                .join("\t")
-        })
-        .filter(|line| !line.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n")
+    append_text(ctx, root, &mut raw)?;
+    let mut out = String::new();
+    for (i, line) in raw.lines().enumerate() {
+        if i.is_multiple_of(CANCEL_CHECK_EVERY_NODES) {
+            ctx.check_cancelled()?;
+        }
+        let mut separator = "\n";
+        for cell in line.split('\t').filter(|cell| !cell.trim().is_empty()) {
+            if !out.is_empty() {
+                out.push_str(separator);
+            }
+            push_collapsed(cell, &mut out);
+            separator = "\t";
+        }
+    }
+    Ok(out)
 }
 
 /// Unique, non-empty `href`s of the `<a>` elements under `root`, in document order.
@@ -669,23 +786,26 @@ fn content_root(doc: &Html) -> Result<Option<ElementRef<'_>>, PluginError> {
 /// CPU-bound, and may wait for memory: runs inside [`run_blocking`].
 fn extract(
     ctx: &ActivityContext,
-    blob: &Blob,
+    blob: Blob,
     cfg: &Config,
     limits: DecodeLimits,
 ) -> Result<Option<Document>, PluginError> {
-    let base = base_id(blob);
-    let mut meta = base_meta(blob);
+    let base = base_id(&blob);
+    let mut meta = base_meta(&blob);
     let mut budget = DecodeBudget::new(limits, NAME).with_memory(ctx.memory().clone());
-    budget.add_bytes(blob.data.len() as u64)?;
+    budget.add_bytes(working(blob.data.len() as u64))?;
     let source = decode_html(&blob.data, blob.charset.as_deref());
-    // The copy the tree's texts are made of, and the text extracted from it.
-    budget.add_bytes(2 * source.len() as u64)?;
+    drop(blob);
+    // The page and the texts of its tree; then, in place of the page and of the blob, the
+    // text extracted from them and the document.
+    budget.add_bytes(working(2 * source.len() as u64))?;
 
     let mut doc = parse_page(ctx, &source, &mut budget)?;
+    drop(source);
     ctx.check_cancelled()?;
 
     // Head-level information first: it may live inside elements we are about to drop.
-    let title_tag = first_text(&doc, "title")?;
+    let title_tag = first_text(ctx, doc.select(&selector("title")?))?;
     let description = if cfg.include_meta_description {
         first_attr(&doc, r#"meta[name="description" i]"#, "content")?
     } else {
@@ -704,12 +824,7 @@ fn extract(
 
     let title = match title_tag {
         Some(t) => Some(t),
-        None => {
-            let h1 = selector("h1")?;
-            live_select(&doc, &h1)
-                .map(|e| collapse(&e.text().collect::<String>()))
-                .find(|t| !t.is_empty())
-        }
+        None => first_text(ctx, live_select(&doc, &selector("h1")?))?,
     };
 
     let (content, links) = match content_root(&doc)? {
@@ -719,9 +834,9 @@ fn extract(
             } else {
                 Vec::new()
             };
-            (text_of(*root), links)
+            (text_of(ctx, *root)?, links)
         }
-        None => (text_of(doc.tree.root()), Vec::new()),
+        None => (text_of(ctx, doc.tree.root())?, Vec::new()),
     };
     ctx.heartbeat("html parsed");
 
@@ -748,7 +863,6 @@ fn extract(
         chars = document.content.len(),
         "extracted html"
     );
-    budget.add_document(&document)?;
     Ok(Some(document))
 }
 
@@ -792,7 +906,7 @@ impl Plugin for HtmlExtractorPlugin {
         let blob = input.into_bytes()?;
         let limits = self.limits;
         let ctx = ctx.clone();
-        let document = run_blocking(move || extract(&ctx, &blob, &cfg, limits)).await??;
+        let document = run_blocking(move || extract(&ctx, blob, &cfg, limits)).await??;
         Ok(PluginOutput::Documents(document.into_iter().collect()))
     }
 }
@@ -968,7 +1082,7 @@ mod tests {
                 let blob = Blob::new(html.into_bytes(), "text/html", None);
                 super::extract(
                     &ActivityContext::noop(),
-                    &blob,
+                    blob,
                     &Config::default(),
                     DecodeLimits::default(),
                 )
@@ -1020,6 +1134,73 @@ mod tests {
             let doc = extract(&html).await;
             assert_eq!(doc.content.lines().count(), 2_100, "{tag}");
             assert!(doc.content.ends_with("line 2099"), "{tag}");
+        }
+    }
+
+    /// Closing a formatting tag around an open block moves the block up. The page never
+    /// gets deeper, whatever is added to the block after that.
+    #[tokio::test]
+    async fn misnested_formatting_does_not_make_a_page_look_deep() {
+        let unit = "<b><i><u><s><div></b></i></u></s>x";
+        let doc = extract(&unit.repeat(900)).await;
+        assert_eq!(doc.content.matches('x').count(), 900);
+
+        let rows: String = (0..1_100)
+            .map(|i| format!("<b><i><u><div>row {i}</b></i></u>\n"))
+            .collect();
+        assert!(extract(&rows).await.content.ends_with("row 1099"));
+
+        let anchors: String = (0..2_100)
+            .map(|i| format!("<div><a name=s{i}>Section {i}\n"))
+            .collect();
+        let doc = extract(&anchors).await;
+        assert!(doc.content.ends_with("Section 2099"));
+    }
+
+    /// Each title holds all the following ones. The time a blank one takes must not grow
+    /// with what it holds, or these pages take minutes.
+    #[tokio::test]
+    async fn blank_titles_inside_each_other_are_read_once() {
+        let blanks = " ".repeat(8_000_000);
+        for open in ["<h1><div>", "<svg><title>"] {
+            let page = format!("<body>{}{blanks}</body>", open.repeat(1_300));
+            let started = std::time::Instant::now();
+            let ctx = ActivityContext::noop();
+            let out = HtmlExtractorPlugin::new()
+                .execute(&ctx, input(&page), serde_json::Value::Null)
+                .await
+                .unwrap();
+            assert!(out.into_documents().unwrap().is_empty());
+            assert!(started.elapsed().as_secs() < 30, "{:?}", started.elapsed());
+        }
+
+        let doc = extract("<body><h1> <h2><h1> <h1>T</h1></h1>text").await;
+        assert_eq!(doc.title.as_deref(), Some("T"));
+    }
+
+    #[test]
+    fn a_cancelled_step_stops_looking_for_a_title() {
+        let ctx = ActivityContext::noop();
+        ctx.cancellation_flag()
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let page = Html::parse_document("<h1>a</h1>");
+        let err = first_text(&ctx, page.select(&selector("h1").unwrap())).unwrap_err();
+        assert!(matches!(err, PluginError::Cancelled), "{err:?}");
+        let err = text_of(&ctx, page.tree.root()).unwrap_err();
+        assert!(matches!(err, PluginError::Cancelled), "{err:?}");
+    }
+
+    #[test]
+    fn whitespace_is_collapsed() {
+        for (text, expected) in [
+            ("", ""),
+            (" \n\t ", ""),
+            ("a", "a"),
+            ("\u{a0}a \n b ", "a b"),
+        ] {
+            let mut out = String::new();
+            push_collapsed(text, &mut out);
+            assert_eq!(out, expected, "{text:?}");
         }
     }
 
