@@ -47,12 +47,14 @@ pub const MAX_TRIES: u32 = 3;
 /// own tenant.
 const DOWNLOADS: usize = 3;
 
-/// Longest download of an archive: the default `REF_MAX_MB` (512 MiB) at 5 Mbit/s.
-const DOWNLOAD_DEADLINE: Duration = Duration::from_secs(15 * 60);
+/// Longest download of an archive: what the hour of its activity leaves for it when the
+/// rest is kept to expand it.
+const DOWNLOAD_DEADLINE: Duration = Duration::from_secs(45 * 60);
 
 /// Slowest download not given up before the deadline: about 17 KiB/s, below any link
-/// that could finish a real archive in time. Step inputs are held to it too.
-pub(crate) const DOWNLOAD_PACE: FetchPace = FetchPace {
+/// that could finish a large archive in time. Not for step inputs: like any other step, a
+/// slow download ends with the step's own timeout.
+const DOWNLOAD_PACE: FetchPace = FetchPace {
     min_bytes: 1024 * 1024,
     window: Duration::from_secs(60),
     longest: DOWNLOAD_DEADLINE,

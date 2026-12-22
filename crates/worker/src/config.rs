@@ -153,7 +153,8 @@ pub fn archive_inflight_bytes(env: impl Fn(&str) -> Option<String>) -> anyhow::R
 
 /// Default of `WORKER_MEMORY_BUDGET_MB`, in bytes (1 GiB): half of the 2 GiB a worker is
 /// given by the shipped manifests, the rest being the process itself, allocator slack
-/// and what the estimates miss.
+/// and what the estimates miss. Mixes of large workbooks and wide CSVs took up to 1.9 GiB
+/// with it, and had the worker killed with 1152 and 1280 MiB.
 pub const DEFAULT_MEMORY_BUDGET_BYTES: u64 = 1024 * MIB;
 
 /// `WORKER_MEMORY_BUDGET_MB`, in bytes: what the inputs and decoded values of all

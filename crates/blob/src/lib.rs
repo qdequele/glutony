@@ -45,7 +45,7 @@
 
 use std::fmt;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bytes::Bytes;
 use futures::StreamExt as _;
@@ -1586,8 +1586,10 @@ fn over_cap(what: &str, size: Option<u64>, max_bytes: u64) -> BlobError {
 }
 
 /// Slowest download of a URL or object ref that is not given up: at least `min_bytes`
-/// in every `window` spent waiting for the server, and no more than `longest` spent
-/// waiting for it in all. Time spent waiting for memory or for the store does not count.
+/// in every `window` spent waiting for the server once 8 MiB arrived, and no more than
+/// `longest` spent waiting for it in all. Before that a slow server is no reason to fail: a
+/// small file may take minutes, or be computed while it is sent. Time spent waiting for
+/// memory or for the store does not count.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FetchPace {
     /// Bytes each window has to bring.
@@ -1674,7 +1676,7 @@ impl Body {
     }
 
     async fn next(&mut self) -> Result<Option<Bytes>, BlobError> {
-        let asked = Instant::now();
+        let asked = tokio::time::Instant::now();
         let Some(chunk) = self.stream.next().await.transpose()? else {
             return Ok(None);
         };
@@ -1696,7 +1698,7 @@ impl Body {
             self.waited += waited;
             self.received += len;
             if self.waited >= pace.window {
-                if self.received < pace.min_bytes {
+                if self.received < pace.min_bytes && self.read > SPOOL_PART as u64 {
                     return Err(BlobError::Http(format!(
                         "{}: too slow, {} bytes received in {} s (at least {} are needed)",
                         self.what,
@@ -2524,8 +2526,13 @@ mod tests {
         tokio::spawn(async move {
             while let Ok((mut socket, _)) = listener.accept().await {
                 tokio::spawn(async move {
-                    let head = b"HTTP/1.1 200 OK\r\ncontent-length: 1000000\r\n\r\n";
+                    let mut head = [0; 6];
+                    let _ = tokio::io::AsyncReadExt::read_exact(&mut socket, &mut head).await;
+                    // Large or small, by the path asked for.
+                    let sent = if head == *b"GET /s" { 0 } else { SPOOL_PART };
+                    let head = b"HTTP/1.1 200 OK\r\ncontent-length: 10000000\r\n\r\n";
                     let _ = socket.write_all(head).await;
+                    let _ = socket.write_all(&vec![b'x'; sent]).await;
                     // Never silent for long, so the read timeout does not see it.
                     while socket.write_all(b"x").await.is_ok() {
                         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -2534,14 +2541,16 @@ mod tests {
             }
         });
         let http = reqwest::Client::new();
-        let r = url_ref(format!("{base}/slow"));
         let hour = Duration::from_secs(3600);
         let window = Duration::from_millis(300);
-        for (min_bytes, longest, why) in [
-            (10_000, hour, "are needed"),
+        for (path, min_bytes, longest, why) in [
+            ("large", 10_000, hour, "are needed"),
             // Fast enough for each window, but it never ends.
-            (1, 3 * window, "not finished after"),
+            ("large", 1, 3 * window, "not finished after"),
+            // The pace is not for small files, the longest time is.
+            ("small", 10_000, 3 * window, "not finished after"),
         ] {
+            let r = url_ref(format!("{base}/{path}"));
             let store = guarded(&base).with_fetch_pace(FetchPace {
                 min_bytes,
                 window,
