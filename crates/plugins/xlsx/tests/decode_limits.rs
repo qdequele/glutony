@@ -338,18 +338,21 @@ async fn a_long_part_name_copied_by_every_sheet_is_counted() {
     assert!(peak < 8 * MB, "peaked at {peak} bytes");
 }
 
-/// Extract with 30 MB already held by the step and `free` MB left in the worker's pool.
-/// Returns what the step holds in the end.
+/// Extract with 20 MB already held by the step, in a pool of 100 MB where another large
+/// step may be running (`crowded`). Returns what the step holds in the end.
 async fn extract_next_to_others(
     bytes: Vec<u8>,
-    free: usize,
+    crowded: bool,
 ) -> (Result<Vec<Document>, PluginError>, usize) {
     let wait = std::time::Duration::from_millis(20);
     let pool = MemoryPool::with_wait(100 * MB as u64, wait);
     let others = pool.lease(Default::default());
-    others.grow((70 - free as u64) * MB as u64).await.unwrap();
     let lease = pool.lease(Default::default());
-    lease.grow(30 * MB as u64).await.unwrap();
+    // Within the part of the pool steps share, so this step is not yet the large one.
+    lease.grow(20 * MB as u64).await.unwrap();
+    if crowded {
+        others.grow(60 * MB as u64).await.unwrap();
+    }
     let ctx = ActivityContext::noop().with_memory(lease);
     let input = PluginInput::Bytes(Blob::new(bytes, "x", Some("book".into())));
     let out = XlsxExtractorPlugin::new()
@@ -371,15 +374,15 @@ async fn an_open_workbook_is_drawn_from_the_shared_memory_and_only_it_is_given_b
         1,
     );
     for (kind, bytes) in [("xlsx", fonts), ("xls", grid)] {
-        let (out, _) = extract_next_to_others(bytes.clone(), 8).await;
+        let (out, _) = extract_next_to_others(bytes.clone(), true).await;
         assert!(
             matches!(&out, Err(PluginError::Retryable(m)) if m.contains("WORKER_MEMORY_BUDGET_MB")),
             "{kind}: {:?}",
             out.map(|docs| docs.len())
         );
-        let (out, held) = extract_next_to_others(bytes, 40).await;
+        let (out, held) = extract_next_to_others(bytes, false).await;
         assert_eq!(out.unwrap().len(), 1, "{kind}");
-        let documents = held as i64 - 30 * MB as i64;
+        let documents = held as i64 - 20 * MB as i64;
         assert!(
             (1..4 * MB as i64).contains(&documents),
             "{kind}: {documents}"

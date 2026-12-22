@@ -286,6 +286,9 @@ async fn run() -> anyhow::Result<()> {
         .register_activities(source_activities)
         .register_activities(archive_activities)
         .tuner(tuner)
+        // A running step learns that its job was cancelled from a heartbeat's answer. By
+        // default the SDK holds heartbeats back for up to 60 s.
+        .max_heartbeat_throttle_interval(meili_ingest_worker::activity::KEEPALIVE_HEARTBEAT)
         // On SIGTERM the worker stops polling at once; activities still running after
         // this long are cancelled, which Temporal records as a retryable `WorkerShutdown`
         // failure and retries on another worker.

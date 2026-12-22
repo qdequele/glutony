@@ -31,7 +31,7 @@ use crate::connection::{
 use crate::registry::PluginRegistry;
 
 /// Interval at which the activity heartbeats on its own, independent of the plugin.
-const KEEPALIVE_HEARTBEAT: Duration = Duration::from_secs(20);
+pub const KEEPALIVE_HEARTBEAT: Duration = Duration::from_secs(10);
 
 /// How long a plugin may keep running after its activity is cancelled (a job cancel,
 /// or the worker shutting down) before it is abandoned and the activity reports the
