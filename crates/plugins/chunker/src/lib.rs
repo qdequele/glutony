@@ -26,13 +26,14 @@
 //! Copies of a long text in every chunk make the output grow with the square of the
 //! document. When those of one document would pass [`MAX_COPIED_TEXT`], its chunks leave
 //! out the texts longer than `chunk_size` that the content holds too: they are already
-//! spread over the chunks.
+//! spread over the chunks. When all the chunks of a step would not fit the worker's
+//! [`DecodeLimits`], those of every document leave them out.
 //!
-//! What the chunks take, copies included, is charged to the worker's [`DecodeLimits`]
-//! before it is built: a small document with a large field, or an `overlap` close to
-//! `chunk_size`, can otherwise multiply into gigabytes.
+//! What the chunks take beyond the documents they replace, copies included, is charged to
+//! the [`DecodeLimits`] before it is built: a small document with a large field, or an
+//! `overlap` close to `chunk_size`, can otherwise multiply into gigabytes.
 
-use meili_ingest_plugin_sdk::limits::{DecodeBudget, document_size};
+use meili_ingest_plugin_sdk::limits::{DecodeBudget, decoded_size, document_size};
 use meili_ingest_plugin_sdk::prelude::*;
 use meili_ingest_plugin_sdk::{Blob, DecodeLimits};
 use serde::Deserialize;
@@ -447,93 +448,202 @@ impl<'a> Finder<'a> {
     }
 }
 
-/// The fields each of the `total` chunks of `parent` gets: all of them, unless copying
-/// the long texts would pass [`MAX_COPIED_TEXT`]. Then those the content holds are left
-/// out, whether they are a field of their own or an item of an array.
-fn chunk_fields(parent: &Document, cfg: &Config, total: usize) -> Map<String, Value> {
-    let is_long = |s: &str| s.chars().nth(cfg.chunk_size).is_some();
-    let long_bytes: u64 = parent
-        .fields
-        .values()
-        .flat_map(|v| v.as_array().map_or(std::slice::from_ref(v), Vec::as_slice))
-        .filter_map(Value::as_str)
-        .filter(|s| is_long(s))
-        .map(|s| s.len() as u64)
-        .sum();
-    if long_bytes.saturating_mul(total as u64) <= MAX_COPIED_TEXT {
-        return parent.fields.clone();
-    }
+/// What a document takes, counted two ways.
+#[derive(Debug, Clone, Copy, Default)]
+struct Size {
+    /// In the unit of the [`DecodeBudget`], which draws it twice from the worker's
+    /// memory: the decoded size a parser counts, or half of `memory` when that is more.
+    weight: u64,
+    /// As the allocator hands it out.
+    memory: u64,
+}
 
-    let mut finder = Finder::new(&parent.content);
-    let mut left_out = 0_usize;
-    let mut keep = |v: &Value| {
-        let repeated = v.as_str().is_some_and(|s| is_long(s) && finder.holds(s));
-        left_out += usize::from(repeated);
-        !repeated
-    };
-    let mut fields = Map::new();
-    for (key, value) in &parent.fields {
-        match value {
-            Value::Array(items) => {
-                let kept: Vec<Value> = items.iter().filter(|v| keep(v)).cloned().collect();
-                if !kept.is_empty() || items.is_empty() {
-                    fields.insert(key.clone(), Value::Array(kept));
-                }
-            }
-            _ if keep(value) => {
-                fields.insert(key.clone(), value.clone());
-            }
-            _ => {}
+impl Size {
+    fn of(doc: &Document) -> Self {
+        let memory = document_size(doc);
+        let texts = [Some(&doc.id), Some(&doc.content), doc.title.as_ref()];
+        let texts: usize = texts.into_iter().flatten().map(String::len).sum();
+        let fields = doc.fields.iter().map(entry_size).sum::<u64>();
+        let extra = doc.meta.extra.iter().map(entry_size).sum::<u64>();
+        Self {
+            weight: (texts as u64 + fields + extra).max(memory / 2),
+            memory,
         }
     }
-    if left_out > 0 {
-        tracing::info!(
-            plugin = NAME,
-            left_out,
-            chunks = total,
-            "left long texts that the content repeats out of a document's chunks"
-        );
+
+    fn add(&mut self, other: Self) {
+        self.weight = self.weight.saturating_add(other.weight);
+        self.memory = self.memory.saturating_add(other.memory);
     }
+}
+
+fn entry_size((key, value): (&String, &Value)) -> u64 {
+    std::mem::size_of::<String>() as u64 + key.len() as u64 + decoded_size(value)
+}
+
+/// Whether `value` is a text longer than a chunk.
+fn is_long(value: &Value, cfg: &Config) -> bool {
+    value
+        .as_str()
+        .is_some_and(|s| s.chars().nth(cfg.chunk_size).is_some())
+}
+
+/// Bytes of the long texts among `fields`, whether they are a field of their own or an
+/// item of an array.
+fn long_bytes(fields: &Map<String, Value>, cfg: &Config) -> u64 {
     fields
+        .values()
+        .flat_map(|v| v.as_array().map_or(std::slice::from_ref(v), Vec::as_slice))
+        .filter(|v| is_long(v, cfg))
+        .filter_map(Value::as_str)
+        .map(|s| s.len() as u64)
+        .sum()
 }
 
-/// The document every chunk of `parent` starts from: everything but its id, text and
-/// index. `total` is the number of chunks.
-fn chunk_template(parent: &Document, cfg: &Config, total: usize) -> Document {
-    let mut template = Document::default();
-    if cfg.keep_parent_fields {
-        template.title = parent.title.clone();
-        template.meta = parent.meta.clone();
-        template.fields = chunk_fields(parent, cfg, total);
+/// Remove from `fields` the long texts that `content` holds; returns how many.
+fn leave_out_held(fields: &mut Map<String, Value>, content: &str, cfg: &Config) -> usize {
+    let mut finder = Finder::new(content);
+    let mut left_out = 0_usize;
+    let mut keep = |v: &Value| {
+        let held = is_long(v, cfg) && v.as_str().is_some_and(|s| finder.holds(s));
+        left_out += usize::from(held);
+        !held
+    };
+    fields.retain(|_, value| match value {
+        Value::Array(items) => {
+            let was_empty = items.is_empty();
+            items.retain(&mut keep);
+            was_empty || !items.is_empty()
+        }
+        _ => keep(value),
+    });
+    left_out
+}
+
+/// The chunks one document is to become. The document itself is then what each of them
+/// starts from: it has everything but their text and index.
+struct Cut {
+    /// Texts of the chunks; `None` when the document's own content is the only one.
+    texts: Option<Vec<String>>,
+    /// The content the texts were cut from.
+    content: String,
+    /// What the document took before it was cut.
+    before: Size,
+}
+
+impl Cut {
+    /// Cut `doc`, whose content is not blank. The texts are charged to `budget`.
+    fn new(
+        doc: &mut Document,
+        cfg: &Config,
+        budget: &mut DecodeBudget,
+    ) -> Result<Self, PluginError> {
+        let before = Size::of(doc);
+        let trimmed = doc.content.trim();
+        let (texts, content) = if trimmed.chars().nth(cfg.chunk_size).is_none() {
+            if trimmed.len() < doc.content.len() {
+                doc.content = trimmed.to_owned();
+            }
+            (None, String::new())
+        } else {
+            let texts = chunk_text(trimmed, cfg, budget)?;
+            (Some(texts), std::mem::take(&mut doc.content))
+        };
+        if !cfg.keep_parent_fields {
+            *doc = Document {
+                id: std::mem::take(&mut doc.id),
+                content: std::mem::take(&mut doc.content),
+                ..Document::default()
+            };
+        }
+        doc.meta.chunk_index = Some(0);
+        doc.meta.chunk_total = Some(texts.as_ref().map_or(1, Vec::len));
+        doc.meta.parent_id = Some(doc.id.clone());
+        Ok(Self {
+            texts,
+            content,
+            before,
+        })
     }
-    template.meta.chunk_index = Some(0);
-    template.meta.chunk_total = Some(total);
-    template.meta.parent_id = Some(parent.id.clone());
-    template
+
+    /// Number of chunks.
+    fn len(&self) -> usize {
+        self.texts.as_ref().map_or(1, Vec::len)
+    }
+
+    /// What the chunks take beside their texts and beyond what the document did: they
+    /// take its place.
+    fn growth(&self, doc: &Document) -> Size {
+        let one = Size::of(doc);
+        let chunks = self.len() as u64;
+        Size {
+            weight: (one.weight.saturating_mul(chunks)).saturating_sub(self.before.weight),
+            memory: (one.memory.saturating_mul(chunks)).saturating_sub(self.before.memory),
+        }
+    }
 }
 
-/// Split `parent`, appending its chunks to `out`. Every chunk, with the parent data
-/// copied onto it, is charged to `budget` before it is built.
-fn chunk_document(
-    parent: &Document,
-    cfg: &Config,
-    budget: &mut DecodeBudget,
-    out: &mut Vec<Document>,
+/// Fail unless the chunks may take `more` than what `budget` has counted, next to the
+/// `input` bytes the documents came with.
+///
+/// The limit is what the chunks add to the documents, which the previous step was allowed
+/// to make; both together stay within the memory a step at its limit takes. Documents of
+/// one chunk each, which add next to nothing, always pass.
+fn check_room(
+    budget: &DecodeBudget,
+    limits: DecodeLimits,
+    input: u64,
+    more: Size,
 ) -> Result<(), PluginError> {
-    let chunks = chunk_text(&parent.content, cfg, budget)?;
-    let template = chunk_template(parent, cfg, chunks.len());
-    let copied = document_size(&template);
-    for (i, text) in chunks.into_iter().enumerate() {
-        let id = suffixed_id(&parent.id, &format!("_{i}"));
-        // The text itself was charged when it was cut.
-        budget.add_bytes(copied + id.len() as u64)?;
-        let mut chunk = template.clone();
-        chunk.id = id;
-        chunk.content = text;
-        chunk.meta.chunk_index = Some(i);
-        out.push(chunk);
+    budget.check_bytes(more.weight)?;
+    let max = limits.max_decoded_bytes;
+    let most = max.saturating_mul(2).max(input.saturating_add(max / 8));
+    if input
+        .saturating_add(budget.bytes())
+        .saturating_add(more.memory)
+        > most
+    {
+        return budget.check_bytes(u64::MAX);
     }
     Ok(())
+}
+
+/// Turn `docs` into their chunks, in place: the list and the last copy of each document
+/// are reused, so rows of one chunk each take no more than they did.
+fn build_chunks(
+    ctx: &ActivityContext,
+    mut docs: Vec<Document>,
+    cuts: Vec<Cut>,
+) -> Result<Vec<Document>, PluginError> {
+    let total = cuts.iter().map(Cut::len).sum::<usize>();
+    docs.reserve_exact(total.saturating_sub(docs.len()));
+    docs.resize_with(total, Document::default);
+    // From the end, so that no chunk lands on a document still to come.
+    let mut free = total;
+    for (i, cut) in cuts.into_iter().enumerate().rev() {
+        ctx.check_cancelled()?;
+        if i > 0 && i.is_multiple_of(HEARTBEAT_EVERY) {
+            ctx.heartbeat(format!("{NAME}: {} of {total} chunks", total - free));
+        }
+        let mut doc = std::mem::take(&mut docs[i]);
+        let id = doc.id.clone();
+        let texts = match cut.texts {
+            Some(texts) => texts,
+            None => vec![std::mem::take(&mut doc.content)],
+        };
+        for (index, text) in texts.into_iter().enumerate().rev() {
+            let mut chunk = match index {
+                0 => std::mem::take(&mut doc),
+                _ => doc.clone(),
+            };
+            chunk.id = suffixed_id(&id, &format!("_{index}"));
+            chunk.content = text;
+            chunk.meta.chunk_index = Some(index);
+            free -= 1;
+            docs[free] = chunk;
+        }
+    }
+    Ok(docs)
 }
 
 /// Chunk every document of `input`. CPU-bound, and may wait for memory: runs inside
@@ -546,35 +656,67 @@ fn chunk_input(
 ) -> Result<Vec<Document>, PluginError> {
     // Raw text (`builtin.text` sends `text/plain` straight to the chunker) becomes a
     // single document before chunking; everything else must already be documents.
-    let docs = match input {
+    let mut docs = match input {
         PluginInput::Bytes(blob) => vec![document_from_text(blob)?],
         other => other.into_documents()?,
     };
+    docs.retain(|d| !d.content.trim().is_empty());
+    let input = docs.iter().map(document_size).sum();
     let mut budget = DecodeBudget::new(limits, NAME).with_memory(ctx.memory().clone());
-    let mut out = Vec::with_capacity(docs.len());
-    for (i, doc) in docs.iter().enumerate() {
+
+    let mut cuts = Vec::with_capacity(docs.len());
+    let mut growth = Size::default();
+    let mut left_out = 0;
+    let count = docs.len();
+    for (i, doc) in docs.iter_mut().enumerate() {
         ctx.check_cancelled()?;
         if i > 0 && i.is_multiple_of(HEARTBEAT_EVERY) {
-            ctx.heartbeat(format!(
-                "{NAME}: {i}/{} documents, {} chunks",
-                docs.len(),
-                out.len()
-            ));
+            ctx.heartbeat(format!("{NAME}: {i}/{count} documents"));
         }
         let scratch = doc.content.len() as u64 * SCRATCH_PER_BYTE;
         ctx.memory().grow_blocking(scratch)?;
-        chunk_document(doc, cfg, &mut budget, &mut out).map_err(|e| explain(e, doc, cfg))?;
+        let cut = Cut::new(doc, cfg, &mut budget)?;
         ctx.memory().shrink(scratch);
+        check_room(&budget, limits, input, Size::default())?;
+        let copied = long_bytes(&doc.fields, cfg).saturating_mul(cut.len() as u64);
+        if copied > MAX_COPIED_TEXT {
+            left_out += leave_out_held(&mut doc.fields, &cut.content, cfg);
+        }
+        growth.add(cut.growth(doc));
+        cuts.push(cut);
     }
-    Ok(out)
+
+    // Many documents that each pass can still be too much together. Then all of them leave
+    // their long texts out, so that a batch does not come out half with and half without.
+    if check_room(&budget, limits, input, growth).is_err() {
+        growth = Size::default();
+        for (doc, cut) in docs.iter_mut().zip(&cuts) {
+            ctx.check_cancelled()?;
+            if cut.texts.is_some() {
+                left_out += leave_out_held(&mut doc.fields, &cut.content, cfg);
+            }
+            growth.add(cut.growth(doc));
+        }
+        check_room(&budget, limits, input, growth).map_err(|e| explain(e, &docs))?;
+    }
+    if left_out > 0 {
+        tracing::info!(
+            plugin = NAME,
+            left_out,
+            documents = count,
+            "left long texts that the content repeats out of the chunks"
+        );
+    }
+    budget.add_bytes(growth.weight)?;
+    build_chunks(ctx, docs, cuts)
 }
 
-/// Say what to change when the chunks of `doc` pass the size limit: splitting the file,
-/// which the budget's own message suggests, does not help when one record's fields are
-/// what is multiplied.
-fn explain(err: PluginError, doc: &Document, cfg: &Config) -> PluginError {
+/// Say what to change when the copies on the chunks pass the size limit: splitting the
+/// file, which the budget's own message suggests, does not help when one record's fields
+/// are what is multiplied.
+fn explain(err: PluginError, docs: &[Document]) -> PluginError {
     match err {
-        PluginError::InvalidInput(m) if cfg.keep_parent_fields && !doc.fields.is_empty() => {
+        PluginError::InvalidInput(m) if docs.iter().any(|d| !d.fields.is_empty()) => {
             PluginError::InvalidInput(format!(
                 "{m}. Every chunk carries a copy of its document's title, fields and \
                  metadata: drop the large fields before the chunker, or set \
@@ -832,6 +974,78 @@ mod tests {
         .await
         .unwrap();
         assert!(out.len() > 100);
+    }
+
+    /// A batch of records, each small enough to keep its body in every chunk, whose chunks
+    /// are too much together.
+    #[tokio::test]
+    async fn chunks_of_a_large_batch_leave_out_the_long_texts_the_content_holds() {
+        // 52 articles of 80 KB made 780 MB of copies with the default limits.
+        for (count, len, max) in [
+            (52, 80_000, DecodeLimits::default().max_decoded_bytes),
+            (40, 10_000, 4 * 1024 * 1024),
+        ] {
+            let mut docs: Vec<_> = (0..count).map(|_| record(len)).collect();
+            docs.push(doc("short", "Fits one chunk."));
+            let out = run_limited(docs.clone(), json!({}), max).await.unwrap();
+            assert!(out.len() > count * len / 500, "{}", out.len());
+            for c in &out[..out.len() - 1] {
+                let fields: Vec<_> = c.fields.keys().collect();
+                assert_eq!(fields, ["title", "year"]);
+            }
+            assert_eq!(out[out.len() - 1].id, "short_0");
+            assert_eq!(out, run_limited(docs, json!({}), max).await.unwrap());
+        }
+    }
+
+    /// What a parser was allowed to make, the chunker takes: chunks replace the rows.
+    #[tokio::test]
+    async fn rows_of_one_chunk_each_are_never_refused() {
+        let rows: Vec<_> = (0..5_000)
+            .map(|i| {
+                let mut row = doc(&format!("r{i}"), &format!("{i} product {i} shoes"));
+                for (key, value) in [("id", i), ("name", i), ("price", i), ("brand", i)] {
+                    row.fields.insert(key.into(), json!(format!("{value}")));
+                }
+                row
+            })
+            .collect();
+        let made: u64 = rows.iter().map(|r| Size::of(r).weight).sum();
+        let out = run_limited(rows.clone(), json!({}), made).await.unwrap();
+        assert_eq!(out.len(), rows.len());
+        for (i, (chunk, row)) in out.iter().zip(&rows).enumerate() {
+            assert_eq!(chunk.id, format!("r{i}_0"));
+            assert_eq!((&chunk.content, &chunk.fields), (&row.content, &row.fields));
+            assert_eq!(chunk.meta.parent_id.as_ref(), Some(&row.id));
+        }
+    }
+
+    /// The chunks are written over the documents they come from.
+    #[tokio::test]
+    async fn chunks_come_in_the_order_of_their_documents() {
+        let long = "One sentence here. ".repeat(100);
+        let docs = [
+            ("a", "x"),
+            ("b", " "),
+            ("c", &long),
+            ("d", ""),
+            ("e", &long),
+            ("f", " y "),
+        ];
+        let out = run(docs.map(|(id, text)| doc(id, text)).to_vec(), json!({})).await;
+        let ids: Vec<_> = out.iter().map(|c| c.id.as_str()).collect();
+        let of = |id: &str| (0..5).map(|i| format!("{id}_{i}")).collect::<Vec<_>>();
+        let expected = [
+            vec!["a_0".to_owned()],
+            of("c"),
+            of("e"),
+            vec!["f_0".to_owned()],
+        ];
+        assert_eq!(ids, expected.concat());
+        assert_eq!(
+            (out[0].content.as_str(), out[11].content.as_str()),
+            ("x", "y")
+        );
     }
 
     /// Windows that advance by one character repeat the text `chunk_size` times over.
