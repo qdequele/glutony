@@ -58,8 +58,10 @@ curl $INGEST/jobs/550e8400-e29b-41d4-a716-446655440000
 - `progress` is the workflow's live `progress` query.
 - `branches` is the number of parallel activities of a fanned-out step.
 - `document_count` is the number of documents the step produced (0 for binary
-  outputs such as extracted audio).
-- `error` carries the failure message when `status` is `failed`.
+  outputs such as extracted audio). For a step that failed or was cancelled, it is
+  what the step had produced before it stopped.
+- `error` carries the failure message when `status` is `failed`, at most 1000
+  characters: a longer message keeps its start and its end.
 
 ### Source of truth
 
@@ -82,7 +84,8 @@ curl -X POST $INGEST/jobs/550e8400-e29b-41d4-a716-446655440000/cancel
 
 Sends the `cancel` signal. Running activities receive cancellation (plugins
 observe it through `ctx.check_cancelled()`), no new step is scheduled and the
-job ends as `cancelled`. Documents already written by an earlier indexer step
+job ends as `cancelled` once its running steps have stopped, usually within
+seconds. Documents already written by an earlier indexer step
 remain in the index.
 
 Cancelling a job that has already finished (`succeeded`, `failed` or
@@ -95,8 +98,8 @@ Per step, from the pipeline definition:
 
 | Setting | Default | Effect |
 |---|---|---|
-| `timeout_secs` | 300 | Temporal start-to-close timeout of the activity. |
-| `retry.max_attempts` | 3 | Attempts including the first. |
+| `timeout_secs` | 300 | Longest one attempt may take. |
+| `retry.max_attempts` | 3 | Attempts including the first. Only the ones that did work count: waiting for the worker's memory and worker restarts do not. In Temporal, a step's attempt number includes them. |
 | `retry.backoff` | `exponential` | `exponential` (×2), `linear` (constant), `none` (immediate). |
 | `retry.initial_interval_secs` | 1 | First backoff interval. |
 | heartbeat timeout | 60 s | Fixed. Plugins must heartbeat during long loops. |

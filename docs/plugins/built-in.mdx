@@ -40,6 +40,24 @@ already carries the index, and keeping the family uniform matters more than
 matching CSV.
 </Note>
 
+## Limits
+
+A step holds what it decodes in the worker's memory, so every extractor and transformer
+follows the same limits, whatever the step's own `max_rows` / `max_records`:
+
+- `PARSER_MAX_ROWS` rows, records, pages or slides (default 1,000,000);
+- `PARSER_MAX_DECODED_MB` of decoded data (default 704), and 2.5 times that in real
+  memory, documents included.
+
+A file over a limit fails the step without a retry, and nothing of it is indexed: it is
+not truncated. The error names the limit. With the defaults and a 2 GiB worker, a CSV of
+1,000,000 rows and 3 columns, 94 MiB and 5 columns, or 48 MiB and 30 numeric columns
+fits. Split larger files, or raise the limits on workers with more memory
+([environment variables](/deployment/environment-variables)).
+
+A large step can also wait for the memory other steps of the worker are using
+(`WORKER_MEMORY_BUDGET_MB`). It does not use up its attempts while it waits.
+
 ## Extractors (bytes → documents)
 
 ### `pdf_extractor`
@@ -51,15 +69,24 @@ Text extraction from PDF (`pdf-extract`). Queue: `workers-general`.
 | `per_page` | `true` | One document per page (`meta.page` set); `false` → one document for the whole file. |
 | `max_pages` | `null` | Read only the first N pages, in both modes. Later pages are never rendered or billed. |
 
+A PDF is measured before it is decoded: one whose pages, fonts or objects take more
+than the worker's [limits](#limits), or whose forms draw themselves or nest more than
+24 levels deep, fails the step without a retry. A page may draw the same form (a map
+symbol, a logo) many times: only the forms open at once count, but a page whose
+repeated forms add up to more than 16 times `PARSER_MAX_DECODED_MB` is refused.
+Flatten such a PDF, or split it. A page with hundreds of thousands of drawing or text
+operations (a plan, a map) is read as long as it fits in the memory of a step.
+
 ### `docx_extractor`
 
 Word `.docx` (`docx-rs`). One document; paragraphs joined by `\n\n`, tables
 rendered as tab-separated rows. No config keys.
 
-Decompression is bounded at 64 MiB per XML part and 256 MiB per file, images
-included: a file past either limit fails the step without a retry. Uploads come
-from untrusted tenants and deflate reaches ~1000:1, so an unbounded read would let
-a small crafted file exhaust a worker.
+Only the document's text part is read, so damaged images, headers or styles do not
+fail the step. It may inflate to 64 MiB, and nest tables, content controls, text boxes
+and tracked changes 32 levels deep. A file past a limit, or one that is damaged or
+truncated, fails the step without a retry: deflate reaches ~1000:1, so the upload size
+bounds nothing.
 
 ### `xlsx_extractor`
 
@@ -79,10 +106,13 @@ Zipped workbooks (`.xlsx`, `.xlsm`, `.xlsb`, `.ods`) are bounded at 256 MiB per
 decompressed part and 512 MiB per file: a workbook past either limit fails the
 step without a retry, for the same zip-bomb reason as `docx_extractor`.
 
-`.xlsx`, `.xlsm` and `.xlsb` sheets are read cell by cell, so memory follows the
-cells a sheet holds, not the rectangle between its outermost cells: a stray value
-in `XFD1048576` costs one cell. `.xls` and `.ods` sheets are still loaded as a
-whole grid by `calamine` when the workbook is opened.
+`.xlsx`, `.xlsm`, `.xlsb` and `.ods` sheets are read cell by cell, so memory follows
+the cells a sheet holds, not the rectangle between its outermost cells: a stray value
+in `XFD1048576` costs one cell. An `.xls` sheet is read as a full grid up to its last
+used cell, so a stray value in the last row can make it too large; the error then names
+the sheet and the cell. Delete that cell, or save the file as `.xlsx`. The format is
+recognised from the file's content, not its name. The worker's [limits](#limits) apply
+to all the sheets of a workbook together.
 
 ### `html_extractor`
 
@@ -101,6 +131,10 @@ the byte order mark and `<meta>` apply to them.
 |---|---|---|
 | `extract_links` | `false` | Also collect `<a href>` targets into `fields.links`. |
 
+There is no limit on how deep a page nests. A page is refused when the tags it leaves
+open would make parsing it take several minutes, or when one tag has more than 20,000
+attributes.
+
 ### `markdown_extractor`
 
 Markdown (`pulldown-cmark`).
@@ -108,6 +142,8 @@ Markdown (`pulldown-cmark`).
 | Key | Default | Description |
 |---|---|---|
 | `split_on_headings` | `true` | One document per top-level heading section, `meta.section` = heading text; `false` → one document. |
+
+Quotes and lists may nest at most 1,000 levels deep.
 
 ### `csv_parser`
 
@@ -205,16 +241,11 @@ the default `content`; set `content_fields` to keep it out.
 | `batch_size` | `1024` | Rows decoded per record batch, at most 8192 and at most the worker's `PARSER_MAX_ROWS`. |
 
 <Note>
-`parquet_parser`, `avro_parser` and `msgpack_parser` decode at most
-`PARSER_MAX_ROWS` rows (default 1,000,000) and `PARSER_MAX_DECODED_MB` of decoded
-data (default 512) per step, whatever the step's `max_rows` / `max_records`. A file
-over either fails the step without a retry and nothing of it is indexed: it is not
-truncated. Before any row of a Parquet file is decoded, its row groups' row counts
-and the value counts of its list and map columns' pages are checked (each list
-value, nulls included, counts as at least 32 bytes), so a small file whose one list
-cell holds millions of values is refused up front. Null cells of other columns are
-not counted: they are left out of the documents. Split larger files, or raise the limits on the worker
-([environment variables](/deployment/environment-variables)).
+The worker's [limits](#limits) apply whatever the step's `max_rows`. Before any row of a
+Parquet file is decoded, its row groups' row counts and the value counts of its list and
+map columns' pages are checked (each list value, nulls included, counts as at least 32
+bytes), so a small file whose one list cell holds millions of values is refused up front.
+Null cells of other columns are not counted: they are left out of the documents.
 </Note>
 
 ### `avro_parser`
@@ -224,7 +255,8 @@ writer schema travels in the file, so logical types are resolved rather than
 left as raw integers: `date` → `YYYY-MM-DD`, `timestamp-*` → RFC 3339,
 `decimal` → a scaled string (a string, so no precision is lost), `uuid` and
 `enum` → strings, `bytes`/`fixed` → base64. A union is unwrapped to the branch
-that was actually written, so `["null","string"]` is just a string.
+that was actually written, so `["null","string"]` is just a string. A record may nest at
+most 32 levels deep, counting each record, array, map, union and named type.
 
 | Key | Default | Description |
 |---|---|---|
@@ -305,6 +337,13 @@ Accepts `documents` and `many`.
 | `min_chunk_size` | `32` | Trailing fragments shorter than this are merged into the previous chunk. |
 | `keep_parent_fields` | `true` | Copy the parent's `title`, `fields` and `meta` onto every chunk. With `false`, chunks carry only their text and the chunk metadata. |
 
+Every chunk carries a copy of its document's title, fields and metadata. When the
+copies of a document's long texts would pass 16 MiB, or all the chunks of the step would
+not fit the worker's [limits](#limits), documents cut into several chunks leave out the
+strings and array items longer than `chunk_size` that `content` already contains. If the
+step still does not fit, it fails: drop the large fields before the chunker, or set
+`keep_parent_fields: false`.
+
 ### `document_script`
 
 Runs a sandboxed [rhai](https://rhai.rs) script once per document: rename fields,
@@ -354,8 +393,8 @@ output; any other result keeps it.
 
 A script that does not compile fails the step immediately with a config error,
 before any document is touched, whatever `on_error` says. A script that exceeds
-`max_ops` or `timeout_ms` is aborted and treated as a per-document error. The
-whole step also has a one-hour budget: running past it, or the job being
+`max_ops`, `timeout_ms` or its memory is aborted and treated as a per-document error.
+The whole step also has a one-hour budget: running past it, or the job being
 cancelled, stops the script mid-run and fails the step whatever `on_error` says.
 
 Float arithmetic that produces NaN or an infinity is also a per-document error.
@@ -372,12 +411,21 @@ stays a float.
 `no_module` (no `import`/`export`), `no_custom_syntax` and `no_time`; rhai has no
 file, network or process API, so a script can only reach `doc`. `print` and
 `debug` are accepted but their output is discarded, so a script cannot write to
-the worker's logs. Every run is
-additionally bounded by the operation and wall-clock budgets above, and by fixed
-caps on expression depth (64) and call depth (16). Data sizes are capped on top
-of the incoming document: a script may build up to 512 KiB of string bytes,
-10,000 array elements and 10,000 map entries beyond what `doc` already holds, so
-a large document is not rejected for the size it arrived with.
+the worker's logs. Every run is also bounded by the operation
+and wall-clock budgets above, and by fixed caps on expression depth (64) and call depth
+(16). Data sizes are capped on top of the incoming document: a script may build up to
+512 KiB of string bytes, 10,000 array elements and 10,000 map entries beyond what `doc`
+already holds, so a large document is not rejected for the size it arrived with. In all,
+a script may use 64 MiB of memory plus four times the size of its document, and be at
+most 256 KiB long. It may leave a document nested at most 128 levels deep; arrays and
+maps nested tens of thousands of levels deep while it runs are a per-document error.
+`eval`, `curry` and `sleep` are not available.
+
+Anonymous functions may read the variables around them (`tags.filter(|t| t != skip)`)
+and may be kept in variables, arrays and maps, in any number. In a script that has both
+such functions and a `switch`, each `switch` counts for a few more operations and the
+limit is three times `max_ops`. There, a `switch` cannot follow a text of more than
+65,000 characters on the same line: break the line.
 
 ### `llm_enricher`
 
@@ -540,6 +588,11 @@ additions replace documents by id. Every attempt has its own
 `task_timeout_secs`, so a queue slower than all attempts together still fails
 the step: raise `task_timeout_secs` for a Meilisearch shared with busy writers.
 
+A connection to Meilisearch must open within 10 seconds and answer within 60. A batch of
+documents has 5 minutes to be accepted, plus the time its upload takes. A request that
+passes its limit is retried. Redirects are not followed: set the host to the address
+Meilisearch answers on.
+
 Returns `Indexed { index, document_count, task_uids }`.
 
 #### Pruning stale chunks
@@ -644,7 +697,7 @@ and encodes 16 kHz mono 16-bit WAV with `hound` — 100% Rust, no ffmpeg. Feeds
 
 | Key | Default | Description |
 |---|---|---|
-| `sample_rate` | `16000` | Output rate in Hz. |
+| `sample_rate` | `16000` | Output rate in Hz, from 1000 to 384000. The output is held in memory: rate × channels × 2 bytes per second. |
 | `mono` | `true` | Downmix all channels to one. |
 | `max_duration_secs` | `null` | Keep only the first this many seconds. Unset or `null` means a 4-hour ceiling: longer audio fails the step (non-retryable) instead of being truncated. An explicit value may be larger. |
 | `track` | `null` | Decode this track id instead of the default audio track. |
@@ -653,6 +706,10 @@ Supported: MP4/MOV, MKV/WebM, OGG, WAV, FLAC, AIFF and CAF containers with
 AAC-LC, MP1/MP2/MP3, ALAC, FLAC, Vorbis, PCM and ADPCM. AC-3, E-AC-3 and
 Opus-in-MP4 are not decodable; those files fail with a message naming the codec,
 and you can transcode them or register a gRPC plugin under the same name.
+
+The WAV it writes must fit in `PARSER_MAX_DECODED_MB`, about 6 hours of 16 kHz mono with
+the defaults. The source may have up to 64 channels and a rate from 1,000 to 768,000 Hz.
+A file past a limit fails the step without a retry.
 
 ## Not compiled in
 
