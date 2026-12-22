@@ -99,6 +99,9 @@ const MAX_STEPS: u64 = 100_000_000_000;
 /// long as the page is deep, so there are more between them in a deep one.
 const LOOK_EVERY_CHANGES: u64 = 32;
 
+/// How far to look for what the parser stops at, between two looks.
+const LOOK_NEAR: usize = 64;
+
 /// Start tags that make the parser look through the open elements, for one to close first
 /// or one that forbids them.
 const SEARCHING_TAGS: &[&str] = &[
@@ -167,6 +170,29 @@ const SEARCHING_TAGS: &[&str] = &[
     "tr",
     "ul",
     "xmp",
+];
+
+/// Those of [`SEARCHING_TAGS`] that can make the parser look through all the open elements.
+/// The others stop at the first of [`SCOPE_TAGS`].
+const SEARCHING_ALL_TAGS: &[&str] = &[
+    "body", "button", "fieldset", "form", "frameset", "html", "image", "input", "select",
+    "template",
+];
+
+/// Those that stop at the table they are in.
+const TABLE_PARTS: &[&str] = &[
+    "caption", "col", "colgroup", "tbody", "td", "tfoot", "th", "thead", "tr",
+];
+
+/// Open elements the parser does not look past.
+const SCOPE_TAGS: &[&str] = &[
+    "applet", "caption", "html", "marquee", "object", "select", "table", "td", "template", "th",
+];
+
+/// What can be around a table and says how the parser goes on after it.
+const AROUND_TABLES: &[&str] = &[
+    "body", "caption", "colgroup", "html", "select", "table", "tbody", "td", "template", "tfoot",
+    "th", "thead", "tr",
 ];
 
 /// End tags that make the parser look through all the open elements, wherever the one they
@@ -557,6 +583,10 @@ struct Work<'a> {
     /// Elements around `current`, and how many of them until the first formatting one.
     depth: u64,
     to_formatting: u64,
+    /// How many until the first of [`SCOPE_TAGS`], and until the first table. `None` after a
+    /// change to those.
+    to_scope: Option<u64>,
+    to_table: Option<u64>,
     changes_until_look: u64,
     /// Where the parser is: the last node made, or what is around the last one closed. But
     /// for comments: one after the end of the page hangs from its root, whatever is open.
@@ -573,6 +603,8 @@ impl<'a> Work<'a> {
             left: most,
             depth: 0,
             to_formatting: 0,
+            to_scope: None,
+            to_table: None,
             changes_until_look: 0,
             current: None,
             formatting: VecDeque::with_capacity(KNOWN_FORMATTING),
@@ -587,6 +619,11 @@ impl<'a> Work<'a> {
         let mut made = page.tree.nodes().rev().take(added);
         if let Some(node) = made.find(|n| !n.value().is_comment()) {
             self.current = Some(node.id());
+        }
+        let mut made = page.tree.nodes().rev().take(added);
+        if made.any(|n| is_html(n, SCOPE_TAGS)) {
+            self.to_scope = None;
+            self.to_table = None;
         }
         let changes = 1 + added as u64;
         if self.changes_until_look < changes {
@@ -611,12 +648,44 @@ impl<'a> Work<'a> {
     fn look(&mut self, page: &Html) {
         self.depth = 0;
         self.to_formatting = 0;
+        self.to_scope = None;
+        self.to_table = None;
         for node in self.open(page) {
             self.depth += 1;
             if self.to_formatting == 0 && is_one_of(node, FORMATTING_TAGS) {
                 self.to_formatting = self.depth;
             }
+            if is_html(node, SCOPE_TAGS) {
+                self.to_scope.get_or_insert(self.depth);
+            }
+            if is_html(node, &["table", "template"]) {
+                self.to_table.get_or_insert(self.depth);
+            }
         }
+        self.to_scope.get_or_insert(self.depth);
+        self.to_table.get_or_insert(self.depth);
+    }
+
+    /// Open elements up to the first of `names`, included: all of them when it is not near,
+    /// as looking further would take as long as the parser does.
+    fn steps_to(&self, page: &Html, names: &[&str]) -> u64 {
+        let mut near = self.open(page).take(LOOK_NEAR).zip(1..);
+        let found = near.find(|(n, _)| is_html(*n, names));
+        found.map_or(self.depth, |(_, steps)| steps)
+    }
+
+    /// The same for a table that starts. Right inside another one, it closes that one.
+    fn steps_to_open_table(&self, page: &Html) -> u64 {
+        let mut names = SCOPE_TAGS;
+        for (node, steps) in self.open(page).take(LOOK_NEAR).zip(1..) {
+            if is_html(node, names) {
+                if names == AROUND_TABLES || !is_html(node, &["table"]) {
+                    return steps;
+                }
+                names = AROUND_TABLES;
+            }
+        }
+        self.depth
     }
 
     /// Open elements the parser looked at for the tag `piece` starts with.
@@ -633,22 +702,59 @@ impl<'a> Work<'a> {
         let is_in = |names: &[&str]| names.iter().any(|n| n.eq_ignore_ascii_case(name));
         if ends {
             if is_in(SEARCHING_END_TAGS) {
+                self.may_have_left_a_scope();
                 return self.depth;
             }
-            let found = self
-                .open(page)
-                .zip(1..)
-                .find(|(n, _)| is_one_of(*n, &[name]));
-            return match found {
-                Some((closed, steps)) => {
-                    self.current = closed.parent().map(|n| n.id());
-                    steps
-                }
-                None => self.depth,
+            // An end tag closes nothing past these.
+            let limits = if is_in(TABLE_PARTS) || is_in(&["table"]) {
+                &["table", "template"]
+            } else {
+                SCOPE_TAGS
             };
+            let mut is_ignored = false;
+            for (node, steps) in self.open(page).zip(1..) {
+                if is_one_of(node, &[name]) {
+                    if is_ignored {
+                        return steps;
+                    }
+                    self.current = node.parent().map(|n| n.id());
+                    if !is_html(node, SCOPE_TAGS) {
+                        return steps;
+                    }
+                    self.to_scope = None;
+                    self.to_table = None;
+                    // After a table, it looks for what the table was in.
+                    let after = if is_in(&["table"]) {
+                        self.steps_to(page, AROUND_TABLES)
+                    } else {
+                        0
+                    };
+                    return steps + after;
+                }
+                is_ignored |= is_html(node, limits);
+            }
+            return self.depth;
+        }
+        if is_in(SEARCHING_ALL_TAGS) {
+            self.may_have_left_a_scope();
+            return self.depth;
+        }
+        if is_in(TABLE_PARTS) {
+            let steps = self
+                .to_table
+                .unwrap_or_else(|| self.steps_to(page, &["table", "template"]));
+            self.to_table = Some(steps);
+            return steps;
+        }
+        if is_in(&["table"]) {
+            return self.steps_to_open_table(page);
         }
         if is_in(SEARCHING_TAGS) {
-            return self.depth;
+            let steps = self
+                .to_scope
+                .unwrap_or_else(|| self.steps_to(page, SCOPE_TAGS));
+            self.to_scope = Some(steps);
+            return steps;
         }
         if is_in(FORMATTING_TAGS) {
             let tag = tag.split_inclusive('>').next().unwrap_or(tag);
@@ -662,6 +768,19 @@ impl<'a> Work<'a> {
         }
         0
     }
+
+    /// The parser may have closed one of [`SCOPE_TAGS`], and the tree does not say so.
+    fn may_have_left_a_scope(&mut self) {
+        self.to_scope = Some(self.depth);
+        self.to_table = Some(self.depth);
+    }
+}
+
+/// Whether `node` is one of these elements of HTML: in a drawing, the names mean nothing.
+fn is_html(node: NodeRef<'_, Node>, names: &[&str]) -> bool {
+    node.value()
+        .as_element()
+        .is_some_and(|e| names.contains(&e.name()) && *e.name.ns == *"http://www.w3.org/1999/xhtml")
 }
 
 fn is_one_of(node: NodeRef<'_, Node>, names: &[&str]) -> bool {
@@ -1343,6 +1462,31 @@ mod tests {
         }
         // Ordinary pages stay under a few dozen steps a tag.
         assert!(parse_within(&large_sloppy_page(), 10_000_000).is_ok());
+    }
+
+    /// The parser looks for what a tag of a table closes no further than the table, however
+    /// many tags were left open before it.
+    #[test]
+    fn a_table_after_unclosed_tags_is_not_refused() {
+        let open = "<font color=red>x".repeat(20_000);
+        let row = "<tr><td>a</td><td><p>b</td></tr>\n<tr><td>c<td>d\n";
+        let page = format!("{open}<table>{}</table>", row.repeat(10_000));
+        // Looking at how deep the page is overcounts for a while after the first tags.
+        assert!(parse_within(&page, 100_000_000).is_ok());
+
+        // What is inside a cell counts, and so does what a closed table was in.
+        let open = "<div>".repeat(3_000);
+        for unit in [
+            "<p>x</p>",
+            "<object></object><p>x</p>",
+            "<table></table>",
+            "<table>",
+        ] {
+            for before in ["", "<table><tr><td>"] {
+                let page = format!("{before}{open}{}", unit.repeat(3_000));
+                assert!(parse_within(&page, 12_000_000).is_err(), "{before} {unit}");
+            }
+        }
     }
 
     /// A comment after `</body>` hangs from `<html>`, however many elements are open: the
