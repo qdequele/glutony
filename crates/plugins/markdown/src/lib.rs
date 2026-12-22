@@ -22,7 +22,7 @@
 use std::fmt;
 
 use meili_ingest_plugin_sdk::DecodeLimits;
-use meili_ingest_plugin_sdk::limits::{DecodeBudget, NODE_BYTES, document_size};
+use meili_ingest_plugin_sdk::limits::{DecodeBudget, NODE_BYTES, decoded_size, document_size};
 use meili_ingest_plugin_sdk::prelude::*;
 use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use serde::Deserialize;
@@ -48,9 +48,33 @@ const MAX_NESTING: usize = 1_000;
 /// them on every line, at about 5 ns each, before it gives its first event.
 const MAX_CONTAINER_STEPS: usize = 500_000_000;
 
-/// Memory one node of the parser's tree takes, rounded up. Each line break and each
-/// punctuation character can make a node or two; words make none.
-const PARSER_NODE_BYTES: u64 = 64;
+/// Markdown extensions the parser reads. [`parser_nodes`] knows the markup of these only.
+const OPTIONS: Options = Options::ENABLE_TABLES
+    .union(Options::ENABLE_FOOTNOTES)
+    .union(Options::ENABLE_STRIKETHROUGH)
+    .union(Options::ENABLE_TASKLISTS)
+    .union(Options::ENABLE_DEFINITION_LIST);
+
+/// Memory one node of the parser's tree takes ([`parser_nodes`]).
+const PARSER_NODE_BYTES: u64 = 48;
+
+/// What `bytes` of working memory count for in a [`DecodeBudget`]: half, because the
+/// budget draws everything twice from the worker's memory. What is decoded can take twice
+/// its size once allocated; this is what the allocator hands out already.
+fn working(bytes: u64) -> u64 {
+    bytes.div_ceil(2)
+}
+
+/// What a copy of `doc` counts for: its decoded size, or its memory when that is more.
+fn copy_size(doc: &Document) -> u64 {
+    let fields = doc.fields.iter();
+    let decoded: u64 = fields
+        .map(|(key, value)| {
+            std::mem::size_of::<String>() as u64 + key.len() as u64 + decoded_size(value)
+        })
+        .sum();
+    decoded.max(working(document_size(doc)))
+}
 
 /// The Markdown extractor plugin. Stateless; construct with [`MarkdownExtractorPlugin::new`].
 #[derive(Debug, Clone, Default)]
@@ -398,6 +422,54 @@ fn check_nesting(ctx: &ActivityContext, body: &str) -> Result<(), PluginError> {
     ctx.check_cancelled()
 }
 
+/// Most nodes the parser's tree can have for `body`. The parser builds all of it before
+/// it gives its first event, so this has to be known without it.
+///
+/// Counts only what makes nodes: line breaks, inline markup and the markers that open
+/// quotes and lists. Other punctuation is text to the parser, and code, JSON and prose
+/// are full of it.
+fn parser_nodes(body: &str) -> u64 {
+    let bytes = body.as_bytes();
+    let mut nodes = 1;
+    // Nothing on this line yet but blanks and markers.
+    let mut leading = true;
+    for (i, &b) in bytes.iter().enumerate() {
+        let previous = i.checked_sub(1).and_then(|i| bytes.get(i)).copied();
+        let next = bytes.get(i + 1).copied();
+        let after_marker = matches!(next, None | Some(b' ' | b'\t' | b'\n' | b'\r'));
+        nodes += match b {
+            // The other half of a line break.
+            b'\n' if previous == Some(b'\r') => 0,
+            // A block, the text before the break and the break.
+            b'\n' | b'\r' => 3,
+            // A list and its item.
+            b'>' | b':' if leading => 2,
+            b'-' | b'+' if leading && after_marker => 2,
+            b'.' | b')' if leading && previous.is_some_and(|p| p.is_ascii_digit()) => 2,
+            // Blanks left over from a tab become a text of their own.
+            b'\t' if leading => 1,
+            // One node each, and one for the text before the run.
+            b'*' | b'_' | b'~' if previous == Some(b) => 1,
+            // A run of them is one node.
+            b'`' if previous == Some(b) => 0,
+            // Only escapes, entities and images split the text.
+            b'\\' if !next.is_some_and(|n| n.is_ascii_punctuation()) => 0,
+            b'&' if !next.is_some_and(|n| n == b'#' || n.is_ascii_alphabetic()) => 0,
+            b'!' if next != Some(b'[') => 0,
+            b'*' | b'_' | b'~' | b'`' | b'\\' | b'&' | b'!' | b'[' | b']' | b'<' | b'|' => 2,
+            _ => 0,
+        };
+        leading = match b {
+            b'\n' | b'\r' => true,
+            // The label of a footnote, whose text can start with more markers.
+            b':' if previous == Some(b']') => true,
+            b' ' | b'\t' | b'>' | b'-' | b'+' | b'*' | b':' | b'.' | b')' => leading,
+            _ => leading && b.is_ascii_digit(),
+        };
+    }
+    nodes
+}
+
 /// One heading-delimited part of the file.
 #[derive(Debug, Default)]
 struct Section {
@@ -507,11 +579,19 @@ impl<'c> Renderer<'c> {
         let Some((_, raw)) = self.heading.take() else {
             return;
         };
-        let text = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+        // Word by word: a list of the words first would take many times the text when
+        // they are short.
+        let mut text = String::new();
+        for word in raw.split_whitespace() {
+            if !text.is_empty() {
+                text.push(' ');
+            }
+            text.push_str(word);
+        }
         if text.is_empty() {
             return;
         }
-        if level == HeadingLevel::H1 && self.first_h1.is_none() {
+        if !self.cfg.split_on_headings && level == HeadingLevel::H1 && self.first_h1.is_none() {
             self.first_h1 = Some(text.clone());
         }
         if self.cfg.split_on_headings && (level as u8) <= self.cfg.heading_level {
@@ -640,16 +720,19 @@ impl<'c> Renderer<'c> {
 /// inside [`run_blocking`].
 fn extract(
     ctx: &ActivityContext,
-    blob: &Blob,
+    blob: Blob,
     cfg: &Config,
     limits: DecodeLimits,
 ) -> Result<Vec<Document>, PluginError> {
-    let base = base_id(blob);
-    let meta = base_meta(blob);
+    let base = base_id(&blob);
+    let meta = base_meta(&blob);
 
     let mut budget = DecodeBudget::new(limits, NAME).with_memory(ctx.memory().clone());
-    budget.add_bytes(blob.data.len() as u64)?;
+    budget.add_bytes(working(blob.data.len() as u64))?;
     let source = blob.text_lossy();
+    drop(blob);
+    // Next to it, the text; then, in place of the blob, what is rendered.
+    budget.add_bytes(working(source.len() as u64))?;
     let source = source.strip_prefix('\u{feff}').unwrap_or(&source);
 
     let (mut fields, body) = match split_front_matter(source).filter(|_| cfg.front_matter) {
@@ -668,27 +751,17 @@ fn extract(
         None => None,
     };
 
-    let options = Options::ENABLE_TABLES
-        | Options::ENABLE_FOOTNOTES
-        | Options::ENABLE_STRIKETHROUGH
-        | Options::ENABLE_TASKLISTS
-        | Options::ENABLE_DEFINITION_LIST;
     check_nesting(ctx, body)?;
-    let marks = body
-        .bytes()
-        .filter(|&b| b == b'\n' || b.is_ascii_punctuation())
-        .count() as u64;
-    // The parser's tree, and the text rendered from it.
-    budget.add_bytes(marks * PARSER_NODE_BYTES + body.len() as u64)?;
+    budget.add_bytes(working(parser_nodes(body) * PARSER_NODE_BYTES))?;
     let mut renderer = Renderer::new(cfg);
     let mut sections_seen = 1;
-    for (i, event) in Parser::new_ext(body, options).enumerate() {
+    for (i, event) in Parser::new_ext(body, OPTIONS).enumerate() {
         if i.is_multiple_of(CANCEL_CHECK_EVERY_EVENTS) {
             ctx.check_cancelled()?;
         }
         if matches!(event, Event::Start(Tag::Item)) {
             // The indentation `start_item` writes, which the source need not contain.
-            budget.add_bytes(2 * renderer.lists.len() as u64)?;
+            budget.add_bytes(working(2 * renderer.lists.len() as u64))?;
         }
         renderer.event(event);
         if renderer.sections.len() > sections_seen {
@@ -707,10 +780,11 @@ fn extract(
         meta,
         ..Document::default()
     };
-    let copied = document_size(&template);
+    let copied = copy_size(&template);
     let mut docs = Vec::new();
     if cfg.split_on_headings {
-        for section in &renderer.sections {
+        // One by one, so that the text of a section goes as its document comes.
+        for section in renderer.sections {
             let heading = section.heading.as_ref();
             let own = section.buf.len() + 2 * heading.map_or(0, String::len) + base.len();
             budget.add_bytes(copied + own as u64)?;
@@ -721,21 +795,24 @@ fn extract(
             let mut doc = template.clone();
             doc.id = Document::with_id(format!("{base}_s{}", docs.len() + 1), "").id;
             doc.content = content;
-            doc.title = heading.cloned().or_else(|| fm_title.clone());
-            doc.meta.section = heading.cloned();
+            doc.title = section.heading.clone().or_else(|| fm_title.clone());
+            doc.meta.section = section.heading;
             docs.push(doc);
         }
     } else {
-        // Each section's text, then the document that joins them.
+        // The document that joins the sections; each goes as it is added.
         let text: usize = renderer.sections.iter().map(|s| s.buf.len() + 2).sum();
-        budget.add_bytes(2 * text as u64)?;
-        let content = renderer
-            .sections
-            .iter()
-            .map(Section::content)
-            .filter(|c| !c.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n\n");
+        budget.add_bytes(copied + text as u64)?;
+        let mut content = String::new();
+        for section in renderer.sections {
+            let part = section.content();
+            if content.is_empty() {
+                content = part;
+            } else if !part.is_empty() {
+                content.push_str("\n\n");
+                content.push_str(&part);
+            }
+        }
         if !content.is_empty() {
             let mut doc = template;
             doc.id = Document::with_id(base, "").id;
@@ -794,7 +871,7 @@ impl Plugin for MarkdownExtractorPlugin {
         let blob = input.into_bytes()?;
         let limits = self.limits;
         let ctx = ctx.clone();
-        let docs = run_blocking(move || extract(&ctx, &blob, &cfg, limits)).await??;
+        let docs = run_blocking(move || extract(&ctx, blob, &cfg, limits)).await??;
         Ok(PluginOutput::Documents(docs))
     }
 }
@@ -1105,6 +1182,70 @@ Hard break above.
         assert!(matches!(err, PluginError::Cancelled), "{err:?}");
         let err = check_nesting(&ctx, &"a\n".repeat(CANCEL_CHECK_EVERY_LINES)).unwrap_err();
         assert!(matches!(err, PluginError::Cancelled), "{err:?}");
+    }
+
+    /// Punctuation is text to the parser: counted as nodes, it made files of 30 MB refused
+    /// with the default limits.
+    #[tokio::test]
+    async fn code_and_prose_full_of_punctuation_are_not_refused() {
+        let line =
+            r#"{"ts":"2024-01-01T00:00:00.000Z","level":"info","path":"/api/v1/items","ms":7}"#;
+        let log = format!(
+            "# Logs\n\n```json\n{}```\n",
+            format!("{line}\n").repeat(10_000)
+        );
+        let prose = "Well, \"yes\" (or no); it's 3.5% - a/b: done.\n".repeat(20_000);
+        for md in [log, prose] {
+            let limits = DecodeLimits {
+                max_decoded_bytes: 4 * md.len() as u64,
+                ..DecodeLimits::default()
+            };
+            let docs = MarkdownExtractorPlugin::with_limits(limits)
+                .execute(&ActivityContext::noop(), input(&md), serde_json::json!({}))
+                .await
+                .unwrap()
+                .into_documents()
+                .unwrap();
+            assert!(docs[0].content.len() > md.len() / 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn markup_that_fills_the_parser_tree_is_charged() {
+        // 600 KB, for 29 MB of tree.
+        for md in ["*a", "[a]", "a\n\n", "- a\n", "|a"] {
+            let m = refused(&md.repeat(600_000 / md.len()), 6 * MIB).await;
+            assert!(m.contains("PARSER_MAX_DECODED_MB"), "{md:?}: {m}");
+        }
+    }
+
+    /// The parser keeps its nodes to itself, but gives at least one event for each that
+    /// is left in the end.
+    #[test]
+    fn the_tree_is_never_larger_than_expected() {
+        for md in [
+            README,
+            "a\r\nb\r\n\r\nc",
+            "> > - 1. a\n",
+            "[^a]: - > b\n\n",
+            "|a|b|\n|-|-|\n|c|d|\n\n",
+            "```\na\n```\n",
+            "*a* __b__ ~~c~~ `d` &amp; \\* ![e](f) <b>\n",
+            "term\n: one\n: two\n\n",
+            "\tcode\n",
+        ] {
+            let md = md.repeat(20);
+            let nodes = Parser::new_ext(&md, OPTIONS)
+                .filter(|e| !matches!(e, Event::End(_)))
+                .count() as u64;
+            assert!(nodes <= parser_nodes(&md), "{nodes} {:.40?}", md);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_heading_of_many_words_is_collapsed() {
+        let docs = run("#  a \t b  *c*  \ntext", serde_json::json!({})).await;
+        assert_eq!(docs[0].title.as_deref(), Some("a b c"));
     }
 
     #[tokio::test]
