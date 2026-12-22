@@ -323,9 +323,11 @@ fn an_operator_bomb_is_refused_before_it_is_decoded() {
     refused(&pdf, limits(16));
     let array = [b"BT /F1 12 Tf [", &b"1 ".repeat(200_000)[..], b"] TJ ET"].concat();
     refused(&page(FONT, deflated("", &array, 1), &[]), limits(8));
-    // Each small array has room for four items.
-    let arrays = [b"BT /F1 12 Tf ", &b"[()] TJ ".repeat(20_000)[..], b"ET"].concat();
-    refused(&page(FONT, deflated("", &arrays, 1), &[]), limits(8));
+    // Each small array has room for four items, even an empty one.
+    for array in [&b"[()] TJ "[..], b"[] TJ "] {
+        let arrays = [b"BT /F1 12 Tf ", &array.repeat(20_000)[..], b"ET"].concat();
+        refused(&page(FONT, deflated("", &arrays, 1), &[]), limits(8));
+    }
     // Balanced and painted content costs little.
     let ordinary = [
         &b"q 1 0 0 1 0 0 cm 0 0 m 9 9 l S Q\n".repeat(10_000)[..],

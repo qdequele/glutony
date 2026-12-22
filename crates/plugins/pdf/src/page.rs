@@ -326,14 +326,17 @@ impl<'a> PageBuilder<'a> {
                         operands.clear();
                         continue;
                     };
-                    let mut cost = OPERATION_BYTES + OPERAND_BYTES * 2 * arity.max(2) as u64;
+                    // Operands are read one by one into room for four, then eight.
+                    let room = arity.next_power_of_two().max(4) as u64;
+                    let mut cost = OPERATION_BYTES + OPERAND_BYTES * room;
                     match (operator, &operands[used..]) {
                         (b"Tj", [Operand::String(raw)]) => copy.extend_from_slice(raw),
                         (b"TJ", [Operand::Array]) => {
                             copy.push(b'[');
                             copy.extend_from_slice(&array);
                             copy.push(b']');
-                            cost += grown_vec_memory::<out::Object>(array_items);
+                            // Even an empty array has room for four items.
+                            cost += grown_vec_memory::<out::Object>(array_items.max(1));
                         }
                         (b"Tf", [Operand::Name(raw), Operand::Number(size)]) => {
                             let font = self

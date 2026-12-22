@@ -196,9 +196,9 @@ fn object_memory(object: &Object) -> u64 {
 /// Memory parsing takes, counted token by token.
 #[derive(Default)]
 struct ParseCost {
-    /// Items read in each of the open arrays and dictionaries, outermost first. Deeper
-    /// ones share the last.
-    items: [u64; 8],
+    /// Items read in each of the open arrays and dictionaries, outermost first. Those of
+    /// deeper ones are not told apart.
+    items: [u64; 32],
     depth: usize,
 }
 
@@ -211,14 +211,18 @@ impl ParseCost {
     /// Count `data`, whatever offset it is read from: strings are not recognised, because
     /// the parser may start in the middle of what looks like one.
     fn add(&mut self, data: &[u8]) -> u64 {
-        let last = self.items.len() - 1;
         let mut objects = 0;
         let mut previous = b' ';
         for &b in data {
             if is_object_start(previous, b) {
-                let items = &mut self.items[self.depth.min(last)];
-                objects += Self::growth(*items);
-                *items += 1;
+                objects += match self.items.get_mut(self.depth) {
+                    Some(items) => {
+                        *items += 1;
+                        Self::growth(*items - 1)
+                    }
+                    // The most room an array that doubles has for each of its items.
+                    None => 2,
+                };
             }
             match b {
                 b'[' | b'<' => {
@@ -953,6 +957,11 @@ mod tests {
     #[test]
     fn parsing_is_counted_at_the_memory_of_the_object() {
         let list = |item: &str, times: usize| format!("[{}]", item.repeat(times));
+        // Arrays of one item more than they had room for, however deep they are.
+        let nested = |levels: usize| {
+            let arrays = list(&list("1 ", 17), 2_000);
+            format!("{}{arrays}{}", "[".repeat(levels), "]".repeat(levels))
+        };
         for text in [
             list("1 ", 3),
             list("1 ", 9),
@@ -965,6 +974,8 @@ mod tests {
             list("[1 2 3 4 5 6 7 8 9]", 2_000),
             list("<</A 1>>", 2_000),
             list("<</A 1/B 2/C(x)/D/E>>", 2_000),
+            nested(9),
+            nested(40),
         ] {
             let object = parse_object(text.as_bytes()).unwrap();
             let kept = object_memory(&object);
