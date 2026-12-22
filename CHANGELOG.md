@@ -36,6 +36,11 @@ Releases are tagged `vX.Y.Z` and build `ghcr.io/qdequele/glutony:X.Y.Z`.
   `{"url": …}` job failed.
 
 ### Fixed
+- `meili_indexer` no longer follows HTTP redirects from the Meilisearch host: the step
+  fails, without a retry, and says to set the host to the address Meilisearch answers
+  on. A connection whose host redirects (for example `http://` to `https://`) must be
+  saved with the final address. Its requests now also time out (60 s, plus time for the
+  upload of a batch) and are retried.
 - A `{"url": …}` ref whose host does not resolve on the worker (resolver unreachable,
   transient DNS error) is no longer reported as `blocked url … (URL refs obey
   SOURCE_FETCH_HOSTS)` and is no longer non-retryable: the step fails with `could not

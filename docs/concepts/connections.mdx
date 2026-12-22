@@ -94,6 +94,9 @@ the document, rather than looping on `413`.
   dropped for each file whose pipeline is pinned.
 - The host is re-checked against `MEILI_CONNECTION_HOSTS` at every run, so
   tightening the policy takes effect immediately.
+- Redirects from the host are not followed: a job whose Meilisearch answers with one
+  fails. Save the address Meilisearch itself answers on (for example `https://`, not
+  an `http://` address that redirects to it).
 - Connections are tenant-scoped like pipelines: a tenant sees its own
   connections first, then global ones, and can only modify its own.
 - A tenant pipeline may only name its **own** connections. Global connections are
