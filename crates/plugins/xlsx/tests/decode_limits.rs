@@ -338,8 +338,8 @@ async fn a_long_part_name_copied_by_every_sheet_is_counted() {
     assert!(peak < 8 * MB, "peaked at {peak} bytes");
 }
 
-/// Extract with 20 MB already held by the step, in a pool of 100 MB where another large
-/// step may be running (`crowded`). Returns what the step holds in the end.
+/// Extract with 20 MB already held by the step, in a pool of 100 MB whose rest another
+/// step may hold (`crowded`). Returns what the step holds in the end.
 async fn extract_next_to_others(
     bytes: Vec<u8>,
     crowded: bool,
@@ -348,10 +348,9 @@ async fn extract_next_to_others(
     let pool = MemoryPool::with_wait(100 * MB as u64, wait);
     let others = pool.lease(Default::default());
     let lease = pool.lease(Default::default());
-    // Within the part of the pool steps share, so this step is not yet the large one.
     lease.grow(20 * MB as u64).await.unwrap();
     if crowded {
-        others.grow(60 * MB as u64).await.unwrap();
+        others.grow(80 * MB as u64).await.unwrap();
     }
     let ctx = ActivityContext::noop().with_memory(lease);
     let input = PluginInput::Bytes(Blob::new(bytes, "x", Some("book".into())));
