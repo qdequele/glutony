@@ -26,7 +26,9 @@ use uuid::Uuid;
 
 use crate::source_activity::{
     RecordRunInput, ResolveSourceInput, ResolveSourceOutput, SourceActivities, SourceJob,
+    resolve_retry,
 };
+use crate::tries::counted_options;
 use crate::workflow::{
     PipelineWorkflow, deepest_failure_message, describe_activity_failure, to_utc,
 };
@@ -181,18 +183,12 @@ impl SourceRunWorkflow {
 /// and staging it into the blob store.
 const RESOLVE_START_TO_CLOSE: Duration = Duration::from_secs(15 * 60);
 
-/// Each attempt gets [`RESOLVE_START_TO_CLOSE`], which outlasts the fetch's own deadline;
-/// transient network failures get a few retries before the run is given up until the
-/// next tick.
+/// Each attempt gets [`RESOLVE_START_TO_CLOSE`], which outlasts the fetch's own deadline. The
+/// activity counts its tries itself: waiting for memory is none ([`crate::tries`]).
 fn resolve_options() -> ActivityOptions {
-    ActivityOptions::with_start_to_close_timeout(RESOLVE_START_TO_CLOSE)
-        .retry_policy(
-            RetryPolicy::builder()
-                .maximum_attempts(3)
-                .initial_interval(Duration::from_secs(10))
-                .backoff_coefficient(3.0)
-                .build(),
-        )
+    let (timeouts, policy) = counted_options(&resolve_retry(), RESOLVE_START_TO_CLOSE);
+    ActivityOptions::with_close_timeouts(timeouts)
+        .retry_policy(policy)
         .build()
 }
 

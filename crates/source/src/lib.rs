@@ -18,6 +18,7 @@ pub mod guard;
 pub mod host_policy;
 pub mod model;
 pub mod secret;
+pub mod spool;
 pub mod template;
 pub mod url;
 
@@ -29,6 +30,7 @@ pub use model::{
     SourceRunInput, redact,
 };
 pub use secret::{SecretKey, open_json, seal_json};
+pub use spool::{Spool, SpoolWriter};
 pub use template::render;
 pub use url::{UrlConnector, probe_content_type};
 

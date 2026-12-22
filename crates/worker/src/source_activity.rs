@@ -15,15 +15,16 @@
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
-use meili_ingest_blob::BlobStore;
+use meili_ingest_blob::{BlobError, BlobStore, Upload};
 use meili_ingest_plugin_sdk::{
-    Blob, JobGroup, JobStatus, MeiliContext, MemoryPool, PipelineDefinition, PipelineWorkflowInput,
-    PluginError,
+    Backoff, Blob, JobGroup, JobStatus, MeiliContext, MemoryLease, MemoryPool, PipelineDefinition,
+    PipelineWorkflowInput, PluginError, RetryConfig,
 };
 use meili_ingest_router::mime_to_default_index;
 use meili_ingest_source::{
     FetchAuth, HostPolicy, IncrementalState, Location, Resolution, ResolveRuntime, RunOutcome,
-    SecretKey, SourceConnector, SourceDefinition, SourceError, UrlConnector, open_json,
+    SecretKey, SourceConnector, SourceDefinition, SourceError, Spool, SpoolWriter, UrlConnector,
+    open_json,
 };
 use meili_ingest_usage::lab::{SourceStatus, SourceStatusChange, lab_source_status_event};
 use serde::{Deserialize, Serialize};
@@ -33,10 +34,7 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::activity::to_activity_error;
-
-/// How long a fetch may wait for memory at a time. After the longest download it still
-/// ends within the attempt (`RESOLVE_START_TO_CLOSE`), which does not heartbeat.
-const MEMORY_WAIT: std::time::Duration = std::time::Duration::from_secs(3 * 60);
+use crate::tries;
 
 /// Shared state of the source-run activities.
 pub struct SourceActivities {
@@ -407,6 +405,17 @@ impl SourceActivities {
         &self,
         input: &ResolveSourceInput,
     ) -> Result<ResolveSourceOutput, PluginError> {
+        self.resolve_with(input, self.memory.lease(Arc::default()))
+            .await
+    }
+
+    /// [`Self::resolve`], drawing from `memory`. It fails at once when there is no room, and
+    /// may then be called again: what it downloaded is kept.
+    async fn resolve_with(
+        &self,
+        input: &ResolveSourceInput,
+        memory: MemoryLease,
+    ) -> Result<ResolveSourceOutput, PluginError> {
         let source_id = input.source_id;
         let row: SourceRow = self
             .get_json(
@@ -473,6 +482,13 @@ impl SourceActivities {
             }
         };
 
+        let download = Arc::new(BlobSpool {
+            store: self.blob.clone(),
+            key: BlobStore::staged_key(
+                source_job_id(input.run_id, source_id, input.scheduled_at, 0),
+                "input/fetched-source",
+            ),
+        });
         let rt = ResolveRuntime::new(
             self.fetch_policy.clone(),
             input.scheduled_at,
@@ -482,14 +498,18 @@ impl SourceActivities {
         // only that a host is not allowed, never which hosts are.
         .listing_allowed_hosts(d.tenant_id.is_none())
         // Held until the items are staged.
-        .with_memory(self.memory.lease_waiting(Arc::default(), MEMORY_WAIT));
+        .with_memory(memory.clone())
+        .with_spool(download.clone());
         let connector = match &d.location {
             Location::Url { .. } => UrlConnector,
         };
         let resolution = connector
             .resolve(&d.location, auth.as_ref(), &row.state, &rt)
-            .await
-            .map_err(from_source_error)?;
+            .await;
+        if !memory.was_refused() {
+            download.forget().await;
+        }
+        let resolution = resolution.map_err(from_source_error)?;
 
         let (items, state) = match resolution {
             Resolution::Unchanged => return Ok(ResolveSourceOutput::Unchanged),
@@ -690,6 +710,92 @@ impl SourceActivities {
     }
 }
 
+/// How often a fetch is tried: transient network failures get a few retries before the run
+/// is given up until the next tick.
+pub(crate) fn resolve_retry() -> RetryConfig {
+    RetryConfig {
+        max_attempts: 3,
+        backoff: Backoff::Exponential,
+        initial_interval_secs: 15,
+    }
+}
+
+/// Keeps a source's download in the blob store.
+#[derive(Debug)]
+struct BlobSpool {
+    store: BlobStore,
+    key: String,
+}
+
+impl BlobSpool {
+    /// Next to the content: what is known about it, once it is complete.
+    fn about(&self) -> String {
+        format!("{}.json", self.key)
+    }
+
+    /// Nothing reads it again. Best effort.
+    async fn forget(&self) {
+        for key in [self.about(), self.key.clone()] {
+            if let Err(e) = self.store.delete(&key).await {
+                tracing::debug!(key, error = %e, "downloaded source not deleted");
+            }
+        }
+    }
+}
+
+fn spool_error(e: BlobError) -> PluginError {
+    match e {
+        BlobError::Memory(e) => e,
+        e => PluginError::Retryable(format!("keeping the download in the blob store: {e}")),
+    }
+}
+
+#[async_trait::async_trait]
+impl Spool for BlobSpool {
+    async fn start(&self) -> Result<Box<dyn SpoolWriter>, PluginError> {
+        let upload = Upload::start(&self.store, &self.key).await;
+        Ok(Box::new(BlobSpoolWriter {
+            upload: upload.map_err(spool_error)?,
+            store: self.store.clone(),
+            about: self.about(),
+        }))
+    }
+
+    async fn finished(&self) -> Result<Option<String>, PluginError> {
+        match self.store.get(&self.about()).await {
+            Ok(about) => Ok(String::from_utf8(about.into()).ok()),
+            Err(BlobError::NotFound(_)) => Ok(None),
+            Err(e) => Err(spool_error(e)),
+        }
+    }
+
+    async fn read(&self, memory: &MemoryLease) -> Result<Vec<u8>, PluginError> {
+        let store = self.store.with_memory(memory.clone());
+        let body = store.get(&self.key).await.map_err(spool_error)?;
+        Ok(body.into())
+    }
+}
+
+struct BlobSpoolWriter {
+    upload: Upload,
+    store: BlobStore,
+    about: String,
+}
+
+#[async_trait::async_trait]
+impl SpoolWriter for BlobSpoolWriter {
+    async fn write(&mut self, part: Vec<u8>) -> Result<(), PluginError> {
+        self.upload.put_part(part).await.map_err(spool_error)
+    }
+
+    async fn finish(self: Box<Self>, about: String) -> Result<(), PluginError> {
+        self.upload.complete().await.map_err(spool_error)?;
+        // Written last: the content is complete once this is there.
+        let written = self.store.put(&self.about, about.into_bytes().into()).await;
+        written.map_err(spool_error)
+    }
+}
+
 /// The part of `POST /internal/source-runs`'s answer this worker reads.
 #[derive(Debug, Deserialize)]
 struct RecordedRunAnswer {
@@ -717,10 +823,15 @@ impl SourceActivities {
     #[activity]
     pub async fn resolve_source(
         self: Arc<Self>,
-        _ctx: ActivityContext,
+        ctx: ActivityContext,
         input: ResolveSourceInput,
     ) -> Result<ResolveSourceOutput, ActivityError> {
-        self.resolve(&input).await.map_err(to_activity_error)
+        let key = source_job_id(input.run_id, input.source_id, input.scheduled_at, 0);
+        tries::run(&ctx, &self.memory, resolve_retry(), key, |memory| {
+            let (this, input) = (self.clone(), input.clone());
+            async move { this.resolve_with(&input, memory).await }
+        })
+        .await
     }
 
     /// Record a finished run (and its new state, on success).

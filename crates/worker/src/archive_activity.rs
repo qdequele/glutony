@@ -235,6 +235,15 @@ impl From<PluginError> for ExpandError {
     }
 }
 
+/// The memory an archive takes while it is walked, given back once this is dropped.
+struct Walking(MemoryLease);
+
+impl Drop for Walking {
+    fn drop(&mut self) {
+        self.0.shrink(u64::MAX);
+    }
+}
+
 /// Heartbeat details of an expansion, handed to its next attempt.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct ExpandProgress {
@@ -632,18 +641,35 @@ impl ArchiveActivities {
             .walks
             .try_enter(&input.tenant_id, retry_in)
             .ok_or_else(|| ExpandError::Busy("another archive is being expanded".into()))?;
-        let memory = self.base.memory.lease(Arc::default());
+        let key = Uuid::new_v5(&input.job_id, b"archive");
+        let memory =
+            self.base
+                .memory
+                .lease_with_turn(key, 0, Arc::default(), Duration::from_secs(5));
+        // An archive that finds no memory comes back like one that finds no place.
+        let busy = |e: PluginError| match e {
+            PluginError::Retryable(why) if memory.was_refused() => {
+                memory.comes_back_in(retry_in);
+                ExpandError::Busy(why)
+            }
+            e => ExpandError::Failed(e),
+        };
+        memory.book().map_err(busy)?;
         let blob = match archive {
             PluginInput::Ref(r) => {
                 let store = self.blob().with_memory(memory.clone());
-                tokio::time::timeout(self.download_deadline, store.fetch_ref(&r, &self.base.http))
-                    .await
-                    .map_err(|_| {
-                        PluginError::Retryable(
+                let read = store.fetch_ref(&r, &self.base.http);
+                match tokio::time::timeout(self.download_deadline, read).await {
+                    Ok(read) => read.map_err(|e| match e {
+                        BlobError::Memory(e) => busy(e),
+                        e => from_fetch_error(e),
+                    })?,
+                    Err(_) => {
+                        return Err(ExpandError::Failed(PluginError::Retryable(
                             "reading the archive from the blob store: timeout".into(),
-                        )
-                    })?
-                    .map_err(from_fetch_error)?
+                        )));
+                    }
+                }
             }
             PluginInput::Bytes(b) => b,
             other => {
@@ -654,8 +680,9 @@ impl ArchiveActivities {
             }
         };
         let out = self
-            .expand_blob(input.job_id, blob, (place, memory))
-            .await?;
+            .expand_blob(input.job_id, blob, (place, Walking(memory.clone())))
+            .await
+            .map_err(busy)?;
         if downloaded {
             // The files are staged: the copy they came from is not read again.
             for key in download_keys(input.job_id).iter().rev() {
@@ -673,7 +700,7 @@ impl ArchiveActivities {
         &self,
         archive_job_id: Uuid,
         blob: Blob,
-        held: (Pass, MemoryLease),
+        held: (Pass, Walking),
     ) -> Result<ExpandArchiveOutput, PluginError> {
         // Magic bytes first: a URL can be named `.zip` and serve a tarball.
         let format = Format::sniff(&blob.data)

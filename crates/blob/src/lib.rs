@@ -915,9 +915,19 @@ impl BlobStore {
         key: &str,
     ) -> Result<ContentRef, BlobError> {
         let mut opened = self.open_remote(r, http).await?;
+        if let Some(mut small) = self.copy_body(&mut opened.body, key).await? {
+            self.put(key, Bytes::from(small.take())).await?;
+            small.release_taken();
+        }
+        Ok(opened.staged_at(key))
+    }
+
+    /// Read `body`: returned when it is smaller than one part of [`SPOOL_PART`] bytes, else
+    /// copied to `key`.
+    async fn copy_body(&self, body: &mut Body, key: &str) -> Result<Option<LeasedBuf>, BlobError> {
         let mut part = LeasedBuf::with_capacity(&self.memory, SPOOL_PART);
         let mut upload: Option<Upload> = None;
-        while let Some(mut chunk) = opened.body.next().await? {
+        while let Some(mut chunk) = body.next().await? {
             while !chunk.is_empty() {
                 let room = SPOOL_PART - part.data.len();
                 let piece = chunk.split_to(room.min(chunk.len()));
@@ -932,24 +942,125 @@ impl BlobStore {
                 }
             }
         }
-        match upload {
-            // Smaller than one part: written in one go.
-            None => self.put(key, Bytes::from(part.take())).await?,
-            Some(mut upload) => {
-                if !part.data.is_empty() {
-                    upload.put_part(part.take()).await?;
+        let Some(mut upload) = upload else {
+            return Ok(Some(part));
+        };
+        if !part.data.is_empty() {
+            upload.put_part(part.take()).await?;
+        }
+        upload.complete().await?;
+        part.release_taken();
+        Ok(None)
+    }
+
+    /// Download the URLs and object refs of a step's `input`, so that a slow server never
+    /// makes the step hold more than one part of [`SPOOL_PART`] bytes: a larger content is
+    /// copied to this store and stays a reference, to be read at once by
+    /// [`BlobStore::resolve_input`].
+    ///
+    /// `name` tells the copies of this step from those of others of the job. They are found
+    /// again when it is retried, until [`BlobStore::forget_downloads`].
+    pub async fn download_input(
+        &self,
+        input: PluginInput,
+        http: &reqwest::Client,
+        job_id: Uuid,
+        name: Uuid,
+    ) -> Result<PluginInput, BlobError> {
+        Ok(match input {
+            PluginInput::Ref(r) => {
+                let key = download_key(job_id, name, 0);
+                self.download_ref(r, http, &key).await?.into()
+            }
+            PluginInput::Many(outputs) => {
+                let mut downloaded = Vec::with_capacity(outputs.len());
+                for (n, output) in outputs.into_iter().enumerate() {
+                    downloaded.push(match output {
+                        PluginOutput::Ref(r) => {
+                            let key = download_key(job_id, name, n);
+                            self.download_ref(r, http, &key).await?
+                        }
+                        other => other,
+                    });
                 }
-                upload.complete().await?;
+                PluginInput::Many(downloaded)
+            }
+            other => other,
+        })
+    }
+
+    async fn download_ref(
+        &self,
+        r: ContentRef,
+        http: &reqwest::Client,
+        key: &str,
+    ) -> Result<PluginOutput, BlobError> {
+        if matches!(r, ContentRef::Staged { .. }) {
+            return Ok(PluginOutput::Ref(r));
+        }
+        let marker = format!("{key}.json");
+        match self.get(&marker).await {
+            Ok(bytes) => {
+                if let Ok(staged) = serde_json::from_slice(&bytes) {
+                    return Ok(PluginOutput::Ref(staged));
+                }
+            }
+            Err(BlobError::NotFound(_)) => {}
+            Err(e) => return Err(e),
+        }
+        let mut opened = self.open_remote(&r, http).await?;
+        if let Some(mut small) = self.copy_body(&mut opened.body, key).await? {
+            // Unless the step comes back for memory: it must not download it a third time.
+            if self.memory.need() == 0 {
+                return Ok(PluginOutput::Bytes(
+                    Blob::new(small.into_vec(), opened.mime, opened.filename)
+                        .with_origin(Some(opened.origin))
+                        .with_charset(opened.charset),
+                ));
+            }
+            self.put(key, Bytes::from(small.take())).await?;
+            small.release_taken();
+        }
+        let staged = opened.staged_at(key);
+        // Written last: the copy is complete once this names it.
+        self.put(&marker, serde_json::to_vec(&staged)?.into())
+            .await?;
+        Ok(PluginOutput::Ref(staged))
+    }
+
+    /// Keys of what [`BlobStore::download_input`] copied for the step `name`, among the
+    /// references of the `input` it returned.
+    pub fn downloads(input: &PluginInput, job_id: Uuid, name: Uuid) -> Vec<String> {
+        let outputs = match input {
+            PluginInput::Ref(r) => vec![r],
+            PluginInput::Many(outputs) => {
+                let refs = outputs.iter().filter_map(|o| match o {
+                    PluginOutput::Ref(r) => Some(r),
+                    _ => None,
+                });
+                refs.collect()
+            }
+            _ => vec![],
+        };
+        let own = Self::staged_key(job_id, &format!("{DOWNLOADS}{}-", name.simple()));
+        let keys = outputs.into_iter().filter_map(|r| match r {
+            ContentRef::Staged { uri, .. } if uri.starts_with(&own) => Some(uri.clone()),
+            _ => None,
+        });
+        keys.collect()
+    }
+
+    /// Delete these [`BlobStore::downloads`]: nothing reads them again once the step is
+    /// done. Best effort, the job's blobs are swept in any case.
+    pub async fn forget_downloads(&self, keys: &[String]) {
+        for key in keys {
+            // The marker first: it must never name a copy that is gone.
+            for key in [format!("{key}.json"), key.clone()] {
+                if let Err(e) = self.delete(&key).await {
+                    tracing::debug!(key, error = %e, "downloaded input not deleted");
+                }
             }
         }
-        part.release_taken();
-        Ok(ContentRef::Staged {
-            uri: key.to_owned(),
-            mime: Some(opened.mime),
-            filename: opened.filename,
-            origin: Some(opened.origin),
-            charset: opened.charset,
-        })
     }
 
     /// Request a URL or object ref and stop before its body: everything the two ways
@@ -1498,6 +1609,28 @@ struct Remote {
     charset: Option<String>,
 }
 
+impl Remote {
+    /// The reference to this content once its body is at `key`.
+    fn staged_at(self, key: &str) -> ContentRef {
+        ContentRef::Staged {
+            uri: key.to_owned(),
+            mime: Some(self.mime),
+            filename: self.filename,
+            origin: Some(self.origin),
+            charset: self.charset,
+        }
+    }
+}
+
+/// Where download number `n` of the step `name` goes: next to the uploads, because its MIME
+/// is the tenant's and must never pass for a spilled output ([`is_spill_key`]).
+fn download_key(job_id: Uuid, name: Uuid, n: usize) -> String {
+    BlobStore::staged_key(job_id, &format!("{DOWNLOADS}{}-{n}", name.simple()))
+}
+
+/// Start of the name of every download, under `jobs/<job>/`.
+const DOWNLOADS: &str = "input/fetched-";
+
 /// The body of a URL or object ref as it downloads, held to the size cap and to the
 /// [`FetchPace`].
 struct Body {
@@ -1691,10 +1824,11 @@ const SPOOL_PART: usize = 8 * 1024 * 1024;
 
 /// A multipart upload, aborted unless it completes: a store keeps (and bills) the parts
 /// of an abandoned one.
-struct Upload(Option<Box<dyn MultipartUpload>>);
+pub struct Upload(Option<Box<dyn MultipartUpload>>);
 
 impl Upload {
-    async fn start(store: &BlobStore, key: &str) -> Result<Self, BlobError> {
+    /// Start writing `key`, which exists once the upload is complete.
+    pub async fn start(store: &BlobStore, key: &str) -> Result<Self, BlobError> {
         let upload = store
             .store
             .put_multipart(&store.full_path(key))
@@ -1703,7 +1837,8 @@ impl Upload {
         Ok(Self(Some(upload)))
     }
 
-    async fn put_part(&mut self, part: impl Into<PutPayload>) -> Result<(), BlobError> {
+    /// Append a part. All but the last have the same size, at least 5 MiB.
+    pub async fn put_part(&mut self, part: impl Into<PutPayload>) -> Result<(), BlobError> {
         if let Some(upload) = &mut self.0 {
             upload
                 .put_part(part.into())
@@ -1713,7 +1848,8 @@ impl Upload {
         Ok(())
     }
 
-    async fn complete(mut self) -> Result<(), BlobError> {
+    /// Every part is there.
+    pub async fn complete(mut self) -> Result<(), BlobError> {
         if let Some(upload) = &mut self.0 {
             upload.complete().await.map_err(BlobError::from_store)?;
         }
@@ -2327,7 +2463,7 @@ mod tests {
         // Next to a large step there is room for the doubled buffer alone, which is not
         // enough: both exist during the copy.
         let neighbour = pool.lease(Arc::default());
-        neighbour.grow(5 * MIN_BUFFER as u64).await.unwrap();
+        neighbour.grow(11 * MIN_BUFFER as u64 / 2).await.unwrap();
         assert!(buf.extend(&[1], u64::MAX).await.is_err());
         drop(neighbour);
         buf.extend(&[1], u64::MAX).await.unwrap();
@@ -2421,6 +2557,96 @@ mod tests {
                 "{err:?}"
             );
         }
+    }
+
+    /// A server that sends `body` once per connection, the last byte only when told to.
+    async fn slow_server(body: Vec<u8>, send_last: Arc<tokio::sync::Notify>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/a.csv", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let _ = socket.read(&mut [0; 4096]).await;
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/csv\r\ncontent-length: {}\r\n\r\n",
+                    body.len()
+                );
+                let (most, last) = body.split_at(body.len() - 1);
+                socket.write_all(head.as_bytes()).await.unwrap();
+                socket.write_all(most).await.unwrap();
+                send_last.notified().await;
+                socket.write_all(last).await.unwrap();
+            }
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn a_step_holds_next_to_nothing_while_a_slow_server_sends_its_input() {
+        let (job, step) = (Uuid::new_v4(), Uuid::new_v4());
+        let body = vec![7; 3 * SPOOL_PART + 100];
+        let send_last = Arc::new(tokio::sync::Notify::new());
+        let url = slow_server(body.clone(), send_last.clone()).await;
+        let pool = pool(1 << 30);
+        let store = BlobStore::memory();
+        let counted = store.with_memory(pool.lease(Arc::default()));
+        let input = PluginInput::Ref(url_ref(url));
+        let http = reqwest::Client::new();
+        let download = tokio::spawn({
+            let (store, input, http) = (counted.clone(), input.clone(), http.clone());
+            async move { store.download_input(input, &http, job, step).await }
+        });
+        eventually("most of it arrived", || {
+            pool.used() == 99 && counted.memory.peak() >= SPOOL_PART as u64
+        })
+        .await;
+        assert!(counted.memory.peak() <= 2 * SPOOL_PART as u64);
+        send_last.notify_one();
+        let downloaded = download.await.unwrap().unwrap();
+        assert_eq!(pool.used(), 0);
+
+        // A retry does not ask the server again: it would not answer.
+        let again = counted.download_input(input, &http, job, step).await;
+        assert_eq!(again.unwrap(), downloaded);
+        let copies = BlobStore::downloads(&downloaded, job, step);
+        assert_eq!(copies.len(), 1);
+        match counted.resolve_input(downloaded, &http).await.unwrap() {
+            PluginInput::Bytes(b) => {
+                assert!(b.data == body);
+                assert_eq!(
+                    (b.mime.as_str(), b.filename),
+                    ("text/csv", Some("a.csv".into()))
+                );
+            }
+            other => panic!("{:?}", other.kind()),
+        }
+        store.forget_downloads(&copies).await;
+        assert_eq!(keys(&store).await, Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn a_small_download_is_kept_only_for_a_step_that_comes_back() {
+        let send_last = Arc::new(tokio::sync::Notify::new());
+        let url = slow_server(b"a,b".to_vec(), send_last.clone()).await;
+        let http = reqwest::Client::new();
+        let pool = pool(1 << 20);
+        for (need, is_kept) in [(0, false), (1, true)] {
+            let store = BlobStore::memory();
+            let lease = pool.lease_with_turn(Uuid::new_v4(), need, Arc::default(), Duration::ZERO);
+            send_last.notify_one();
+            let input = PluginInput::Ref(url_ref(url.clone()));
+            let counted = store.with_memory(lease);
+            let got = counted.download_input(input, &http, Uuid::new_v4(), Uuid::new_v4());
+            assert_eq!(matches!(got.await.unwrap(), PluginInput::Ref(_)), is_kept);
+            assert_eq!(keys(&store).await.len(), if is_kept { 2 } else { 0 });
+        }
+    }
+
+    #[tokio::test]
+    async fn a_download_never_passes_for_a_step_output() {
+        // Its MIME is what the tenant's server says.
+        let key = download_key(Uuid::new_v4(), Uuid::new_v4(), 0);
+        assert!(!is_spill_key(&key), "{key}");
     }
 
     #[tokio::test]

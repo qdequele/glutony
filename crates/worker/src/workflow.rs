@@ -16,8 +16,8 @@ use chrono::{DateTime, Utc};
 
 use meili_ingest_plugin_sdk::{
     INDEXER_PLUGIN, IndexReport, JobStatus, PipelineWorkflowInput, PipelineWorkflowOutput,
-    PluginInput, PluginOutput, StepActivityInput, StepDefinition, WorkflowProgress,
-    inject_meili_context,
+    PluginInput, PluginOutput, RetryConfig, StepActivityInput, StepActivityOutput, StepDefinition,
+    StepTries, WorkflowProgress, inject_meili_context,
 };
 use meili_ingest_router::plugin_task_queue;
 use meili_ingest_usage::lab::reason::INVALID_CONFIG;
@@ -26,7 +26,7 @@ use temporalio_common::RetryPolicy;
 use temporalio_common::error::IncomingError;
 use temporalio_common::protos::temporal::api::failure::v1::Failure;
 use temporalio_macros::{workflow, workflow_methods};
-use temporalio_sdk::workflows::join_all;
+use temporalio_sdk::workflows::{join_all, select};
 use temporalio_sdk::{
     ActivityCancellationType, ActivityCloseTimeouts, ActivityExecutionError, ActivityOptions,
     ApplicationFailure, SyncWorkflowContext, WorkflowCancellationToken, WorkflowContext,
@@ -36,8 +36,9 @@ use temporalio_sdk::{
 use crate::activity::{FanOutActivityInput, JobStartedInput, StepActivities, StepFailureDetails};
 use crate::dag::{
     BranchError, FanOut, RoundEnd, StepFailure, StepMetering, StepOutcome, fan_out_branches,
-    merge_branches, merge_total, ready_steps, resolve_input, retry_params, settle_round,
+    merge_branches, merge_total, ready_steps, resolve_input, settle_round,
 };
+use crate::tries::counted_options;
 
 /// Upper bound on parallel activities scheduled by one fan-out step (keeps the
 /// workflow history well under Temporal's event limits).
@@ -52,9 +53,16 @@ const USAGE_RETRY_WINDOW: Duration = Duration::from_secs(7 * 24 * 3_600);
 /// 20 s independently of the plugin.
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(90);
 
+/// How much later than the step's own timeout Temporal cuts an attempt: the activity gives
+/// its plugin 10 s to stop, then has to answer.
+const TIMEOUT_MARGIN: Duration = Duration::from_secs(20);
+
 /// Patch marker: a cancelled job waits for its running steps to answer the cancellation,
 /// because only their answer says how many documents they had written. A history
 /// recorded without it stopped at once, and must replay that way.
+///
+/// Asked for only once a job is cancelled: a worker that does not know the marker cannot
+/// go on with a job that has it, so the jobs that are not cancelled survive a rollback.
 const WAIT_FOR_CANCELLED_STEPS: &str = "wait-for-cancelled-steps";
 
 /// One ingest job.
@@ -99,7 +107,6 @@ impl PipelineWorkflow {
                 return Err(ApplicationFailure::non_retryable(anyhow::anyhow!(msg)).into());
             }
         };
-        let wait_for_cancelled = ctx.patched(WAIT_FOR_CANCELLED_STEPS);
         ctx.state_mut(|s| {
             s.progress.status = JobStatus::Running;
             s.progress.total_steps = order.len();
@@ -151,7 +158,7 @@ impl PipelineWorkflow {
             // Run all ready (mutually independent) steps in parallel.
             let mut step_futs = Vec::with_capacity(ready.len());
             for step in &ready {
-                step_futs.push(Self::run_step(ctx, &input, step, &done, wait_for_cancelled));
+                step_futs.push(Self::run_step(ctx, &input, step, &done));
             }
             let results = join_all(step_futs).await;
 
@@ -171,7 +178,8 @@ impl PipelineWorkflow {
             done.extend(round.outputs);
             // A step asked to stop may fail instead (its request was cut short): the job
             // was cancelled all the same.
-            let cancelled = wait_for_cancelled && ctx.cancellation_token().is_cancelled();
+            let cancelled =
+                ctx.cancellation_token().is_cancelled() && ctx.patched(WAIT_FOR_CANCELLED_STEPS);
             match round.end {
                 None => {}
                 Some(_) if cancelled => {
@@ -457,28 +465,40 @@ impl PipelineWorkflow {
         }
     }
 
-    /// `wait_for_cancelled`: whether a cancelled activity is waited for
-    /// ([`WAIT_FOR_CANCELLED_STEPS`]). The activity gives its plugin a few seconds to stop,
-    /// and one whose worker is gone ends with its heartbeat timeout.
-    fn activity_options(step: &StepDefinition, wait_for_cancelled: bool) -> ActivityOptions {
-        let retry = retry_params(&step.effective_retry());
-        let policy = RetryPolicy::builder()
-            .maximum_attempts(retry.maximum_attempts)
-            .backoff_coefficient(retry.backoff_coefficient)
-            .initial_interval(Duration::from_secs(retry.initial_interval_secs))
-            .build();
-        ActivityOptions::with_start_to_close_timeout(Duration::from_secs(
-            step.effective_timeout_secs(),
-        ))
-        .task_queue(plugin_task_queue(&step.plugin).to_string())
-        .heartbeat_timeout(HEARTBEAT_TIMEOUT)
-        .retry_policy(policy)
-        .cancellation_type(if wait_for_cancelled {
-            ActivityCancellationType::WaitCancellationCompleted
-        } else {
-            ActivityCancellationType::TryCancel
-        })
-        .build()
+    fn activity_options(step: &StepDefinition) -> ActivityOptions {
+        // The activity ends a try that takes too long itself; this is for one that cannot.
+        let start_to_close =
+            Duration::from_secs(step.effective_timeout_secs()).saturating_add(TIMEOUT_MARGIN);
+        let (timeouts, policy) = counted_options(&step.effective_retry(), start_to_close);
+        ActivityOptions::with_close_timeouts(timeouts)
+            .task_queue(plugin_task_queue(&step.plugin).to_string())
+            .heartbeat_timeout(HEARTBEAT_TIMEOUT)
+            .retry_policy(policy)
+            .cancellation_type(ActivityCancellationType::WaitCancellationCompleted)
+            .build()
+    }
+
+    /// Run one step activity. When the job is cancelled, wait for it to answer: it gives
+    /// its plugin a few seconds to stop, and one whose worker is gone ends with its
+    /// heartbeat timeout. See [`WAIT_FOR_CANCELLED_STEPS`].
+    async fn execute_step(
+        ctx: &WorkflowContext<Self>,
+        input: StepActivityInput,
+        opts: ActivityOptions,
+    ) -> Result<StepActivityOutput, BranchError> {
+        let mut step = ctx.execute_activity(StepActivities::execute_step, input, opts);
+        let token = ctx.cancellation_token();
+        let mut cancelled = token.cancelled();
+        let ended = select! {
+            ended = step => ended,
+            _ = cancelled => {
+                if !ctx.patched(WAIT_FOR_CANCELLED_STEPS) {
+                    return Err(BranchError::Cancelled { documents: 0 });
+                }
+                step.await
+            }
+        };
+        ended.map_err(Self::branch_error)
     }
 
     fn step_config(step: &StepDefinition, input: &PipelineWorkflowInput) -> serde_json::Value {
@@ -502,12 +522,12 @@ impl PipelineWorkflow {
 
     /// Failure of a step that is one activity: there is nothing to meter but the
     /// documents it had written, since a failed activity returns no output.
-    fn map_activity_error(e: ActivityExecutionError) -> StepFailure {
+    fn step_failure(e: BranchError) -> StepFailure {
         let metering = |documents| StepMetering {
             documents,
             ..StepMetering::none(1)
         };
-        match Self::branch_error(e) {
+        match e {
             BranchError::Cancelled { documents } => {
                 StepFailure::Cancelled((documents > 0).then(|| metering(documents)))
             }
@@ -524,9 +544,8 @@ impl PipelineWorkflow {
         input: &PipelineWorkflowInput,
         step: &StepDefinition,
         done: &HashMap<String, PluginOutput>,
-        wait_for_cancelled: bool,
     ) -> Result<StepOutcome, StepFailure> {
-        let opts = Self::activity_options(step, wait_for_cancelled);
+        let opts = Self::activity_options(step);
         let config = Self::step_config(step, input);
         let merge_total = merge_total(&input.pipeline, &step.id);
         let mk = |branch: Option<usize>, total: Option<usize>, branch_input: PluginInput| {
@@ -540,19 +559,18 @@ impl PipelineWorkflow {
                 branch_total: total,
                 merge_total,
                 tenant_id: input.context.tenant_id.clone(),
+                tries: Some(StepTries {
+                    retry: step.effective_retry(),
+                    timeout_secs: step.effective_timeout_secs(),
+                }),
             }
         };
 
         let Some(path) = step.fan_out.as_deref() else {
             let step_input = resolve_input(step, &input.input, done);
-            let out = ctx
-                .execute_activity(
-                    StepActivities::execute_step,
-                    mk(None, None, step_input),
-                    opts,
-                )
+            let out = Self::execute_step(ctx, mk(None, None, step_input), opts)
                 .await
-                .map_err(Self::map_activity_error)?;
+                .map_err(Self::step_failure)?;
             return Ok(StepOutcome {
                 metering: StepMetering {
                     branches: 1,
@@ -575,6 +593,8 @@ impl PipelineWorkflow {
         let branches = match fan_out_branches(path, upstream, MAX_FAN_OUT_BRANCHES) {
             FanOut::Branches(b) => b,
             FanOut::NeedsActivity(spilled) => {
+                let (timeouts, policy) =
+                    counted_options(&RetryConfig::default(), Duration::from_secs(300));
                 let expanded = ctx
                     .execute_activity(
                         StepActivities::expand_fan_out,
@@ -585,13 +605,13 @@ impl PipelineWorkflow {
                             path: path.to_string(),
                             max_branches: MAX_FAN_OUT_BRANCHES,
                         },
-                        ActivityOptions::with_start_to_close_timeout(Duration::from_secs(300))
+                        ActivityOptions::with_close_timeouts(timeouts)
                             .task_queue("workers-general".to_string())
-                            .retry_policy(RetryPolicy::builder().maximum_attempts(3).build())
+                            .retry_policy(policy)
                             .build(),
                     )
                     .await
-                    .map_err(Self::map_activity_error)?;
+                    .map_err(|e| Self::step_failure(Self::branch_error(e)))?;
                 expanded.branches
             }
             FanOut::Invalid(why) => {
@@ -608,21 +628,10 @@ impl PipelineWorkflow {
         let futs: Vec<_> = branches
             .into_iter()
             .enumerate()
-            .map(|(i, b)| {
-                ctx.execute_activity(
-                    StepActivities::execute_step,
-                    mk(Some(i), Some(total), b),
-                    opts.clone(),
-                )
-            })
+            .map(|(i, b)| Self::execute_step(ctx, mk(Some(i), Some(total), b), opts.clone()))
             .collect();
         let results = join_all(futs).await;
-        merge_branches(
-            results
-                .into_iter()
-                .map(|r| r.map_err(Self::branch_error))
-                .collect(),
-        )
+        merge_branches(results)
     }
 }
 

@@ -5,31 +5,42 @@
 //! more memory than the process has, and the kernel then kills all of them.
 //! [`MemoryPool`] is the process-wide tally. The worker gives each step a
 //! [`MemoryLease`] ([`crate::ActivityContext::memory`]); whatever loads or builds
-//! something large grows the lease first, and waits while the pool is full. The bytes
-//! are given back when the last clone of the lease is dropped.
+//! something large grows the lease first. The bytes are given back when the last clone of
+//! the lease is dropped.
 //!
-//! Steps take memory piece by piece and keep what they have while they wait for more, so
-//! first come first served alone would let a few large steps each take a part and wait
-//! for each other forever. A growth is therefore granted from one of three places:
+//! # A step that finds no room gives up everything
 //!
-//! 1. **The small share.** Up to [`MemoryPool::small_share`] bytes, always, at once. All
-//!    small shares together are an eighth of the pool.
-//! 2. **The common part.** A quarter of the pool, for what steps hold beyond their small
-//!    share, while there is room in it and in the pool.
-//! 3. **The large seat.** One step at a time, first come first served, may grow with no
-//!    limit but its own. It keeps the seat until it is back to its small share, or until
-//!    another step needs the seat and what the holder has fits in the common part.
+//! Steps take memory piece by piece. If they kept what they have while they wait for
+//! more, a few of them would wait for each other forever, and one waiting for a step that
+//! lasts an hour would keep its part from everyone for an hour. So a refused growth fails
+//! the step ([`MemoryLease::was_refused`]): the worker drops all it holds, gives its slot
+//! back and runs it again later. Only the first in line waits in place, for a moment
+//! ([`MemoryPool::lease_waiting`]): of two steps that grow into each other, one then goes
+//! on when the other gives up, instead of both starting over.
 //!
-//! What follows from it:
+//! # Who gets what
 //!
-//! - *Somebody always finishes.* The step in the seat never waits. Whoever waits has a
-//!   turn for the seat, and the seat is passed on when its holder ends.
-//! - *Small steps never wait*, whatever the others hold.
-//! - *The total is bounded.* What the other steps hold never passes three eighths of the
-//!   pool, so the most there can be is that plus one step at its own limits, which the
-//!   worker must have room for anyway.
+//! By what a step holds:
 //!
-//! The numbers are estimates, not allocator truth: size the pool below the process limit.
+//! - **Small**, up to [`MemoryPool::small_share`]: granted at once, always. All small
+//!   shares together are an eighth of the pool.
+//! - **Medium**, up to an eighth of the pool: a quarter of the pool is kept for them, so
+//!   that large steps, however long they last, never stop them. They also use what the
+//!   large ones leave.
+//! - **Large**: together, up to the size of the pool. A step that is the only large one
+//!   has no limit but its own.
+//!
+//! # Turns
+//!
+//! A refused step gets a turn in the line of its class, kept while it is away
+//! ([`MemoryPool::lease_with_turn`]). Steps that arrive later may only start with what the first in
+//! line leaves, so a stream of them cannot starve it. A turn lasts a limited time, then
+//! passes to the next: the first may be waiting for a step that lasts for hours, and must
+//! not keep the others out meanwhile.
+//!
+//! The most there can be at once is an eighth of the pool, a quarter, and either the pool
+//! or one step at its own limits: the worker must have room for that. The numbers are
+//! estimates, not allocator truth: size the pool below the process limit.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -37,11 +48,12 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use tokio::sync::Notify;
+use uuid::Uuid;
 
 use crate::PluginError;
 
-/// How long one growth waits for room before it fails as retryable, unless the lease
-/// says otherwise ([`MemoryPool::lease_waiting`]).
+/// How long the first in line waits in place for one growth, unless the lease says
+/// otherwise ([`MemoryPool::lease_waiting`]).
 pub const DEFAULT_WAIT: Duration = Duration::from_secs(60);
 
 /// How often a waiter looks at its cancellation flag.
@@ -53,37 +65,58 @@ const MAX_SMALL_SHARE: u64 = 16 * 1024 * 1024;
 /// Steps the small shares are sized for ([`MemoryPool::with_concurrency`]).
 const DEFAULT_CONCURRENCY: u64 = 20;
 
-/// The step that may grow with no limit but its own.
-#[derive(Debug)]
-struct Seat {
-    lease: u64,
-    held: u64,
+/// How long the first in line keeps the others out. Doubles with every turn it had in
+/// vain, up to eight times: a step that needs the whole pool has to outlast those running.
+const TURN: Duration = Duration::from_secs(30);
+
+/// How much later than announced a step may come back and keep its turn: its attempt also
+/// waits for a slot, and another worker may get it first.
+const TURN_GRACE: Duration = Duration::from_secs(10);
+
+/// Room is only kept for a step that is back this soon: the others need not wait for one
+/// that is away for minutes.
+const SOON: Duration = Duration::from_secs(2);
+
+/// What a lease is, by the bytes it counts for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Class {
+    Small,
+    Medium,
+    Large,
 }
 
-/// A growth that found no room, in the queue for the seat.
+/// A step that was refused, in the line of the class it needs.
 #[derive(Debug)]
 struct Turn {
-    ticket: u64,
-    lease: u64,
+    key: Uuid,
+    /// Bytes it needs in all, as far as it is known.
+    need: u64,
+    /// Bytes its lease counts for already.
+    counts: u64,
+    /// Turns it had in vain.
+    had: u32,
+    /// Since when it is the first in line.
+    since: Option<Instant>,
+    /// When it is expected back, and until when; `None` while its step is running.
+    away: Option<(Instant, Instant)>,
+}
+
+impl Turn {
+    fn is_near(&self, now: Instant) -> bool {
+        self.away.is_none_or(|(back, _)| back <= now + SOON)
+    }
 }
 
 #[derive(Debug, Default)]
 struct State {
-    /// Bytes leased, by everyone.
+    /// Bytes held, by everyone.
     used: u64,
-    /// Bytes held beyond the small shares by the leases without the seat.
-    common: u64,
-    seat: Option<Seat>,
-    queue: VecDeque<Turn>,
-    /// Next lease id or ticket.
-    next_id: u64,
-}
-
-impl State {
-    fn next_id(&mut self) -> u64 {
-        self.next_id += 1;
-        self.next_id
-    }
+    /// Bytes counted beyond the small shares, for the medium leases and the large ones.
+    medium: u64,
+    large: u64,
+    /// Number of large leases.
+    larges: usize,
+    line: VecDeque<Turn>,
 }
 
 #[derive(Debug)]
@@ -91,6 +124,7 @@ struct Shared {
     capacity: u64,
     small_share: u64,
     wait: Duration,
+    turn: Duration,
     state: Mutex<State>,
     freed_blocking: Condvar,
     freed_async: Notify,
@@ -102,14 +136,132 @@ impl Shared {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Size of the common part.
-    fn common_size(&self) -> u64 {
+    /// The part of the pool large leases never take.
+    fn kept_for_medium(&self) -> u64 {
         self.capacity / 4
     }
 
-    /// What a lease holding `held` has beyond its small share.
-    fn beyond_share(&self, held: u64) -> u64 {
-        held.saturating_sub(self.small_share)
+    /// Largest medium lease.
+    fn medium_share(&self) -> u64 {
+        (self.capacity / 8).max(self.small_share)
+    }
+
+    fn class(&self, bytes: u64) -> Class {
+        if bytes <= self.small_share {
+            Class::Small
+        } else if bytes <= self.medium_share() {
+            Class::Medium
+        } else {
+            Class::Large
+        }
+    }
+
+    fn beyond_share(&self, bytes: u64) -> u64 {
+        bytes.saturating_sub(self.small_share)
+    }
+
+    /// What to set aside for a step refused at `bytes`, if there is room: half more, since
+    /// steps grow piece by piece, but not so much that it would need another class, or be
+    /// alone, for a guess.
+    fn expected(&self, bytes: u64) -> u64 {
+        let guess = bytes.saturating_add(bytes / 2);
+        [self.medium_share(), self.capacity]
+            .into_iter()
+            .find(|limit| bytes <= *limit)
+            .map_or(guess, |limit| guess.min(limit))
+    }
+
+    /// Forget the turns nobody came back for, and pass on the ones that lasted long enough.
+    fn pass_turns(&self, state: &mut State, now: Instant) {
+        let line = &mut state.line;
+        line.retain(|t| t.away.is_none_or(|(_, until)| until > now));
+        for class in [Class::Medium, Class::Large] {
+            let mut same = (0..line.len())
+                .filter(|i| self.class(line[*i].need) == class && line[*i].is_near(now));
+            let Some(first) = same.next() else { continue };
+            let next = same.next();
+            let turn = &mut line[first];
+            let since = *turn.since.get_or_insert(now);
+            let Some(next) = next else { continue };
+            if now.saturating_duration_since(since) >= self.turn * (1 << turn.had.min(3)) {
+                turn.had += 1;
+                turn.since = None;
+                line[next].since = Some(now);
+                if let Some(turn) = line.remove(first) {
+                    line.push_back(turn);
+                }
+            }
+        }
+    }
+
+    /// The first in line for `class`, of those that are here or about to be.
+    fn first<'a>(&self, state: &'a State, class: Class) -> Option<&'a Turn> {
+        let now = Instant::now();
+        let mut line = state.line.iter();
+        line.find(|t| self.class(t.need) == class && t.is_near(now))
+    }
+
+    /// Whether the lease `key` may go from counting `before` bytes to `after`.
+    fn fits(&self, state: &State, key: Uuid, before: u64, after: u64) -> bool {
+        let (was, is) = (self.class(before), self.class(after));
+        let own = |class| {
+            if was == class {
+                self.beyond_share(before)
+            } else {
+                0
+            }
+        };
+        let medium = state.medium - own(Class::Medium);
+        let large = state.large - own(Class::Large);
+        let more = self.beyond_share(after);
+        // Those already started go on; the others leave its part to the first in line.
+        let ahead = if is > was {
+            self.first(state, is).filter(|t| t.key != key)
+        } else {
+            None
+        };
+        let kept = ahead.map_or(0, |t| {
+            self.beyond_share(t.need) - self.beyond_share(t.counts.min(t.need))
+        });
+        match is {
+            Class::Small => true,
+            Class::Medium => {
+                let unclaimed =
+                    ahead.is_none() && (is == was || self.first(state, Class::Large).is_none());
+                (unclaimed && medium + large + more <= self.capacity)
+                    || medium + more + kept <= self.kept_for_medium()
+            }
+            Class::Large => {
+                let alone = state.larges == usize::from(was == Class::Large);
+                let together = large.saturating_add(more).saturating_add(kept);
+                let among_others = together <= self.capacity
+                    && together + medium <= self.capacity + self.kept_for_medium();
+                among_others || (alone && ahead.is_none() && medium <= self.kept_for_medium())
+            }
+        }
+    }
+
+    /// Count the lease `key`, which went from `before` to `after` bytes.
+    fn recount(&self, state: &mut State, key: Uuid, before: u64, after: u64) {
+        if let Some(turn) = state.line.iter_mut().find(|t| t.key == key) {
+            turn.counts = after;
+        }
+        match self.class(before) {
+            Class::Small => {}
+            Class::Medium => state.medium -= self.beyond_share(before),
+            Class::Large => {
+                state.large -= self.beyond_share(before);
+                state.larges -= 1;
+            }
+        }
+        match self.class(after) {
+            Class::Small => {}
+            Class::Medium => state.medium += self.beyond_share(after),
+            Class::Large => {
+                state.large += self.beyond_share(after);
+                state.larges += 1;
+            }
+        }
     }
 
     fn wake_waiters(&self) {
@@ -125,29 +277,31 @@ pub struct MemoryPool {
 }
 
 impl MemoryPool {
-    /// A pool of `capacity` bytes whose waiters give up after [`DEFAULT_WAIT`].
+    /// A pool of `capacity` bytes whose first in line gives up after [`DEFAULT_WAIT`].
     pub fn new(capacity: u64) -> Self {
         Self::with_wait(capacity, DEFAULT_WAIT)
     }
 
-    /// A pool whose waiters give up after `wait`.
+    /// A pool whose first in line gives up after `wait`.
     pub fn with_wait(capacity: u64, wait: Duration) -> Self {
-        Self::build(capacity, wait, DEFAULT_CONCURRENCY)
+        Self::build(capacity, wait, DEFAULT_CONCURRENCY, TURN)
     }
 
     /// An empty pool like this one, for a worker that runs up to `steps` steps at once:
     /// it sets the small share. Call it before the pool is used.
     pub fn with_concurrency(self, steps: usize) -> Self {
-        Self::build(self.shared.capacity, self.shared.wait, steps as u64)
+        let shared = &self.shared;
+        Self::build(shared.capacity, shared.wait, steps as u64, shared.turn)
     }
 
-    fn build(capacity: u64, wait: Duration, steps: u64) -> Self {
+    fn build(capacity: u64, wait: Duration, steps: u64, turn: Duration) -> Self {
         let small_share = capacity / 8 / steps.max(1);
         Self {
             shared: Arc::new(Shared {
                 capacity,
                 small_share: small_share.min(MAX_SMALL_SHARE),
                 wait,
+                turn,
                 state: Mutex::default(),
                 freed_blocking: Condvar::new(),
                 freed_async: Notify::new(),
@@ -160,7 +314,7 @@ impl MemoryPool {
         self.shared.capacity
     }
 
-    /// What every lease may hold without ever waiting, in bytes.
+    /// What every lease may hold without ever being refused, in bytes.
     pub fn small_share(&self) -> u64 {
         self.shared.small_share
     }
@@ -170,93 +324,157 @@ impl MemoryPool {
         self.shared.state().used
     }
 
+    /// Steps that were refused and are waiting for their turn.
+    pub fn waiting(&self) -> usize {
+        self.shared.state().line.len()
+    }
+
     /// An empty lease on this pool. Waits stop early once `cancelled` is set.
     pub fn lease(&self, cancelled: Arc<AtomicBool>) -> MemoryLease {
         self.lease_waiting(cancelled, self.shared.wait)
     }
 
-    /// [`MemoryPool::lease`] whose growths wait up to `wait` each.
+    /// [`MemoryPool::lease`] whose growths wait up to `wait` each when it is the first in
+    /// line. The others are refused at once.
     pub fn lease_waiting(&self, cancelled: Arc<AtomicBool>, wait: Duration) -> MemoryLease {
-        let id = self.shared.state().next_id();
+        self.lease_with_turn(Uuid::new_v4(), 0, cancelled, wait)
+    }
+
+    /// [`MemoryPool::lease_waiting`] for a step that comes back when it is refused: `key`
+    /// names it, and its turn is kept for it ([`MemoryLease::comes_back_in`]). `need` is
+    /// what the refused lease said it needs ([`MemoryLease::need`]), 0 when it is not known:
+    /// a step in line is then taken at what it was refused here.
+    pub fn lease_with_turn(
+        &self,
+        key: Uuid,
+        need: u64,
+        cancelled: Arc<AtomicBool>,
+        wait: Duration,
+    ) -> MemoryLease {
+        let state = self.shared.state();
+        let turn = state.line.iter().find(|t| t.key == key);
+        let need = turn.map_or(need, |t| need.max(t.need));
+        drop(state);
         MemoryLease {
             inner: Some(Arc::new(Lease {
-                id,
+                key,
                 shared: self.shared.clone(),
-                held: Mutex::new(0),
+                count: Mutex::default(),
                 peak: AtomicU64::new(0),
+                need: AtomicU64::new(need),
                 cancelled,
                 wait,
                 refused: AtomicBool::new(false),
+                comes_back: AtomicBool::new(false),
             })),
         }
     }
 }
 
+/// What a lease counts for.
+#[derive(Debug, Default)]
+struct Count {
+    held: u64,
+    /// Bytes set aside up front, of which `held` is a part.
+    booked: u64,
+}
+
+impl Count {
+    fn bytes(&self) -> u64 {
+        self.held.max(self.booked)
+    }
+}
+
 #[derive(Debug)]
 struct Lease {
-    id: u64,
+    key: Uuid,
     shared: Arc<Shared>,
-    held: Mutex<u64>,
+    count: Mutex<Count>,
     /// The most it held at once.
     peak: AtomicU64,
+    /// What it was refused at, so what it needs at least; 0 while it never was.
+    need: AtomicU64,
     cancelled: Arc<AtomicBool>,
     wait: Duration,
-    /// A growth gave up waiting.
+    /// A growth was given up.
     refused: AtomicBool,
+    /// Its turn outlives it.
+    comes_back: AtomicBool,
+}
+
+/// What a lease asks for.
+#[derive(Debug, Clone, Copy)]
+enum Ask {
+    /// These many bytes more.
+    Grow(u64),
+    /// To set aside what it needs.
+    Book,
 }
 
 impl Lease {
-    fn held(&self) -> MutexGuard<'_, u64> {
-        self.held.lock().unwrap_or_else(PoisonError::into_inner)
+    fn count(&self) -> MutexGuard<'_, Count> {
+        self.count.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Take `bytes` if they can be granted now (see the [module docs](self)).
+    /// Take what is asked if it can be granted now (see the [module docs](self)), else get
+    /// a place in line.
     ///
-    /// Locks `state`, then `held`; every other path does the same.
-    fn take(&self, state: &mut State, bytes: u64) -> bool {
+    /// Locks `state`, then `count`; every other path does the same.
+    fn take(&self, state: &mut State, ask: Ask) -> bool {
         let shared = &self.shared;
-        let mut held = self.held();
-        let after = held.saturating_add(bytes);
-        let used = state.used.saturating_add(bytes);
-        let seated = state.seat.as_ref().is_some_and(|s| s.lease == self.id);
-        if !seated {
-            let had = shared.beyond_share(*held);
-            let common = state.common - had + shared.beyond_share(after);
-            let in_common = common <= shared.common_size() && used <= shared.capacity;
-            if after <= shared.small_share || in_common || bytes == 0 {
-                state.common = common;
-            } else if self.take_seat(state, had) {
-                state.seat = Some(Seat {
-                    lease: self.id,
-                    held: *held,
-                });
-            } else {
-                return false;
+        let need = self.need.load(Ordering::Relaxed);
+        let mut count = self.count();
+        let before = count.bytes();
+        let (held, booked) = match ask {
+            Ask::Grow(bytes) => (count.held.saturating_add(bytes), count.booked),
+            Ask::Book => (count.held, need),
+        };
+        let after = held.max(booked);
+        shared.pass_turns(state, Instant::now());
+        let fits = |bytes| bytes <= before || shared.fits(state, self.key, before, bytes);
+        // Never held back for more than what it is known to need.
+        let (booked, after) = match ask {
+            Ask::Book if fits(shared.expected(need)) => {
+                (shared.expected(need), before.max(shared.expected(need)))
             }
+            _ => (booked, after),
+        };
+        if !fits(after) {
+            let need = need.max(after);
+            self.need.store(need, Ordering::Relaxed);
+            match state.line.iter_mut().find(|t| t.key == self.key) {
+                Some(turn) => {
+                    turn.need = need;
+                    turn.away = None;
+                }
+                None => state.line.push_back(Turn {
+                    key: self.key,
+                    need,
+                    counts: before,
+                    had: 0,
+                    since: None,
+                    away: None,
+                }),
+            }
+            return false;
         }
-        if let Some(seat) = state.seat.as_mut().filter(|s| s.lease == self.id) {
-            seat.held = after;
+        shared.recount(state, self.key, before, after);
+        state.used += held - count.held;
+        *count = Count { held, booked };
+        self.peak.fetch_max(held, Ordering::Relaxed);
+        // It has what it stood in line for.
+        if after >= need {
+            state.line.retain(|t| t.key != self.key);
         }
-        state.used = used;
-        *held = after;
-        self.peak.fetch_max(after, Ordering::Relaxed);
         true
     }
 
-    /// Free the seat for this lease, which leaves the common part with the `had` bytes it
-    /// has there. Refused while another lease is ahead, or while the seat's holder has
-    /// more than fits in the common part.
-    fn take_seat(&self, state: &mut State, had: u64) -> bool {
-        if state.queue.front().is_some_and(|t| t.lease != self.id) {
-            return false;
-        }
-        let holder = state.seat.as_ref().map_or(0, |s| s.held);
-        let common = state.common - had + self.shared.beyond_share(holder);
-        if common > self.shared.common_size() {
-            return false;
-        }
-        state.common = common;
-        true
+    /// Whether this lease is the first in the line it stands in.
+    fn is_first(&self, state: &State) -> bool {
+        let class = self.shared.class(self.need.load(Ordering::Relaxed));
+        self.shared
+            .first(state, class)
+            .is_some_and(|t| t.key == self.key)
     }
 
     fn check_cancelled(&self) -> Result<(), PluginError> {
@@ -266,41 +484,37 @@ impl Lease {
         Ok(())
     }
 
-    /// How much longer a growth that found no room may wait.
-    fn time_left(&self, deadline: Instant) -> Result<Duration, PluginError> {
+    /// How much longer a growth that found no room may wait, when it is the `first` in
+    /// line.
+    fn time_left(&self, first: bool, deadline: Instant) -> Result<Duration, PluginError> {
         self.check_cancelled()?;
         let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
+        if !first || left.is_zero() {
             self.refused.store(true, Ordering::Relaxed);
+            const MIB: u64 = 1024 * 1024;
             return Err(PluginError::Retryable(format!(
-                "the worker's step memory ({} MiB, WORKER_MEMORY_BUDGET_MB) stayed full for \
-                 {} s; the step will be retried",
-                self.shared.capacity / (1024 * 1024),
-                self.wait.as_secs()
+                "the worker's step memory ({} MiB, WORKER_MEMORY_BUDGET_MB) is taken by other \
+                 steps, this one needs at least {} MiB; it will be run again when there is room",
+                self.shared.capacity / MIB,
+                self.need.load(Ordering::Relaxed).div_ceil(MIB),
             )));
         }
         Ok(left.min(POLL))
     }
 
     fn give_back(&self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
         {
             let mut state = self.shared.state();
-            let mut held = self.held();
-            let before = *held;
-            *held = before.saturating_sub(bytes);
-            state.used -= before - *held;
-            match state.seat.as_mut().filter(|s| s.lease == self.id) {
-                Some(seat) => {
-                    seat.held = *held;
-                    if *held <= self.shared.small_share {
-                        state.seat = None;
-                    }
-                }
-                None => {
-                    state.common -=
-                        self.shared.beyond_share(before) - self.shared.beyond_share(*held);
-                }
-            }
+            let mut count = self.count();
+            let before = count.bytes();
+            let held = count.held.saturating_sub(bytes);
+            state.used -= count.held - held;
+            // Past its peak: from here on it counts for what it holds.
+            *count = Count { held, booked: 0 };
+            self.shared.recount(&mut state, self.key, before, held);
         }
         self.shared.wake_waiters();
     }
@@ -308,34 +522,10 @@ impl Lease {
 
 impl Drop for Lease {
     fn drop(&mut self) {
+        if !self.comes_back.load(Ordering::Relaxed) {
+            self.shared.state().line.retain(|t| t.key != self.key);
+        }
         self.give_back(u64::MAX);
-    }
-}
-
-/// A place in the queue for the seat, left when dropped: granted, given up, cancelled,
-/// or its future dropped.
-struct Waiting<'a> {
-    lease: &'a Lease,
-    ticket: u64,
-}
-
-impl<'a> Waiting<'a> {
-    fn join(lease: &'a Lease, state: &mut State) -> Self {
-        let ticket = state.next_id();
-        state.queue.push_back(Turn {
-            ticket,
-            lease: lease.id,
-        });
-        Self { lease, ticket }
-    }
-}
-
-impl Drop for Waiting<'_> {
-    fn drop(&mut self) {
-        let shared = &self.lease.shared;
-        shared.state().queue.retain(|t| t.ticket != self.ticket);
-        // The next in line may be able to go.
-        shared.wake_waiters();
     }
 }
 
@@ -354,7 +544,7 @@ impl MemoryLease {
 
     /// Bytes this lease holds.
     pub fn held(&self) -> u64 {
-        self.inner.as_ref().map_or(0, |l| *l.held())
+        self.inner.as_ref().map_or(0, |l| l.count().held)
     }
 
     /// The most bytes this lease held at once.
@@ -364,56 +554,98 @@ impl MemoryLease {
             .map_or(0, |l| l.peak.load(Ordering::Relaxed))
     }
 
-    /// Whether a growth of this lease gave up because the pool stayed full.
+    /// Whether a growth of this lease was given up because there was no room.
     pub fn was_refused(&self) -> bool {
         self.inner
             .as_ref()
             .is_some_and(|l| l.refused.load(Ordering::Relaxed))
     }
 
-    /// Add `bytes`, waiting for room without blocking the async runtime.
+    /// Bytes the step needs at least, for [`MemoryPool::lease_with_turn`] when it comes back;
+    /// 0 when it was never refused any.
+    pub fn need(&self) -> u64 {
+        self.inner
+            .as_ref()
+            .map_or(0, |l| l.need.load(Ordering::Relaxed))
+    }
+
+    /// How many refused steps are before this one in the line of its class.
+    pub fn ahead(&self) -> usize {
+        let Some(lease) = &self.inner else { return 0 };
+        let class = lease.shared.class(self.need());
+        let state = lease.shared.state();
+        let mut line = state.line.iter();
+        line.by_ref()
+            .take_while(|t| t.key != lease.key)
+            .filter(|t| lease.shared.class(t.need) == class)
+            .count()
+    }
+
+    /// Keep the turn of this refused lease: its step comes back after `delay`.
+    pub fn comes_back_in(&self, delay: Duration) {
+        let Some(lease) = &self.inner else { return };
+        let mut state = lease.shared.state();
+        if let Some(turn) = state.line.iter_mut().find(|t| t.key == lease.key) {
+            let back = Instant::now() + delay;
+            turn.away = Some((back, back + 2 * delay + TURN_GRACE));
+            lease.comes_back.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Set aside what the step is known to need ([`MemoryPool::lease_with_turn`]) before it
+    /// does any work: what it then holds is drawn from it, up to its first
+    /// [`MemoryLease::shrink`]. Never waits: a step that holds nothing yet loses nothing by
+    /// coming back.
+    pub fn book(&self) -> Result<(), PluginError> {
+        let Some(lease) = &self.inner else {
+            return Ok(());
+        };
+        if lease.take(&mut lease.shared.state(), Ask::Book) {
+            return Ok(());
+        }
+        lease.time_left(false, Instant::now()).map(|_| ())
+    }
+
+    /// Add `bytes`, without blocking the async runtime if it has to wait.
     ///
-    /// Fails with [`PluginError::Retryable`] when the pool stays full, and with
-    /// [`PluginError::Cancelled`] when the step is cancelled while waiting.
+    /// Fails with [`PluginError::Retryable`] when there is no room: the step must then end,
+    /// so that what it holds is given back. Fails with [`PluginError::Cancelled`] when the
+    /// step is cancelled while waiting.
     pub async fn grow(&self, bytes: u64) -> Result<(), PluginError> {
         let Some(lease) = &self.inner else {
             return Ok(());
         };
         let deadline = Instant::now() + lease.wait;
-        let mut waiting = None;
         loop {
             // Registered before the check, so a release in between is not missed.
             let freed = lease.shared.freed_async.notified();
             tokio::pin!(freed);
             freed.as_mut().enable();
-            {
+            let first = {
                 let mut state = lease.shared.state();
-                if lease.take(&mut state, bytes) {
+                if lease.take(&mut state, Ask::Grow(bytes)) {
                     return Ok(());
                 }
-                waiting.get_or_insert_with(|| Waiting::join(lease, &mut state));
-            }
-            let left = lease.time_left(deadline)?;
+                lease.is_first(&state)
+            };
+            let left = lease.time_left(first, deadline)?;
             let _ = tokio::time::timeout(left, freed).await;
         }
     }
 
-    /// [`MemoryLease::grow`] for synchronous code. Blocks the thread while the pool is
-    /// full, so call it only from [`crate::run_blocking`].
+    /// [`MemoryLease::grow`] for synchronous code. It may block the thread, so call it only
+    /// from [`crate::run_blocking`].
     pub fn grow_blocking(&self, bytes: u64) -> Result<(), PluginError> {
         let Some(lease) = &self.inner else {
             return Ok(());
         };
         let deadline = Instant::now() + lease.wait;
-        // Declared before the guard, which must be let go first: leaving the queue locks.
-        let mut waiting = None;
         let mut state = lease.shared.state();
         loop {
-            if lease.take(&mut state, bytes) {
+            if lease.take(&mut state, Ask::Grow(bytes)) {
                 return Ok(());
             }
-            waiting.get_or_insert_with(|| Waiting::join(lease, &mut state));
-            let left = lease.time_left(deadline)?;
+            let left = lease.time_left(lease.is_first(&state), deadline)?;
             state = lease
                 .shared
                 .freed_blocking
@@ -467,9 +699,9 @@ mod tests {
         only.grow_blocking(50).unwrap();
         only.grow_blocking(50).unwrap();
         let other = pool.lease(flag());
-        assert!(other.grow_blocking(1).is_err());
+        assert!(other.grow_blocking(5).is_err());
         drop(only);
-        other.grow_blocking(1).unwrap();
+        other.grow_blocking(5).unwrap();
     }
 
     #[test]
@@ -504,7 +736,7 @@ mod tests {
             let cancelled = flag();
             let c = pool.lease(cancelled.clone());
             cancelled.store(true, Ordering::Relaxed);
-            assert!(matches!(c.grow(1).await, Err(PluginError::Cancelled)));
+            assert!(matches!(c.grow(10).await, Err(PluginError::Cancelled)));
         });
     }
 
@@ -520,45 +752,260 @@ mod tests {
     /// The state of an idle pool.
     fn assert_empty(pool: &MemoryPool) {
         let state = pool.shared.state();
-        assert_eq!((state.used, state.common), (0, 0));
-        assert!(state.seat.is_none() && state.queue.is_empty(), "{state:?}");
+        let counted = (state.used, state.medium, state.large, state.larges);
+        assert_eq!(counted, (0, 0, 0, 0));
+        assert!(state.line.is_empty(), "{state:?}");
     }
 
-    /// `n` steps started together, each growing to `need` a MiB at a time and holding
-    /// all of it, like a decode. Returns the most the pool ever held.
-    fn run_together(pool: &MemoryPool, n: usize, need: u64) -> u64 {
-        let start = std::sync::Barrier::new(n);
-        std::thread::scope(|s| {
-            let steps: Vec<_> = (0..n)
-                .map(|_| {
-                    s.spawn(|| {
-                        let lease = pool.lease(flag());
-                        start.wait();
-                        let mut most = 0;
-                        for _ in 0..need / MIB {
-                            lease.grow_blocking(MIB).expect("every step finishes");
-                            most = most.max(pool.used());
-                            std::thread::sleep(Duration::from_micros(50));
-                        }
-                        most
-                    })
+    /// A 1 GiB pool for 8 steps, as in production, but a thousand times faster.
+    fn production(turn: Duration) -> MemoryPool {
+        MemoryPool::build(1024 * MIB, Duration::from_millis(2), 8, turn)
+    }
+
+    /// Run a step the way the worker does: it takes `need` a piece at a time and holds all
+    /// of it for `work`; refused, it drops everything and comes back. Returns its tries.
+    fn run_step(pool: &MemoryPool, need: u64, work: Duration) -> u32 {
+        let key = Uuid::new_v4();
+        let mut expected = 0;
+        for tries in 1.. {
+            let lease = pool.lease_with_turn(key, expected, flag(), Duration::from_millis(2));
+            let pieces = need.div_ceil(16);
+            let grown = lease.book().and_then(|()| {
+                (0..16).try_for_each(|_| {
+                    std::thread::sleep(Duration::from_micros(50));
+                    lease.grow_blocking(pieces)
                 })
-                .collect();
-            steps.into_iter().map(|t| t.join().unwrap()).max().unwrap()
-        })
+            });
+            if grown.is_ok() {
+                std::thread::sleep(work);
+                return tries;
+            }
+            assert!(lease.was_refused());
+            expected = lease.need();
+            let delay = Duration::from_millis(1 + u64::from(key.as_bytes()[0]) % 4);
+            lease.comes_back_in(delay);
+            drop(lease);
+            std::thread::sleep(delay);
+        }
+        unreachable!()
+    }
+
+    fn random(seed: u64) -> impl FnMut(u64) -> u64 {
+        let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        move |n| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        }
     }
 
     #[test]
     fn equal_large_steps_started_together_all_finish() {
-        // Shares of the pool measured for 2 x 60 MiB, 5 x 25 MiB and 3 x 40 MiB CSVs.
-        for (n, percent) in [(2, 88), (5, 37), (3, 60), (8, 150)] {
-            let pool = MemoryPool::with_wait(64 * MIB, Duration::from_secs(30));
-            let need = 64 * MIB * percent / 100;
-            let most = run_together(&pool, n, need);
-            let bound = 64 * MIB * 3 / 8 + need;
-            assert!(most <= bound, "{n} x {percent} %: {most} over {bound}");
+        // Pool drawn by 2 x 60 MiB, 5 x 25 MiB, 3 x 40 MiB and 8 x 100 MiB CSVs.
+        for (n, need) in [(2, 936), (5, 391), (3, 625), (8, 1500)] {
+            let pool = production(Duration::from_millis(30));
+            std::thread::scope(|s| {
+                for _ in 0..n {
+                    s.spawn(|| run_step(&pool, need * MIB, Duration::from_millis(5)));
+                }
+            });
             assert_empty(&pool);
         }
+    }
+
+    #[test]
+    fn a_large_step_that_lasts_leaves_room_for_an_equal_one() {
+        // One 30 MiB CSV being enriched for an hour, another being parsed (measured).
+        let pool = production(TURN);
+        let enriching = pool.lease(flag());
+        enriching.grow_blocking(330 * MIB).unwrap();
+        assert_eq!(run_step(&pool, 469 * MIB, Duration::ZERO), 1);
+    }
+
+    #[test]
+    fn steps_that_never_end_do_not_stop_small_and_medium_ones() {
+        let pool = production(TURN);
+        // Large leases fill their part, and one that needs more stands in line.
+        let holders: Vec<_> = (0..3)
+            .map(|_| pool.lease_waiting(flag(), Duration::ZERO))
+            .collect();
+        for lease in &holders {
+            lease.grow_blocking(330 * MIB).unwrap();
+            let _ = lease.grow_blocking(30 * MIB);
+        }
+        assert!(pool.waiting() > 0);
+        let started = Instant::now();
+        std::thread::scope(|s| {
+            for seed in 1..=5 {
+                let pool = &pool;
+                s.spawn(move || {
+                    let mut next = random(seed);
+                    for _ in 0..40 {
+                        run_step(pool, (1 + next(125)) * MIB, Duration::from_micros(200));
+                    }
+                });
+            }
+        });
+        assert!(started.elapsed() < Duration::from_secs(20));
+        drop(holders);
+        assert_empty(&pool);
+    }
+
+    #[test]
+    fn a_refused_step_keeps_nothing_from_the_others() {
+        let pool = production(TURN);
+        let holder = pool.lease(flag());
+        holder.grow_blocking(900 * MIB).unwrap();
+        let key = Uuid::new_v4();
+        let large = pool.lease_with_turn(key, 0, flag(), Duration::ZERO);
+        large.grow_blocking(100 * MIB).unwrap();
+        large.grow_blocking(200 * MIB).unwrap_err();
+        assert_eq!(large.need(), 300 * MIB);
+        large.comes_back_in(Duration::from_secs(5));
+        drop(large);
+        assert_eq!((pool.used(), pool.waiting()), (900 * MIB, 1));
+        // Three files of 5 MiB at once.
+        let medium: Vec<_> = (0..3)
+            .map(|_| pool.lease_waiting(flag(), Duration::ZERO))
+            .collect();
+        for lease in &medium {
+            lease.grow_blocking(79 * MIB).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_stream_of_steps_does_not_starve_one_that_needs_the_whole_pool() {
+        let pool = production(Duration::from_millis(20));
+        let done = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            for seed in 1..=6 {
+                let (pool, done) = (&pool, &done);
+                s.spawn(move || {
+                    let mut next = random(seed);
+                    while !done.load(Ordering::Relaxed) {
+                        let need = if next(2) == 0 {
+                            40 + next(80)
+                        } else {
+                            130 + next(300)
+                        };
+                        run_step(pool, need * MIB, Duration::from_millis(3));
+                    }
+                });
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            let started = Instant::now();
+            run_step(&pool, 1300 * MIB, Duration::ZERO);
+            done.store(true, Ordering::Relaxed);
+            assert!(started.elapsed() < Duration::from_secs(20));
+        });
+        assert_empty(&pool);
+    }
+
+    #[test]
+    fn one_that_waits_in_vain_lets_the_others_pass() {
+        let pool = production(Duration::from_millis(10));
+        let holder = pool.lease(flag());
+        holder.grow_blocking(300 * MIB).unwrap();
+        // It needs more than what is left, for as long as the holder is there.
+        let hopeless = Uuid::new_v4();
+        let mut need = 800 * MIB;
+        let mut come_back = || {
+            let lease = pool.lease_with_turn(hopeless, need, flag(), Duration::ZERO);
+            lease.book().unwrap_err();
+            need = lease.need();
+            lease.comes_back_in(Duration::ZERO);
+        };
+        come_back();
+        std::thread::scope(|s| {
+            let others = s.spawn(|| run_step(&pool, 400 * MIB, Duration::ZERO));
+            while !others.is_finished() {
+                come_back();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(others.join().unwrap() > 1, "it had to wait for its turn");
+        });
+    }
+
+    #[test]
+    fn a_turn_nobody_comes_back_for_is_forgotten() {
+        let pool = production(TURN);
+        let holder = pool.lease(flag());
+        holder.grow_blocking(900 * MIB).unwrap();
+        let gone = pool.lease_waiting(flag(), Duration::ZERO);
+        gone.grow_blocking(500 * MIB).unwrap_err();
+        assert_eq!(pool.waiting(), 1);
+        drop(gone);
+        assert_eq!(pool.waiting(), 0, "it did not say it comes back");
+        let away = pool.lease_waiting(flag(), Duration::ZERO);
+        away.grow_blocking(500 * MIB).unwrap_err();
+        away.comes_back_in(Duration::ZERO);
+        drop((away, holder));
+        let mut state = pool.shared.state();
+        let later = Instant::now() + TURN_GRACE;
+        pool.shared.pass_turns(&mut state, later);
+        assert!(state.line.is_empty());
+    }
+
+    #[test]
+    fn only_the_first_in_line_waits_in_place() {
+        let pool = production(TURN);
+        let holder = pool.lease(flag());
+        holder.grow_blocking(1000 * MIB).unwrap();
+        std::thread::scope(|s| {
+            let first = s.spawn(|| {
+                let lease = pool.lease_waiting(flag(), Duration::from_secs(30));
+                lease.grow_blocking(500 * MIB).unwrap();
+                lease
+            });
+            while pool.waiting() == 0 {
+                std::thread::yield_now();
+            }
+            let started = Instant::now();
+            let second = pool.lease_waiting(flag(), Duration::from_secs(30));
+            second.grow_blocking(500 * MIB).unwrap_err();
+            assert!(started.elapsed() < Duration::from_secs(5));
+            assert_eq!((second.ahead(), pool.waiting()), (1, 2));
+            // Gone too: the first gets all the room there is.
+            drop((second, holder));
+            assert_eq!(first.join().unwrap().held(), 500 * MIB);
+        });
+        assert_empty(&pool);
+    }
+
+    #[test]
+    fn what_is_booked_counts_until_the_step_gives_something_back() {
+        let pool = production(TURN);
+        let a = pool.lease_with_turn(Uuid::new_v4(), 600 * MIB, flag(), Duration::ZERO);
+        a.book().unwrap();
+        a.grow_blocking(500 * MIB).unwrap();
+        assert_eq!((a.held(), pool.used()), (500 * MIB, 500 * MIB));
+        let b = pool.lease_waiting(flag(), Duration::ZERO);
+        b.grow_blocking(500 * MIB).unwrap_err();
+        // It loaded its input, and holds less than while it did.
+        a.shrink(100 * MIB);
+        b.grow_blocking(500 * MIB).unwrap();
+    }
+
+    #[test]
+    fn the_total_is_bounded() {
+        let pool = production(Duration::from_millis(5));
+        let most = AtomicU64::new(0);
+        std::thread::scope(|s| {
+            for seed in 1..=8 {
+                let (pool, most) = (&pool, &most);
+                s.spawn(move || {
+                    let mut next = random(seed);
+                    for _ in 0..60 {
+                        run_step(pool, (1 + next(700)) * MIB, Duration::from_micros(300));
+                        most.fetch_max(pool.used(), Ordering::Relaxed);
+                    }
+                });
+            }
+        });
+        let bound = (1024 + 256 + 128) * MIB;
+        assert!(most.into_inner() <= bound);
+        assert_empty(&pool);
     }
 
     #[test]
@@ -567,15 +1014,23 @@ mod tests {
         assert_eq!(pool.small_share(), 2 * MIB);
         let large = pool.lease(flag());
         large.grow_blocking(100 * MIB).unwrap();
+        let medium: Vec<_> = (0..2).map(|_| pool.lease(flag())).collect();
+        for lease in &medium {
+            lease.grow_blocking(8 * MIB).unwrap();
+        }
         let small: Vec<_> = (0..4).map(|_| pool.lease(flag())).collect();
         for lease in &small {
             lease.grow_blocking(MIB).unwrap();
             lease.grow_blocking(MIB).unwrap();
-            assert!(lease.grow_blocking(1).is_err(), "past the small share");
-            assert!(lease.was_refused());
+            assert!(!lease.was_refused());
         }
+        assert!(
+            small[0].grow_blocking(7 * MIB).is_err(),
+            "past the small share"
+        );
+        assert!(small[0].was_refused());
         assert!(!large.was_refused());
-        drop((large, small));
+        drop((large, medium, small));
         assert_empty(&pool);
     }
 
@@ -592,77 +1047,8 @@ mod tests {
         assert_eq!(share(64 * 1024, 8), 16 * MIB);
     }
 
-    #[test]
-    fn a_long_step_that_fits_the_common_part_does_not_keep_the_seat() {
-        let pool = MemoryPool::with_wait(64 * MIB, Duration::ZERO);
-        let short = pool.lease(flag());
-        short.grow_blocking(12 * MIB).unwrap();
-        // No room left for it in the common part: it takes the seat.
-        let long = pool.lease(flag());
-        long.grow_blocking(10 * MIB).unwrap();
-        let large = pool.lease(flag());
-        assert!(large.grow_blocking(40 * MIB).is_err());
-        drop(short);
-        large.grow_blocking(40 * MIB).unwrap();
-        // The long step still grows within the common part, and not past it.
-        long.grow_blocking(5 * MIB).unwrap();
-        assert!(long.grow_blocking(10 * MIB).is_err());
-        drop(large);
-        long.grow_blocking(10 * MIB).unwrap();
-        drop(long);
-        assert_empty(&pool);
-    }
-
-    #[test]
-    fn the_seat_is_handed_out_first_come_first_served() {
-        let pool = MemoryPool::with_wait(64 * MIB, Duration::from_secs(30));
-        let holder = pool.lease(flag());
-        holder.grow_blocking(60 * MIB).unwrap();
-        let order = Mutex::new(Vec::new());
-        std::thread::scope(|s| {
-            for i in 0..4 {
-                let (pool, order) = (&pool, &order);
-                s.spawn(move || {
-                    let lease = pool.lease(flag());
-                    lease.grow_blocking(60 * MIB).unwrap();
-                    order.lock().unwrap().push(i);
-                });
-                while pool.shared.state().queue.len() <= i {
-                    std::thread::yield_now();
-                }
-            }
-            drop(holder);
-        });
-        assert_eq!(*order.lock().unwrap(), [0, 1, 2, 3]);
-        assert_empty(&pool);
-    }
-
-    #[test]
-    fn clones_on_several_threads_share_the_seat() {
-        let pool = MemoryPool::with_wait(64 * MIB, Duration::from_secs(30));
-        let holder = pool.lease(flag());
-        holder.grow_blocking(60 * MIB).unwrap();
-        let lease = pool.lease(flag());
-        std::thread::scope(|s| {
-            for _ in 0..4 {
-                let clone = lease.clone();
-                s.spawn(move || {
-                    for _ in 0..30 {
-                        clone.grow_blocking(MIB).unwrap();
-                    }
-                    clone.shrink(10 * MIB);
-                });
-            }
-            std::thread::sleep(Duration::from_millis(20));
-            drop(holder);
-        });
-        assert_eq!((lease.held(), pool.used()), (80 * MIB, 80 * MIB));
-        drop(lease);
-        assert_empty(&pool);
-    }
-
     #[tokio::test]
-    async fn a_waiter_that_goes_away_leaves_the_queue() {
+    async fn a_waiter_that_goes_away_leaves_the_line() {
         let pool = MemoryPool::with_wait(64 * MIB, Duration::from_secs(30));
         let holder = pool.lease(flag());
         holder.grow(60 * MIB).await.unwrap();
@@ -670,49 +1056,20 @@ mod tests {
         let gone = pool.lease(flag());
         let wait = tokio::time::timeout(Duration::from_millis(20), gone.grow(60 * MIB));
         assert!(wait.await.is_err());
+        drop(gone);
         let cancelled = flag();
         let stopped = pool.lease(cancelled.clone());
         let blocked = std::thread::spawn(move || stopped.grow_blocking(60 * MIB));
-        while pool.shared.state().queue.is_empty() {
+        while pool.waiting() == 0 {
             tokio::task::yield_now().await;
         }
-        let next = pool.lease(flag());
-        let (grown, ()) = tokio::join!(next.grow(60 * MIB), async {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            cancelled.store(true, Ordering::Relaxed);
-            drop(holder);
-        });
-        grown.unwrap();
-        // It was first in line, so it may have had the seat before it saw the flag.
-        let _ = blocked.join().unwrap();
-        drop((next, gone));
-        assert_empty(&pool);
-    }
-
-    #[test]
-    fn any_mix_of_growths_and_releases_keeps_the_tally_and_ends() {
-        let pool = MemoryPool::with_wait(1000, Duration::from_secs(30));
-        std::thread::scope(|s| {
-            for seed in 1..=8u64 {
-                let pool = &pool;
-                s.spawn(move || {
-                    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-                    let mut next = move |n: u64| {
-                        x ^= x << 13;
-                        x ^= x >> 7;
-                        x ^= x << 17;
-                        x % n
-                    };
-                    for _ in 0..200 {
-                        let lease = pool.lease(flag());
-                        for _ in 0..next(10) {
-                            lease.grow_blocking(next(300)).unwrap();
-                            lease.shrink(next(200));
-                        }
-                    }
-                });
-            }
-        });
+        cancelled.store(true, Ordering::Relaxed);
+        assert!(matches!(
+            blocked.join().unwrap(),
+            Err(PluginError::Cancelled)
+        ));
+        drop(holder);
+        pool.lease(flag()).grow(60 * MIB).await.unwrap();
         assert_empty(&pool);
     }
 }
