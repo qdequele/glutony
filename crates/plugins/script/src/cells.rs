@@ -15,27 +15,20 @@
 //! The resolver swaps rhai's cell for one of [`Cells`], which keeps a reference to it.
 //! So no cell is ever freed by another one, and [`Cells::clear`] empties them all once the
 //! document is done, which breaks every cycle, wherever the script kept its functions.
+//!
+//! Freed or not, nothing goes through a chain of them but `switch`: see [`crate::switch`].
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, TryLockError};
 
-use rhai::{AST, ASTNode, Dynamic, Engine, EvalAltResult, Position, Scope, Stmt};
+use rhai::{AST, ASTNode, Dynamic, Engine, Position, Scope, Stmt};
 
-use crate::meter::{Meter, Stop};
+use crate::meter::Meter;
 
 type Cell = Arc<RwLock<Dynamic>>;
 
 /// Tag of a value that is one of our cells. A cell rhai made has none.
 const OURS: i32 = 0x6d65_696c;
-
-/// Captured variables a script with a `switch` may hold at once.
-///
-/// `switch` hashes its value on the stack, through the cells of the functions in it, and
-/// nothing can be put in its way. Between two cells a script can nest arrays 30,000 deep
-/// in the longest time it may ask for, and twice as deep takes four times as long: with
-/// this many cells, 500,000 levels in all, which the stack holds
-/// ([`crate::SCRIPT_STACK`]).
-const MAX_WITH_SWITCH: usize = 256;
 
 /// Fewest cells worth looking for the ones nothing uses any more.
 const SWEEP_FROM: usize = 64;
@@ -69,8 +62,8 @@ impl Cells {
         self.cells.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// A cell with `value` in it, and how many are in use at most.
-    fn add(&self, value: Dynamic) -> (Dynamic, usize) {
+    /// A cell with `value` in it.
+    fn add(&self, value: Dynamic) -> Dynamic {
         let cell = Arc::new(RwLock::new(value));
         let mut cells = self.lock();
         // Those of a loop's last turn, or of a function that returned.
@@ -85,14 +78,12 @@ impl Cells {
         cells.push(Arc::clone(&cell));
         let mut shared = Dynamic::from(cell);
         shared.set_tag(OURS);
-        (shared, cells.len())
+        shared
     }
 
-    /// Free the cells only kept here. Returns how many are left.
-    pub(crate) fn sweep(&self) -> usize {
-        let mut cells = self.lock();
-        sweep(&mut cells);
-        cells.len()
+    /// Free the cells only kept here.
+    pub(crate) fn sweep(&self) {
+        sweep(&mut self.lock());
     }
 
     /// Empty every cell, whoever still holds it, once the script is over.
@@ -125,42 +116,23 @@ fn sweep(cells: &mut Vec<Cell>) {
     cells.retain(|cell| !is_unused(cell));
 }
 
-/// Keep the cells of `ast`'s functions in `meter`. Does nothing to a script whose
-/// functions read no variable.
-pub(crate) fn install(engine: &mut Engine, ast: &AST, meter: &Arc<Meter>) {
-    let (captured, switches) = captured(ast);
-    if captured.is_empty() {
-        return;
-    }
-    let max = if switches {
-        MAX_WITH_SWITCH
-    } else {
-        usize::MAX
-    };
+/// Keep the cells of the functions that read the variables `captured` in `meter`.
+pub(crate) fn install(engine: &mut Engine, captured: Vec<String>, meter: &Arc<Meter>) {
     let meter = Arc::clone(meter);
     // Deprecated in name only: rhai marks what it may still change that way.
     #[allow(deprecated)]
     engine.on_var(move |name, _, mut context| {
-        if captured.iter().any(|c| c == name)
-            && let Some(cells) = adopt(context.scope_mut(), name, &meter.cells)
-            && cells > max
-            && meter.cells.sweep() > max
-        {
-            let why = format!(
-                "a script with a `switch` may keep at most {max} variables that anonymous \
-                 functions read; keep fewer of these functions, or use `if` instead of `switch`"
-            );
-            meter.stop(Stop::Document(why.clone()));
-            return Err(EvalAltResult::ErrorRuntime(why.into(), Position::NONE).into());
+        if captured.iter().any(|c| c == name) {
+            adopt(context.scope_mut(), name, &meter.cells);
         }
         Ok(None)
     });
 }
 
-/// Names of the variables anonymous functions read, and whether there is a `switch`.
-fn captured(ast: &AST) -> (Vec<String>, bool) {
-    let (mut names, mut switches) = (Vec::new(), false);
-    fn visit(path: &[ASTNode], names: &mut Vec<String>, switches: &mut bool) -> bool {
+/// Names of the variables anonymous functions read, and where each `switch` is.
+pub(crate) fn captured(ast: &AST) -> (Vec<String>, Vec<Position>) {
+    let (mut names, mut switches) = (Vec::new(), Vec::new());
+    fn visit(path: &[ASTNode], names: &mut Vec<String>, switches: &mut Vec<Position>) -> bool {
         match path.last() {
             Some(ASTNode::Stmt(Stmt::Share(variables))) => {
                 for (variable, _) in variables.iter() {
@@ -169,7 +141,7 @@ fn captured(ast: &AST) -> (Vec<String>, bool) {
                     }
                 }
             }
-            Some(ASTNode::Stmt(Stmt::Switch(..))) => *switches = true,
+            Some(ASTNode::Stmt(Stmt::Switch(_, at))) => switches.push(*at),
             // `AST::walk` leaves this one out.
             Some(ASTNode::Stmt(Stmt::BreakLoop(Some(value), ..))) => {
                 value.walk(&mut Vec::new(), &mut |path| visit(path, names, switches));
@@ -182,17 +154,17 @@ fn captured(ast: &AST) -> (Vec<String>, bool) {
     (names, switches)
 }
 
-/// Swap the cell rhai just made for the variable `name` for one of `cells`. Returns how
-/// many there are then, or nothing when the variable was not in a new cell.
-fn adopt(scope: &mut Scope, name: &str, cells: &Cells) -> Option<usize> {
-    let value = scope.get(name)?;
-    if !value.is_shared() || value.tag() == OURS {
-        return None;
+/// Swap the cell rhai just made for the variable `name`, if it did, for one of `cells`.
+fn adopt(scope: &mut Scope, name: &str, cells: &Cells) {
+    if !scope
+        .get(name)
+        .is_some_and(|value| value.is_shared() && value.tag() != OURS)
+    {
+        return;
     }
     if let Some(value) = scope.get_mut(name) {
-        let (cell, count) = cells.add(value.take().flatten());
-        *value = cell;
-        return Some(count);
+        *value = cells.add(value.take().flatten());
+        return;
     }
     // A constant can only be replaced by removing it, and what was declared since. The
     // number of variables stays the same: rhai finds most of them by their position.
@@ -214,7 +186,7 @@ fn adopt(scope: &mut Scope, name: &str, cells: &Cells) -> Option<usize> {
         };
         after.push((name, constant, value));
     }
-    let (cell, count) = cells.add(scope.remove(name).unwrap_or_default());
+    let cell = cells.add(scope.remove(name).unwrap_or_default());
     scope.push_constant_dynamic(name, cell);
     for (name, constant, value) in after.into_iter().rev() {
         if constant {
@@ -223,5 +195,4 @@ fn adopt(scope: &mut Scope, name: &str, cells: &Cells) -> Option<usize> {
             scope.push_dynamic(name, value);
         }
     }
-    Some(count)
 }

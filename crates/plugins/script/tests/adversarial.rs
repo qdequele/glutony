@@ -65,6 +65,13 @@ fn doc(content: String) -> Vec<Document> {
     vec![Document::with_id("a", content)]
 }
 
+/// The caps on what a script builds grow with the document.
+fn large_array(len: usize) -> Vec<Document> {
+    let mut d = Document::with_id("a", "x");
+    d.fields.insert("a".into(), json!(vec![0; len]));
+    vec![d]
+}
+
 /// Lines of ordinary JSON: a quote or a backslash every few characters.
 fn json_lines(bytes: usize) -> String {
     let line = "{\"id\": 1, \"name\": \"a \\\"quoted\\\" name\"}\n";
@@ -88,6 +95,8 @@ fn cases() -> Vec<Case> {
         timeout_ms: Some(1_000),
         ..Case::default()
     };
+    // 55 arrays, one inside the other, and the way to the innermost.
+    let (zeros, path) = ("let z = 0; for i in 0..55 { z = [z]; }", "[0]".repeat(55));
     // 125 references to one string: 62 MB, within what a document may take, and six
     // times that as JSON.
     let escaped = |to: &str| {
@@ -134,7 +143,45 @@ fn cases() -> Vec<Case> {
                      switch f { 1 => 2, _ => 3 }"
                 .into(),
             docs: Box::new(|| doc("x".repeat(12_000_000))),
-            expect: "`switch`",
+            ..Case::default()
+        },
+        // The same, with as many arrays between two of them as an expression can open.
+        Case {
+            name: "deep_values_in_a_switch",
+            script: format!(
+                "fn link(z, g, n) {{ let t = (); let a = || g; \
+                 for j in 0..n {{ t = z; t{path} = take(a); a = z; a{path} = take(t); }} a }} \
+                 {zeros} let f = 1; for i in 0..60 {{ f = link(z, take(f), 89); }} \
+                 let k = switch f {{ 1 => 2, _ => 3 }}; if k == 3 {{ throw \"default case\"; }}"
+            ),
+            docs: Box::new(|| large_array(1_800_000)),
+            expect: "default case",
+            timeout_ms: Some(30_000),
+            ..Case::default()
+        },
+        // One operation, for which rhai alone measures what is below each level again.
+        Case {
+            name: "deep_values_compared",
+            script: format!(
+                "{zeros} let a = 0; for i in 0..540 {{ let t = z; t{path} = take(a); a = take(t); }} \
+                 let b = a; a == b;"
+            ),
+            docs: Box::new(|| large_array(600_000)),
+            expect: "ok",
+            timeout_ms: Some(10_000),
+            ..Case::default()
+        },
+        // Deeper than what goes through a value has stack for.
+        Case {
+            name: "deeper_and_deeper_values",
+            script: format!(
+                "fn put(v, n) {{ if n == 0 {{ this{path} = v; }} else {{ this{path}.put(v, n - 1); }} }} \
+                 {zeros} let b = z; for i in 0..14 {{ let t = z; t{path} = take(b); b = take(t); }} \
+                 let a = 0; loop {{ let t = b; t.put(take(a), 14); a = take(t); }}"
+            ),
+            docs: Box::new(|| large_array(4_000_000)),
+            expect: "inside each other too deep",
+            timeout_ms: Some(30_000),
             ..Case::default()
         },
         // 27 MB per document that point at each other: 4 GB in all, if any of it stayed.

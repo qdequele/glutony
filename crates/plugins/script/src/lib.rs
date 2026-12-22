@@ -85,12 +85,15 @@ use serde_json::Value;
 
 use crate::bounded::{Size, error_text, prefix};
 use crate::clock::Clock;
+use crate::depth::Gauge;
 use crate::meter::{Meter, Stop};
 
 mod bounded;
 mod cells;
 mod clock;
+mod depth;
 mod meter;
+mod switch;
 
 /// Plugin name referenced by `steps[].plugin`.
 pub const NAME: &str = "document_script";
@@ -113,11 +116,6 @@ const MAX_MAP_SIZE: usize = 10_000;
 const MAX_SCRIPT_BYTES: usize = 256 * 1024;
 /// Deepest nesting a script may leave in a document: what `serde_json` reads back.
 const MAX_OUTPUT_DEPTH: usize = 128;
-/// Stack of the thread the scripts run on. Rhai walks, copies and drops nested values
-/// recursively, and a script can nest them as deep as its time allows: measured, 30,000
-/// arrays or maps, which take up to 3.5 KB each to compare.
-/// Only the part that is used takes memory.
-const SCRIPT_STACK: usize = 256 * 1024 * 1024;
 /// Highest `max_ops` honoured; larger values are clamped to it.
 const MAX_OPS_CEILING: u64 = 100_000_000;
 /// Highest `timeout_ms` honoured; larger values are clamped to it.
@@ -301,10 +299,27 @@ impl Runner {
         // Any `Some` aborts the script; the value is discarded by rhai.
         engine.on_progress(move |_| (!watch.tick()).then_some(Dynamic::UNIT));
 
-        let ast = engine.compile(&cfg.script).map_err(|e| {
+        let not_compiled = |e: rhai::ParseError| {
             PluginError::InvalidConfig(format!("{NAME}: script does not compile: {e}"))
-        })?;
-        cells::install(&mut engine, &ast, &meter);
+        };
+        let ast = engine.compile(&cfg.script).map_err(not_compiled)?;
+        // Nothing to do for a script whose functions read no variable.
+        let (captured, switches) = cells::captured(&ast);
+        let ast = if captured.is_empty() || switches.is_empty() {
+            ast
+        } else {
+            switch::compile_marked(&mut engine, &cfg.script, switches)
+                .ok_or_else(|| {
+                    PluginError::InvalidConfig(format!(
+                        "{NAME}: a line of the script is too long to have a `switch` next to \
+                         anonymous functions that read variables; break it into several lines"
+                    ))
+                })?
+                .map_err(not_compiled)?
+        };
+        if !captured.is_empty() {
+            cells::install(&mut engine, captured, &meter);
+        }
 
         Ok(Self {
             engine,
@@ -446,7 +461,7 @@ fn run_all(
     Ok(out)
 }
 
-/// Run `f` on a thread of its own with a [`SCRIPT_STACK`], and wait for it.
+/// Run `f` on a thread of its own with a [`depth::STACK`], and wait for it.
 ///
 /// Rhai's values are dropped on it too, so a deeply nested one never reaches a thread
 /// with an ordinary stack.
@@ -455,7 +470,7 @@ fn on_script_thread<T: Send + 'static>(
 ) -> Result<T, PluginError> {
     std::thread::Builder::new()
         .name(NAME.into())
-        .stack_size(SCRIPT_STACK)
+        .stack_size(depth::STACK)
         .spawn(f)
         .map_err(|e| PluginError::Retryable(format!("{NAME}: cannot start a thread: {e}")))?
         .join()
@@ -835,6 +850,7 @@ impl Plugin for DocumentScriptPlugin {
                     limits,
                     ctx.memory().clone(),
                 )?;
+                runner.meter.watch_depth(Gauge::new());
                 ctx.check_cancelled()?;
                 run_all(runner, docs, cfg.on_error, &ctx)
             })
@@ -1857,14 +1873,253 @@ mod tests {
             "let x = 5; let f = |v| switch v { 5 => x, _ => 0 }; [f.call(5), f.call(1)]",
             "let x = 5; let f = || x; switch f { 1 => 1, _ => 2 }",
         ] {
+            assert_as_in_rhai(src);
             let mut runner = Runner::new(&Config::parse(script(src)).unwrap()).unwrap();
-            let ours = runner
-                .engine
-                .eval_ast::<Dynamic>(&runner.ast)
-                .map_or_else(|e| format!("error: {e}"), |v| format!("{v:?}"));
-            assert_eq!(ours, stock(src), "{src}");
             runner.run(&mut tags()).ok();
         }
+    }
+
+    /// Run `src` in the plugin's engine, and in rhai's as it comes.
+    fn assert_as_in_rhai(src: &str) {
+        let runner = Runner::new(&Config::parse(script(src)).unwrap()).unwrap();
+        let ours = runner
+            .engine
+            .eval_ast::<Dynamic>(&runner.ast)
+            .map_or_else(|e| format!("error: {e}"), |v| format!("{v:?}"));
+        assert_eq!(ours, stock(src), "{src}");
+    }
+
+    /// Next to functions that read variables, a `switch` is compiled in another way.
+    #[test]
+    fn a_switch_behaves_as_in_rhai_next_to_functions() {
+        const F: &str = "let k = 1; let f = |v| v + k;";
+        for value in [
+            "1",
+            "-k",
+            "!(k == 1)",
+            "'c'",
+            "\"s\"",
+            "()",
+            "2.5",
+            "k",
+            "k + 1",
+            "k * 2 - 1",
+            "k == 1",
+            "k == 2 || k == 1",
+            "k == 1 && k == 2",
+            "k | 2",
+            "k ^ 3 ^ 1",
+            "k ^ 3 | 4",
+            "() ?? k",
+            "k in [1]",
+            "k << 1 | 1",
+            "[1, 2]",
+            "#{a: 1}",
+            "#{a: [f]}",
+            "[1, f]",
+            "f",
+            "f.call(1)",
+            "|x| x",
+            "|| k",
+            "[|x| x]",
+            "{ let z = 2; z }",
+            "(k)",
+            "0..3",
+            "0..=k",
+            "if k == 1 { 2 } else { 3 }",
+            "if k == 2 { 2 } else { f }",
+            "[1, 2][k]",
+            "#{a: 2}.a",
+            "switch k { 1 => 2, _ => 3 }",
+            "switch f { 1 => 2, _ => 3 }",
+            "`${k}`",
+            "`${switch k { 1 => \"s\", _ => k }}`",
+            "loop { break switch k { 1 => 2, _ => 3 }; }",
+            // Errors, and where they are.
+            "k / 0",
+            "missing",
+            "'c' ^ 1",
+            "() | 1",
+            "f ^ 1",
+        ] {
+            assert_as_in_rhai(&format!(
+                "{F} switch {value} {{ 1 => 'a', 2 if k == 1 => 'b', 3 | 4 => 'd', \
+                 true => 'e', \"s\" => 'f', 'c' => 'g', () => 'h', [1, 2] => 'i', \
+                 #{{a: 1}} => 'j', 2.5 => 'k', 5..9 => 'c', _ => 'z' }}"
+            ));
+            assert_as_in_rhai(&format!("{F} switch {value} {{ 1 => 'a', 2 => missing }}"));
+        }
+        for src in [
+            // Where a `switch` can be, and texts that look like one.
+            "switch(k){1=>2,_=>3}",
+            "let x=switch k{1=>f.call(1),_=>3};x",
+            "let s = \"switch k { }\"; /* switch */ let t = `switch ${switch k { 1 => s, _ => 2 }} switch`; t",
+            "let a = 7; let s = `line\nswitch é ${switch a { 7 => \"é\", _ => 2 }}\n`; s + switch a { 7 => 1, _ => 2 }",
+            "// switch\r\n\tlet e = \"é\"; \tswitch e { \"é\" => 1, _ => 2 }",
+            "let a = 1; [a, switch a { 1 => switch a { 1 => a + 1, _ => 0 }, _ => a }, a]",
+            "fn g(v) { switch v { 1 => 2, _ => return switch v { 3 => 4, _ => 5 } } } [g(1), g(3), g(6)]",
+            "[1, 2, 3].map(|v| switch v { 1 => k + 0, 2 => f.call(v), _ => 0 })",
+            "[1, 2, 3].filter(|v| switch v % 2 { 0 => false, _ => v > k })",
+            "let o = #{n: 1}; o.act = || switch this.n { 1 => \"one\", _ => k }; o.act()",
+            "for i in 0..switch k { 1 => 3, _ => 0 } { k += i; } k",
+            "while switch k { 5 => false, _ => true } { k += 1; } k",
+            "try { switch k { 1 => throw 5, _ => 0 } } catch (e) { switch e { 5 => 6, _ => 7 } }",
+            "switch true { true if k > 1 => 1, true if k == 1 => 2, _ => 3 }",
+            "const C = 1; switch C { 1 => 2, _ => 3 }",
+            "switch k { 1 => 2 }\n+ missing",
+            "f.call(switch k { 1 => 2, _ => 3 }); k = switch k { 1 => 9, _ => 3 }; k",
+            "k += switch k { 1 => 9, _ => 3 }; do { k += 1; } while switch k { 11 => true, _ => false }; k",
+        ] {
+            assert_as_in_rhai(&format!("{F} {src}"));
+        }
+    }
+
+    /// Rhai does not tell positions past 65,535.
+    #[test]
+    fn a_switch_may_be_far_on_a_line() {
+        let start = "let k = 1; let f = |v| v + k; let s = `é ${k} , ; ${f.call(k)}`;";
+        let far = "k += 1; s += `, ${k % 7};`; ".repeat(6_000);
+        let end = "[s.len, switch k { 6001 => 'a', _ => k }, switch f { 1 => 2, _ => 3 }]";
+        let src = format!("{start} {far} {end}");
+        let runner = Runner::new(&Config::parse(script(&src)).unwrap()).unwrap();
+        let ours = runner.engine.eval_ast::<Dynamic>(&runner.ast).unwrap();
+        assert_eq!(format!("{ours:?}"), stock(&src));
+    }
+
+    /// The functions it keeps have nothing to do with the `switch`.
+    #[tokio::test]
+    async fn a_script_with_a_switch_may_keep_many_functions() {
+        let mut d = tags();
+        let items = (0..3_000).map(|i| json!({"name": format!("n{i}"), "price": i}));
+        d.fields.insert("items".into(), items.collect());
+        d.fields.insert("status".into(), json!("draft"));
+        let src = r#"let formats = #{};
+            for item in doc.fields.items { let p = item.price; formats[item.name] = |n| p * n; }
+            doc.fields.total = formats.n2999.call(2);
+            doc.fields.kind = switch doc.fields.status { "draft" => "hidden", _ => "visible" };"#;
+        let out = run(vec![d], script(src)).await;
+        assert_eq!(out[0].fields.get("kind"), Some(&json!("hidden")));
+        assert_eq!(out[0].fields.get("total"), Some(&json!(5998)));
+    }
+
+    #[test]
+    fn values_compare_as_in_rhai() {
+        let values = [
+            "()",
+            "1",
+            "1.0",
+            "2",
+            "\"a\"",
+            "'a'",
+            "[]",
+            "#{}",
+            "[1]",
+            "[1.0]",
+            "[1, 2]",
+            "[[1], #{a: [2]}]",
+            "[[1], #{a: [3]}]",
+            "[\"a\", ()]",
+            "['a', ()]",
+            "#{a: 1}",
+            "#{b: 1}",
+            "#{a: \"1\"}",
+            "#{a: 1, b: [2]}",
+            "[#{a: 1}]",
+            "[#{a: \"1\"}]",
+            "[Fn(\"f\")]",
+            "[Fn(\"g\")]",
+            "#{a: Fn(\"f\")}",
+            "[true]",
+            "[0..2]",
+            "[blob(2)]",
+        ];
+        for a in values {
+            for b in values {
+                assert_as_in_rhai(&format!("{a} == {b}"));
+                assert_as_in_rhai(&format!("const A = {a}; let b = {b}; [A != b, b, A]"));
+            }
+            assert_as_in_rhai(&format!("[1, [1], #{{a: 1}}].contains({a})"));
+            assert_as_in_rhai(&format!("let a = [{a}, {a}, 1, {a}]; a.dedup(); a"));
+        }
+    }
+
+    /// Append `nested` levels, 50 at a time, to `a`.
+    fn nest(nested: usize) -> String {
+        let path = "[0]".repeat(50);
+        format!(
+            "let z = 0; for i in 0..50 {{ z = [z]; }} let a = 0; \
+             for i in 0..{} {{ let t = z; t{path} = take(a); a = take(t); }}",
+            nested / 50
+        )
+    }
+
+    /// The deepest value a script gets to build goes through anything that follows it down.
+    #[tokio::test]
+    async fn the_deepest_values_fit_the_stack() {
+        async fn run(src: String) -> Result<(), String> {
+            let mut d = tags();
+            d.fields.insert("zeros".into(), json!(vec![0; 200_000]));
+            let config = json!({"script": src, "max_ops": 100_000_000, "timeout_ms": 30_000});
+            let out = try_run(vec![d], config).await;
+            out.map(|_| ()).map_err(|e| e.to_string())
+        }
+        // As deep as it gets, give or take what a release build does in a step.
+        let (mut fits, mut too_deep) = (10_000, 100_000);
+        while too_deep - fits > 3_000 {
+            let nested = (fits + too_deep) / 2;
+            match run(nest(nested)).await {
+                Ok(()) => fits = nested,
+                Err(e) => {
+                    assert!(e.contains("too deep"), "{e}");
+                    too_deep = nested;
+                }
+            }
+        }
+        let ends = [
+            "let b = a; b = 0; a = 0;",
+            "a == a;",
+            "#{a: a} != #{a: a};",
+            "[a].contains(a);",
+            "let b = [a, a]; b.dedup();",
+            "a.to_string();",
+            "print(a);",
+            "#{a: a}.to_json();",
+            "switch a { 1 => 2, _ => 3 }",
+            "let k = 1; let f = || k; switch [a, f] { 1 => 2, _ => 3 }",
+            "let f = || a; switch f { 1 => 2, _ => 3 }",
+            "let f = || a; f.to_string();",
+            "fn g(v) { v } g(a);",
+            "[a].map(|v| v);",
+            "doc.meta = take(a);",
+            "doc.fields = #{a: take(a)};",
+            "doc.title = take(a);",
+            "throw a;",
+            "a",
+        ];
+        let runs = ends.map(|end| tokio::spawn(run(format!("{} {end}", nest(fits)))));
+        for (run, end) in runs.into_iter().zip(ends) {
+            // It may be refused, but the process must be there to say it.
+            println!("{fits} levels, {end} {:?}", run.await.unwrap());
+        }
+    }
+
+    /// One document whose values are too deep says nothing of the next.
+    #[tokio::test]
+    async fn the_depth_is_each_documents_own() {
+        let mut deep = tags();
+        deep.fields.insert("zeros".into(), json!(vec![0; 200_000]));
+        let src = format!(
+            "if doc.fields.contains(\"zeros\") {{ {} }} for i in 0..100 {{ doc.fields.n = i; }}",
+            nest(200_000)
+        );
+        let out = run(
+            vec![deep, tags()],
+            json!({"script": src, "on_error": "skip", "max_ops": 100_000_000,
+                   "timeout_ms": 30_000}),
+        )
+        .await;
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].fields.get("n"), Some(&json!(99)));
     }
 
     /// A script may name a variable like one of its functions, and a function like a
@@ -2001,7 +2256,7 @@ mod tests {
             }
         }
         std::thread::Builder::new()
-            .stack_size(SCRIPT_STACK)
+            .stack_size(depth::STACK)
             .spawn(move || {
                 for src in scripts {
                     Runner::new(&Config::parse(script(&src)).unwrap()).expect(&src);
@@ -2048,10 +2303,18 @@ mod tests {
                         assert_eq!(run(&kept), Ok(Some(json!(1))), "{kept}");
                         let dropped = format!("{chain} f = 0; doc.fields.n = 1;");
                         assert_eq!(run(&dropped), Ok(Some(json!(1))), "{dropped}");
-                        // The one thing left that goes through them all.
-                        let hashed = format!("{chain} switch f {{ 1 => 1, _ => 2 }}");
-                        let err = run(&hashed).unwrap_err();
-                        assert!(err.contains("`switch`"), "{hashed}: {err}");
+                        // Nothing else looks into them, whatever it answers.
+                        let read = format!(
+                            "{chain} print(f); f.to_string(); [f].to_debug(); `${{#{{f: f}}}}`; \
+                             type_of(f); let g = [f]; let h = g; h = 0; \
+                             try {{ f == f; }} catch {{}} try {{ g == [f]; }} catch {{}} \
+                             try {{ #{{f: f}}.to_json(); }} catch {{}} \
+                             try {{ g.contains(f); }} catch {{}} doc.fields.n = 1;"
+                        );
+                        assert_eq!(run(&read), Ok(Some(json!(1))), "{read}");
+                        let hashed =
+                            format!("{chain} doc.fields.n = switch f {{ 1 => 2, _ => 1 }};");
+                        assert_eq!(run(&hashed), Ok(Some(json!(1))), "{hashed}");
                     })
                     .unwrap();
             }
