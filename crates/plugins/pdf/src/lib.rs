@@ -22,7 +22,7 @@
 
 use std::cell::RefCell;
 
-use meili_ingest_plugin_sdk::limits::{DecodeBudget, DecodeLimits, document_size};
+use meili_ingest_plugin_sdk::limits::{DecodeBudget, DecodeLimits};
 use meili_ingest_plugin_sdk::prelude::*;
 use pdf_extract::PlainTextOutput;
 use serde::Deserialize;
@@ -167,7 +167,7 @@ fn extract(
             doc.meta = meta.clone();
             doc.meta.page = Some(page);
             // Its row was counted with the page.
-            budget.add_bytes(document_size(&doc))?;
+            budget.hold_document(&doc)?;
             docs.push(doc);
         }
         return Ok(docs);
@@ -181,7 +181,7 @@ fn extract(
     if !text.is_empty() {
         let mut doc = Document::with_id(base, text);
         doc.meta = meta;
-        budget.add_bytes(document_size(&doc))?;
+        budget.hold_document(&doc)?;
         docs.push(doc);
     }
     Ok(docs)

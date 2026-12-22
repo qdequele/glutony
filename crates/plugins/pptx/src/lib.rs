@@ -78,7 +78,7 @@
 use std::collections::BTreeMap;
 use std::io::{Cursor, Read};
 
-use meili_ingest_plugin_sdk::limits::{DecodeBudget, DecodeLimits, document_size};
+use meili_ingest_plugin_sdk::limits::{DecodeBudget, DecodeLimits, grown_vec_memory, text_memory};
 use meili_ingest_plugin_sdk::prelude::*;
 use quick_xml::events::{BytesRef, BytesStart, Event};
 use quick_xml::{Reader, XmlVersion};
@@ -403,11 +403,12 @@ fn push_reference(reference: &BytesRef<'_>, out: &mut String) {
 /// Every shape and line is counted on `budget`: `<p:sp></p:sp>` or a one-letter paragraph
 /// takes many times its size once parsed.
 fn parse_part(xml: &str, part: &str, budget: &mut DecodeBudget) -> Result<Vec<Shape>, PluginError> {
-    /// A shape and its place in the stack, in vectors that double as they grow.
-    const SHAPE_BYTES: u64 = 2 * (size_of::<Shape>() + size_of::<usize>()) as u64;
-    /// A line and the copy of it in the slide's text, in vectors that double too, with
-    /// their allocations.
-    const LINE_BYTES: u64 = 2 * (2 * size_of::<String>() + 16) as u64;
+    /// A shape and its place in the stack, in vectors that double as they grow, and the
+    /// room its first line makes.
+    const SHAPE_BYTES: u64 =
+        2 * (size_of::<Shape>() + size_of::<usize>()) as u64 + 4 * size_of::<String>() as u64;
+    /// A line and the copy of it in the slide's text, in vectors that double too.
+    const LINE_BYTES: u64 = 2 * 2 * size_of::<String>() as u64;
 
     let mut reader = Reader::from_str(xml);
     let mut shapes: Vec<Shape> = vec![Shape::default()];
@@ -428,7 +429,7 @@ fn parse_part(xml: &str, part: &str, budget: &mut DecodeBudget) -> Result<Vec<Sh
                 let empty = matches!(event, Event::Empty(_));
                 match tag.local_name().as_ref() {
                     "sp" if !empty => {
-                        budget.add_bytes(SHAPE_BYTES)?;
+                        budget.hold(SHAPE_BYTES)?;
                         shapes.push(Shape::default());
                         open.push(shapes.len() - 1);
                     }
@@ -463,7 +464,7 @@ fn parse_part(xml: &str, part: &str, budget: &mut DecodeBudget) -> Result<Vec<Sh
                             && let Some(idx) = open.last().copied()
                             && let Some(shape) = shapes.get_mut(idx)
                         {
-                            budget.add_bytes(LINE_BYTES + 2 * line.len() as u64)?;
+                            budget.hold(LINE_BYTES + 2 * text_memory(line.len()))?;
                             shape.lines.push(line.to_owned());
                         }
                     }
@@ -527,6 +528,13 @@ impl SlideText {
             lines,
             notes: String::new(),
         }
+    }
+
+    /// Memory it takes.
+    fn memory(&self) -> u64 {
+        let texts = self.lines.iter().chain(&self.title).chain([&self.notes]);
+        grown_vec_memory::<String>(self.lines.len())
+            + texts.map(|t| text_memory(t.len())).sum::<u64>()
     }
 
     fn body(&self) -> String {
@@ -645,6 +653,7 @@ fn extract(
         if index > 0 && index.is_multiple_of(HEARTBEAT_EVERY) {
             ctx.heartbeat(format!("slide {}", index + 1));
         }
+        let before = budget.decoded.held();
         let xml = read_part(&mut archive, part, &mut budget)?;
         // `meta.page` is the slide's position in the deck, not the part number: the
         // `N` in `slide<N>.xml` is an arbitrary part id that need not be contiguous.
@@ -659,6 +668,9 @@ fn extract(
             let notes_xml = read_part(&mut archive, &notes_part, &mut budget)?;
             slide.notes = notes_text(parse_part(&notes_xml, &notes_part, &mut budget.decoded)?);
         }
+        // Of the parts read and their shapes, only the text stays.
+        budget.decoded.release(budget.decoded.held() - before);
+        budget.decoded.hold(slide.memory())?;
         slides.push(slide);
     }
 
@@ -687,7 +699,7 @@ fn extract(
                     serde_json::Value::String(slide.notes.clone()),
                 );
             }
-            budget.decoded.add_bytes(document_size(&doc))?;
+            budget.decoded.hold_document(&doc)?;
             docs.push(doc);
         }
     } else {
@@ -706,7 +718,7 @@ fn extract(
                 doc.fields
                     .insert("notes".into(), serde_json::Value::String(notes));
             }
-            budget.decoded.add_bytes(document_size(&doc))?;
+            budget.decoded.hold_document(&doc)?;
             docs.push(doc);
         }
     }
@@ -1368,6 +1380,21 @@ mod tests {
         }
     }
 
+    /// Slides are parsed one at a time: only their text adds up.
+    #[tokio::test]
+    async fn a_long_deck_takes_the_memory_of_its_largest_slide() {
+        let shapes = "<p:sp></p:sp>".repeat(12_000);
+        let xml = format!("<p:sld><p:cSld>{shapes}</p:cSld></p:sld>");
+        let slides: Vec<_> = (1..=20)
+            .map(|i| (format!("ppt/slides/slide{i}.xml"), xml.clone()))
+            .collect();
+        extract_within(package(&slides), mib(4), json!({}))
+            .await
+            .unwrap();
+        let one = extract_within(package(&slides[..1]), mib(1), json!({})).await;
+        assert!(one.is_err(), "{one:?}");
+    }
+
     #[tokio::test]
     async fn slides_count_as_rows() {
         let data = deck(&[("a", ""), ("b", ""), ("c", "")]);
@@ -1403,7 +1430,7 @@ mod tests {
         }
         let data = package(&parts);
         assert!(
-            extract_within(data.clone(), mib(4), json!({}))
+            extract_within(data.clone(), mib(1), json!({}))
                 .await
                 .is_err()
         );

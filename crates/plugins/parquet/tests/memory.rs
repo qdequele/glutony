@@ -1,4 +1,4 @@
-//! Many small records: what the step leases must be what they really take, so that the
+//! Many small records and large arrays: what the step leases must be what they really take, so that the
 //! worker's memory pool holds. This binary counts every allocation of the process.
 
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use arrow_array::{
     ArrayRef, Float64Array, Int64Array, ListArray, RecordBatch, StringArray, StructArray,
-    types::Int64Type,
+    types::{Float64Type, Int64Type},
 };
 use meili_ingest_plugin_parquet::ParquetParserPlugin;
 use meili_ingest_plugin_sdk::MemoryPool;
@@ -57,13 +57,15 @@ fn column(value: &Value, rows: usize) -> ArrayRef {
             None => Arc::new(Float64Array::from(vec![n.as_f64(); rows])),
         },
         Value::Array(items) => {
-            let items: Vec<_> = items.iter().map(Value::as_i64).collect();
-            Arc::new(ListArray::from_iter_primitive::<Int64Type, _, _>(vec![
-                Some(
-                    items
-                );
-                rows
-            ]))
+            if items[0].is_i64() {
+                let items: Vec<_> = items.iter().map(Value::as_i64).collect();
+                let rows = vec![Some(items); rows];
+                Arc::new(ListArray::from_iter_primitive::<Int64Type, _, _>(rows))
+            } else {
+                let items: Vec<_> = items.iter().map(Value::as_f64).collect();
+                let rows = vec![Some(items); rows];
+                Arc::new(ListArray::from_iter_primitive::<Float64Type, _, _>(rows))
+            }
         }
         Value::Object(_) => Arc::new(StructArray::from(table(value, rows))),
         other => panic!("{other}"),
@@ -84,9 +86,43 @@ fn file(records: &[Value]) -> Vec<u8> {
     out
 }
 
+/// Parse `records` times `record`, of whose memory `untouched` bytes are never written to:
+/// the lease must be within a fifth of what the step took.
+async fn check(shape: &str, record: Value, records: usize, untouched: usize) {
+    let data = file(&vec![record; records]);
+    let size = data.len();
+    let pool = MemoryPool::new(1 << 30);
+    let ctx = ActivityContext::noop().with_memory(pool.lease(Default::default()));
+    let input = PluginInput::Bytes(Blob::new(data, "application/vnd.apache.parquet", None));
+    let before = CURRENT.load(Ordering::Relaxed);
+    PEAK.store(before, Ordering::Relaxed);
+    let docs = ParquetParserPlugin::new()
+        .execute(&ctx, input, json!({}))
+        .await
+        .unwrap()
+        .into_documents()
+        .unwrap();
+    // The input was there before.
+    let taken = PEAK.load(Ordering::Relaxed) - before + size;
+    assert_eq!(docs.len(), records);
+    // The worker leases the input itself.
+    let leased = ctx.memory().held() as usize + size;
+    // The list of documents doubles as it grows, which a real step pays in address
+    // space only.
+    let slack = 2 * records.next_power_of_two() * size_of::<Document>() + untouched;
+    assert!(
+        leased * 12 / 10 + slack >= taken,
+        "{shape}: {taken} taken, {leased} leased"
+    );
+    assert!(
+        leased < taken * 12 / 10 + (1 << 20),
+        "{shape}: {taken} taken, {leased} leased"
+    );
+}
+
+/// In one test: the counters are the whole process's.
 #[tokio::test]
-async fn small_records_lease_what_they_take() {
-    const RECORDS: usize = 20_000;
+async fn records_lease_what_they_take() {
     let shapes = [
         ("one field", json!({"a": 1})),
         ("nested", json!({"a": {"b": 1}})),
@@ -98,33 +134,19 @@ async fn small_records_lease_what_they_take() {
         ),
     ];
     for (shape, record) in shapes {
-        let data = file(&vec![record; RECORDS]);
-        let size = data.len();
-        let pool = MemoryPool::new(1 << 30);
-        let ctx = ActivityContext::noop().with_memory(pool.lease(Default::default()));
-        let input = PluginInput::Bytes(Blob::new(data, "application/vnd.apache.parquet", None));
-        let before = CURRENT.load(Ordering::Relaxed);
-        PEAK.store(before, Ordering::Relaxed);
-        let docs = ParquetParserPlugin::new()
-            .execute(&ctx, input, json!({}))
-            .await
-            .unwrap()
-            .into_documents()
-            .unwrap();
-        let taken = PEAK.load(Ordering::Relaxed) - before;
-        assert_eq!(docs.len(), RECORDS);
-        // The worker leases the input itself.
-        let leased = ctx.memory().held() as usize + size;
-        // The list of documents doubles as it grows, which a real step pays in address
-        // space only.
-        let slack = 2 * RECORDS.next_power_of_two() * size_of::<Document>();
-        assert!(
-            leased * 12 / 10 + slack >= taken,
-            "{shape}: {taken} taken, {leased} leased"
-        );
-        assert!(
-            leased < taken * 12 / 10 + (1 << 20),
-            "{shape}: {taken} taken, {leased} leased"
-        );
+        check(shape, record, 20_000, 0).await;
+    }
+    for len in [768_usize, 1_024, 1_025, 1_100, 1_536, 2_049, 3_072, 20_000] {
+        let records = 1_000_000 / len;
+        // These arrays double as they are read. About 512 items past the end of a large one
+        // are resident, the rest is not.
+        let spare = len.next_power_of_two() - len;
+        let untouched = records * spare.saturating_sub(512) * size_of::<Value>();
+        let ints: Vec<usize> = (0..len).map(|i| i % 10).collect();
+        let floats: Vec<f64> = (0..len).map(|i| (i % 499) as f64 / 997.0 + 0.1).collect();
+        for (kind, array) in [("integers", json!(ints)), ("floats", json!(floats))] {
+            let shape = format!("{len} {kind}");
+            check(&shape, json!({"a": array}), records, untouched).await;
+        }
     }
 }

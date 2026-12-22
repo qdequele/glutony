@@ -60,7 +60,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
 use meili_ingest_plugin_json::limits::{
-    NODE_BYTES, array_memory, map_growth, map_memory, text_memory, value_memory,
+    NODE_BYTES, grown_array_memory, map_growth, map_memory, text_memory, value_memory,
 };
 use meili_ingest_plugin_json::{
     DecodeBudget, DecodeLimits, DocumentBuilder, FlattenConfig, id_stem,
@@ -353,7 +353,7 @@ fn spans<O: OffsetSizeTrait>(offsets: &[O]) -> impl Iterator<Item = std::ops::Ra
 
 /// An array of the values in `range`, whose heap memory is `sizes`.
 fn array_over(sizes: &[u64], range: std::ops::Range<usize>) -> u64 {
-    array_memory(range.len()) + sizes.get(range).map_or(0, |s| s.iter().sum::<u64>())
+    grown_array_memory(range.len()) + sizes.get(range).map_or(0, |s| s.iter().sum::<u64>())
 }
 
 /// For each element of `array`, an upper bound on the heap memory of the value

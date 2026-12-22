@@ -38,7 +38,9 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::DateTime;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use meili_ingest_plugin_json::limits::{array_memory, map_memory, text_memory, value_memory};
+use meili_ingest_plugin_json::limits::{
+    array_memory, grown_vec_memory, map_memory, text_memory, value_memory,
+};
 use meili_ingest_plugin_json::{
     DecodeBudget, DecodeLimits, DocumentBuilder, FlattenConfig, UniqueKeys, WRAPPER_KEYS, id_stem,
 };
@@ -192,7 +194,12 @@ fn convert(value: Mp) -> Value {
         Mp::F64(f) => serde_json::Number::from_f64(f).map_or(Value::Null, Value::Number),
         Mp::String(s) => Value::String(utf8_string(s)),
         Mp::Binary(b) => Value::String(BASE64.encode(b)),
-        Mp::Array(items) => Value::Array(items.into_iter().map(convert).collect()),
+        Mp::Array(items) => {
+            // `collect` would keep the allocation of `items`, which is larger.
+            let mut out = Vec::with_capacity(items.len());
+            out.extend(items.into_iter().map(convert));
+            Value::Array(out)
+        }
         Mp::Map(entries) => {
             let mut out = Map::with_capacity(entries.len());
             let mut keys = UniqueKeys::default();
@@ -223,6 +230,12 @@ const CANCEL_EVERY_NODES: u64 = 1 << 16;
 /// Base64 length of `n` bytes.
 fn base64_len(n: u64) -> u64 {
     n.div_ceil(3) * 4
+}
+
+/// Memory of an array of `n` items in the JSON value, and of the spare room of the one
+/// read: its items count for themselves.
+fn items_memory(n: usize) -> u64 {
+    array_memory(n) + grown_vec_memory::<Mp>(n) - n as u64 * SOURCE_BYTES
 }
 
 /// A MessagePack value found by [`measure_value`].
@@ -282,7 +295,7 @@ fn measure_value(
             0x90..=0x9f => {
                 let n = marker & 0x0f;
                 pending += u64::from(n);
-                memory += array_memory(n.into());
+                memory += items_memory(n.into());
                 (0, 0)
             }
             0xa0..=0xbf => {
@@ -322,7 +335,7 @@ fn measure_value(
                 };
                 // More items than bytes is refused below: the count is a `usize`.
                 pending += n;
-                memory = memory.saturating_add(array_memory(n as usize));
+                memory = memory.saturating_add(items_memory(n as usize));
                 (0, 0)
             }
             0xde | 0xdf => {

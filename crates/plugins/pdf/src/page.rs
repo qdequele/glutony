@@ -11,7 +11,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream};
-use meili_ingest_plugin_sdk::limits::{DecodeBudget, DecodeLimits};
+use meili_ingest_plugin_sdk::limits::{DecodeBudget, DecodeLimits, grown_vec_memory};
 use meili_ingest_plugin_sdk::{ActivityContext, PluginError};
 use pdf_extract as out;
 
@@ -63,6 +63,8 @@ pub(crate) struct PageBuilder<'a> {
     held: Held,
     /// Memory the copy takes until the page is rendered.
     kept: u64,
+    /// Size of the content streams inflated for the page.
+    inflated: u64,
     /// Memory parsing the font being copied takes, then the largest of them: they are
     /// parsed one at a time.
     parsing: u64,
@@ -96,6 +98,7 @@ impl<'a> PageBuilder<'a> {
             ctx,
             held: Held::new(ctx.memory()),
             kept: 0,
+            inflated: 0,
             parsing: 0,
             most_parsing: 0,
             fonts: HashMap::new(),
@@ -125,14 +128,15 @@ impl<'a> PageBuilder<'a> {
             .kept
             .saturating_add(self.parsing.max(self.most_parsing))
             .saturating_add(drawing);
-        self.budget.borrow().check_bytes(bytes)?;
+        self.budget.borrow().check_memory(bytes)?;
         self.held.at_least(bytes)
     }
 
     pub(crate) fn inflate(&mut self, stream: &Stream) -> Result<(Vec<u8>, Held), PluginError> {
-        let used = self.budget.borrow().bytes().saturating_add(self.kept);
+        let used = self.budget.borrow().bytes().saturating_add(self.inflated);
         let left = self.limits.max_decoded_bytes.saturating_sub(used).max(1);
         let (content, held) = inflate(stream, left, self.ctx.memory())?;
+        self.inflated = self.inflated.saturating_add(content.len() as u64);
         // It is freed once copied, but counting it bounds the work of a page too.
         self.charge(content.len() as u64)?;
         Ok((content, held))
@@ -259,7 +263,7 @@ impl<'a> PageBuilder<'a> {
         let mut operands: Vec<Operand> = Vec::with_capacity(2 * MAX_OPERANDS);
         // The strings and numbers of the last array.
         let mut array: Vec<u8> = Vec::new();
-        let mut array_items = 0u64;
+        let mut array_items = 0usize;
         // Brackets of any kind; only the items of an outermost array are kept.
         let mut nesting = 0usize;
         let mut in_array = false;
@@ -329,7 +333,7 @@ impl<'a> PageBuilder<'a> {
                             copy.push(b'[');
                             copy.extend_from_slice(&array);
                             copy.push(b']');
-                            cost += array_items * 2 * OPERAND_BYTES;
+                            cost += grown_vec_memory::<out::Object>(array_items);
                         }
                         (b"Tf", [Operand::Name(raw), Operand::Number(size)]) => {
                             let font = self
