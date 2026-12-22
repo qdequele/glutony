@@ -561,13 +561,14 @@ impl<'a> Line<'a> {
         self.rest.is_empty()
     }
 
-    /// Nodes it makes at most when it is blank: one with nothing on it is only a line
-    /// break, and only in code.
-    fn blank_nodes(&self, may_be_code: bool) -> u64 {
-        if self.blanks > 0 || !self.is_empty() {
-            4
-        } else {
-            u64::from(may_be_code)
+    /// Nodes it makes at most when it is blank: none for spaces and tabs in text, and its
+    /// line break when it has nothing else, in code.
+    fn blank_nodes(&self, may_be_code: bool, has_cr: bool) -> u64 {
+        match (self.is_empty(), may_be_code) {
+            (false, _) => 4,
+            (true, false) => 0,
+            (true, true) if self.blanks > 0 => 4,
+            (true, true) => 1 + u64::from(has_cr),
         }
     }
 
@@ -903,7 +904,7 @@ impl Blocks {
             // The block, if this is its first line, and what is left of a tab.
             Some(1 + u64::from(has_cr) + u64::from(!was_code) + u64::from(line.has_tab))
         } else if as_text && is_kept_blank {
-            Some(own_line.max(u64::from(self.may_be_code) * line.blank_nodes(true)))
+            Some(own_line.max(u64::from(self.may_be_code) * line.blank_nodes(true, has_cr)))
         } else if !as_text {
             // Lines the parser takes nothing off join into one text.
             let joins = only_fence && !stripped && !has_cr;
@@ -1036,7 +1037,7 @@ fn parser_nodes(body: &str) -> (u64, u64) {
                 continue;
             }
             if line.is_blank() {
-                nodes += line.blank_nodes(blocks.may_be_code);
+                nodes += line.blank_nodes(blocks.may_be_code, has_cr);
                 previous_row = 0;
                 quotes = 0;
                 in_table = false;
@@ -2033,6 +2034,24 @@ Hard break above.
                 .filter(|e| !matches!(e, Event::End(_)))
                 .count() as u64;
             assert!(nodes <= parser_nodes(&md).0, "{nodes} {:.40?}", md);
+        }
+        let md = format!("[^a]: <script>\r\n{}", "\r\n".repeat(1_000));
+        let nodes = Parser::new_ext(&md, OPTIONS)
+            .filter(|e| !matches!(e, Event::End(_)))
+            .count() as u64;
+        assert!(nodes <= parser_nodes(&md).0, "{nodes}");
+    }
+
+    #[test]
+    fn blank_lines_in_text_are_not_counted() {
+        for (blank, text) in [
+            ("Text\n \n", "Text\n\n"),
+            ("Text\r\n  \r\n", "Text\r\n\r\n"),
+            ("- a\n  \n", "- a\n\n"),
+            ("## a\n \nb\n \n", "## a\n\nb\n\n"),
+        ] {
+            let nodes = [blank, text].map(|md| parser_nodes(&md.repeat(1_000)));
+            assert_eq!(nodes[0], nodes[1], "{blank:?}");
         }
     }
 
