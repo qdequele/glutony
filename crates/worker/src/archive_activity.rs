@@ -51,21 +51,24 @@ const DOWNLOADS: usize = 3;
 const DOWNLOAD_DEADLINE: Duration = Duration::from_secs(15 * 60);
 
 /// Slowest download not given up before the deadline: about 17 KiB/s, below any link
-/// that could finish a real archive in time.
-const DOWNLOAD_PACE: FetchPace = FetchPace {
+/// that could finish a real archive in time. Step inputs are held to it too.
+pub(crate) const DOWNLOAD_PACE: FetchPace = FetchPace {
     min_bytes: 1024 * 1024,
     window: Duration::from_secs(60),
+    longest: DOWNLOAD_DEADLINE,
 };
 
-/// Wait before the next attempt of an archive that found the worker busy: grows by this
+/// Wait before the second attempt of an archive that found the worker busy. Doubles
 /// with every attempt, up to [`BUSY_DELAY_MAX`].
-const BUSY_DELAY_STEP: Duration = Duration::from_secs(5);
+const BUSY_DELAY: Duration = Duration::from_secs(1);
 
-/// Longest such wait, before it is spread by half either way.
-const BUSY_DELAY_MAX: Duration = Duration::from_secs(30);
+/// Longest such wait, before it is spread by half either way. Short, because a place
+/// stays empty while the tenant whose turn it is waits, and because the attempt may go
+/// to another worker, which leaves the turn unused on this one.
+const BUSY_DELAY_MAX: Duration = Duration::from_secs(8);
 
 /// How much later than announced a waiting tenant may come back and keep its turn.
-const TURN_GRACE: Duration = Duration::from_secs(5);
+const TURN_GRACE: Duration = Duration::from_secs(2);
 
 /// Default of `ARCHIVE_INFLIGHT_MB`: the decompressed files one worker holds in memory
 /// at once, between the walk and the blob store.
@@ -242,8 +245,9 @@ struct ExpandProgress {
 /// When an archive that found the worker busy comes back: later and later, and not all
 /// at once.
 fn busy_delay(job_id: Uuid, attempt: u32) -> Duration {
-    let delay = BUSY_DELAY_STEP
-        .saturating_mul(attempt.max(1))
+    let doublings = attempt.saturating_sub(1).min(16);
+    let delay = BUSY_DELAY
+        .saturating_mul(1 << doublings)
         .min(BUSY_DELAY_MAX);
     let spread = Uuid::new_v5(&job_id, &attempt.to_be_bytes()).as_bytes()[0];
     delay / 2 + delay * u32::from(spread) / 255
@@ -2040,7 +2044,7 @@ mod tests {
     #[test]
     fn a_busy_worker_is_asked_again_later_and_later() {
         let job = Uuid::new_v4();
-        for (attempt, base) in [(1, 5), (2, 10), (6, 30), (u32::MAX, 30)] {
+        for (attempt, base) in [(1, 1), (2, 2), (3, 4), (6, 8), (u32::MAX, 8)] {
             let delay = busy_delay(job, attempt);
             let base = Duration::from_secs(base);
             assert!(delay >= base / 2 && delay <= base * 3 / 2, "{delay:?}");
@@ -2239,7 +2243,7 @@ mod tests {
         let failure = result.unwrap_err();
         assert!(!failure.is_non_retryable());
         let delay = failure.next_retry_delay().expect("it says when to retry");
-        assert!(delay >= BUSY_DELAY_STEP / 2, "{delay:?}");
+        assert!(delay >= BUSY_DELAY / 2, "{delay:?}");
         // It is not one of the three tries.
         assert_eq!(sent, [3, 2]);
     }

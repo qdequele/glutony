@@ -105,6 +105,11 @@ const POOL_FACTOR: u64 = 2;
 /// take the pool's lock for every value.
 const LEASE_STEP: u64 = 1024 * 1024;
 
+/// Least growth of a small decode, which doubles up to [`LEASE_STEP`]: a few rows must
+/// not ask for more than the share every step has
+/// ([`crate::MemoryPool::small_share`]).
+const FIRST_LEASE_STEP: u64 = 64 * 1024;
+
 /// The running tally of one decode against its [`DecodeLimits`] and, inside a worker,
 /// against the memory all its steps share.
 #[derive(Debug)]
@@ -173,7 +178,8 @@ impl DecodeBudget {
         }
         let wanted = self.bytes.saturating_mul(POOL_FACTOR);
         if wanted > self.leased {
-            let more = (wanted - self.leased).max(LEASE_STEP);
+            let least = self.leased.clamp(FIRST_LEASE_STEP, LEASE_STEP);
+            let more = (wanted - self.leased).max(least);
             self.memory.grow_blocking(more)?;
             self.leased = self.leased.saturating_add(more);
         }
@@ -266,6 +272,21 @@ mod tests {
         assert!(err.is_retryable(), "{err}");
         drop(a);
         b.add_bytes(1).unwrap();
+    }
+
+    #[test]
+    fn a_small_decode_keeps_to_the_small_share() {
+        use crate::memory::MemoryPool;
+        use std::sync::Arc;
+        let pool =
+            MemoryPool::with_wait(8 * LEASE_STEP, std::time::Duration::ZERO).with_concurrency(4);
+        let large = pool.lease(Arc::default());
+        large.grow_blocking(pool.capacity()).unwrap();
+        let mut b =
+            DecodeBudget::new(DecodeLimits::default(), "b").with_memory(pool.lease(Arc::default()));
+        for _ in 0..100 {
+            b.add_bytes(1_000).unwrap();
+        }
     }
 
     #[test]
