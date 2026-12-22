@@ -34,9 +34,12 @@ const OURS: i32 = 0x6d65_696c;
 /// Fewest cells worth looking for the ones nothing uses any more.
 const SWEEP_FROM: usize = 64;
 
-/// Most parts of a script [`captured`] goes through, about half a second of them. One
-/// without `switch`es inside each other has fewer than it has bytes.
-const MAX_NODES: usize = 10_000_000;
+/// Most parts of a script [`captured`] goes through, about a second of them. One without
+/// cases that have several values has fewer than it has bytes.
+#[cfg(not(test))]
+const MAX_NODES: usize = 100_000_000;
+#[cfg(test)]
+const MAX_NODES: usize = 2_000_000;
 
 /// The cells of the running script.
 #[derive(Debug)]

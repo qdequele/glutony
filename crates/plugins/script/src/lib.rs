@@ -304,8 +304,8 @@ impl Runner {
         };
         let too_nested = || {
             PluginError::InvalidConfig(format!(
-                "{NAME}: the script has too many `switch`es inside each other, in cases with \
-                 several values; move the inner ones to functions"
+                "{NAME}: the script has too much in `switch` cases with several values, or \
+                 too many of them inside each other; move what they do to functions"
             ))
         };
         // Rhai's optimizer has no bound on such scripts either, so they are refused first.
