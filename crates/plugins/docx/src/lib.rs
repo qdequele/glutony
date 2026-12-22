@@ -259,14 +259,20 @@ fn extract(
     let meta = base_meta(&blob);
     let mut budget = DecodeBudget::new(limits, NAME).with_memory(ctx.memory().clone());
 
-    let xml = package::document_xml(&blob.data, &mut budget)?;
+    let part = package::main_part(&blob.data, &mut budget)?;
     drop(blob);
+    let tree = budget.held();
     let blocks = {
-        let document = docx_rs::Document::from_xml(&xml[..])
+        let document = docx_rs::Document::from_xml(&part.xml[..])
             .map_err(|e| PluginError::NonRetryable(format!("failed to parse DOCX: {e}")))?;
+        budget.hold(part.text)?;
         collect_blocks(&document)
     };
-    drop(xml);
+    let text = part.text;
+    drop(part);
+    budget.release(tree);
+    // Joined into sections, then into the documents, next to the blocks.
+    budget.hold(text)?;
     let mut title = None;
 
     let mut sections: Vec<Section> = vec![Section::default()];
@@ -310,7 +316,8 @@ fn extract(
             doc.title = s.heading.clone().or_else(|| title.clone());
             doc.meta = meta.clone();
             doc.meta.section = s.heading.clone();
-            budget.add_document(&doc)?;
+            budget.add_rows(1)?;
+            budget.hold_document(&doc)?;
             docs.push(doc);
         }
     } else {
@@ -324,7 +331,8 @@ fn extract(
             let mut doc = Document::with_id(base, content);
             doc.title = title;
             doc.meta = meta;
-            budget.add_document(&doc)?;
+            budget.add_rows(1)?;
+            budget.hold_document(&doc)?;
             docs.push(doc);
         }
     }

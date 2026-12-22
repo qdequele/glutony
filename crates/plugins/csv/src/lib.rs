@@ -43,7 +43,9 @@ use std::io::{self, Read};
 use encoding_rs::Encoding;
 
 use csv::{ByteRecord, ReaderBuilder, StringRecord, Trim};
-use meili_ingest_plugin_sdk::limits::{DecodeBudget, DecodeLimits, NODE_BYTES, document_size};
+use meili_ingest_plugin_sdk::limits::{
+    DecodeBudget, DecodeLimits, NODE_BYTES, map_growth, text_memory,
+};
 use meili_ingest_plugin_sdk::prelude::*;
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -566,6 +568,11 @@ fn parse_csv(
         ctx,
         limits,
     )?;
+    // Both are already in the step's lease.
+    budget.hold_leased(blob.data.len() as u64)?;
+    if let Cow::Owned(text) = &data {
+        budget.hold_leased(text.len() as u64)?;
+    }
     let delimiter = match cfg.delimiter {
         Some(c) => c as u8,
         None => sniff_delimiter(&data),
@@ -625,12 +632,6 @@ fn parse_csv(
         ..Default::default()
     };
 
-    // What a document takes beside its id, fields and content, which are counted per row.
-    let document_bytes = document_size(&Document {
-        meta: meta.clone(),
-        ..Default::default()
-    });
-
     let mut docs = Vec::new();
     let mut record = StringRecord::new();
     let mut row: usize = 0;
@@ -653,6 +654,8 @@ fn parse_csv(
 
         let mut fields = Map::new();
         let mut content_parts: Vec<&str> = Vec::new();
+        let before = budget.held();
+        let mut named = 0;
         for (i, cell) in record.iter().enumerate() {
             if cell.is_empty() {
                 continue;
@@ -663,11 +666,14 @@ fn parse_csv(
             };
             // Cells past the header row name their column on first use.
             let unnamed = (i + 1).saturating_sub(columns.names.len()) as u64;
-            budget.add_bytes(unnamed * COLUMN_BYTES)?;
+            budget.hold(unnamed * COLUMN_BYTES)?;
+            named += unnamed * COLUMN_BYTES;
             let name = columns.name(i);
-            // The cell's text is held twice when it is also part of `content`.
-            let copies = 1 + u64::from(include);
-            budget.add_bytes(FIELD_BYTES + name.len() as u64 + copies * cell.len() as u64)?;
+            // Refuse a row as it grows. The cell's text is held twice when it is also part
+            // of `content`.
+            let copy = if include { cell.len() as u64 + 1 } else { 0 };
+            let texts = text_memory(name.len()) + text_memory(cell.len());
+            budget.hold(map_growth(fields.len()) + texts + copy)?;
             fields.insert(name.to_owned(), typed_cell(cell));
             if include {
                 content_parts.push(cell);
@@ -684,17 +690,19 @@ fn parse_csv(
             .map(sanitize_id)
             .unwrap_or_else(|| format!("{stem}_r{row}"));
         budget.add_rows(1)?;
-        budget
-            .add_bytes(document_bytes + FIELD_BYTES + (id.len() + columns.row_key.len()) as u64)?;
         fields.insert(columns.row_key.clone(), Value::from(row));
 
-        docs.push(Document {
+        let doc = Document {
             id,
             title: None,
             content: content_parts.join(" "),
             fields,
             meta: meta.clone(),
-        });
+        };
+        // The columns it named stay counted.
+        budget.release(budget.held() - before - named);
+        budget.hold_document(&doc)?;
+        docs.push(doc);
     }
 
     Ok(docs)
@@ -1217,6 +1225,7 @@ mod tests {
 
     #[test]
     fn the_counted_size_covers_the_documents_built() {
+        use meili_ingest_plugin_sdk::limits::document_memory;
         use meili_ingest_plugin_sdk::memory::MemoryPool;
         for columns in [3, 5, 12, 30] {
             let pool = MemoryPool::new(1 << 30);
@@ -1230,14 +1239,14 @@ mod tests {
             }
             let blob = Blob::new(data.into_bytes(), "text/csv", Some("p.csv".into()));
             let docs = parse_csv(&ctx, &blob, &Config::default(), DecodeLimits::default()).unwrap();
-            let built: u64 = docs.iter().map(document_size).sum();
+            let built: u64 = docs.iter().map(document_memory).sum();
             let drawn = pool.used();
-            // Twelve columns are the worst case: their map has just split its only node.
+            assert!(drawn >= built, "{columns} columns: {drawn} < {built}");
+            // The lease grows by the MiB.
             assert!(
-                drawn >= built / 10 * 9,
-                "{columns} columns: {drawn} < {built}"
+                drawn < built / 10 * 11 + (1 << 20),
+                "{columns} columns: {drawn} vs {built}"
             );
-            assert!(drawn < built * 2, "{columns} columns: {drawn} vs {built}");
         }
     }
 
@@ -1301,13 +1310,14 @@ mod tests {
 
     #[tokio::test]
     async fn many_columns_are_counted_before_they_are_named() {
-        // 10,000 columns fit the cell bound but not their names.
+        // 15,000 columns fit the cell bound but not their names.
         let limits = capped(u64::MAX, 1 << 20);
-        for data in ["h,".repeat(10_000), format!("a\n{}1\n", ",".repeat(10_000))] {
+        for data in ["h,".repeat(15_000), format!("a\n{}1\n", ",".repeat(15_000))] {
             let m = run_capped(limits, data, json!({"delimiter": ","}))
                 .await
                 .unwrap_err();
-            assert!(m.contains("most this worker decodes in one step"), "{m}");
+            assert!(m.contains("PARSER_MAX_DECODED_MB"), "{m}");
+            assert!(!m.contains("one record holds"), "{m}");
         }
     }
 

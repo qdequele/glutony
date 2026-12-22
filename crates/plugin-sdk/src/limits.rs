@@ -18,11 +18,8 @@ use crate::{Document, PluginError};
 /// Default of `PARSER_MAX_ROWS`.
 pub const DEFAULT_MAX_ROWS: u64 = 1_000_000;
 
-/// Default of `PARSER_MAX_DECODED_MB`, in bytes (704 MiB): a plain CSV of
-/// [`DEFAULT_MAX_ROWS`] rows and three columns takes about 675, one of 94 MiB and five
-/// columns or 48 MiB and thirty about 700. Allocated, that is up to 1.5 GiB while it is
-/// parsed and up to 1.6 GiB when the next step reads it back next to its JSON: one step
-/// stays inside a 2 GiB worker.
+/// Default of `PARSER_MAX_DECODED_MB`, in bytes (704 MiB). A step may then hold 1,760 MiB
+/// of real memory ([`DecodeLimits::max_memory`]), the most a 2 GiB worker has room for.
 pub const DEFAULT_MAX_DECODED_BYTES: u64 = 704 * 1024 * 1024;
 
 /// Bounds on one decode. See the [module docs](self).
@@ -30,9 +27,23 @@ pub const DEFAULT_MAX_DECODED_BYTES: u64 = 704 * 1024 * 1024;
 pub struct DecodeLimits {
     /// Most rows (records, documents) one step may produce (`PARSER_MAX_ROWS`).
     pub max_rows: u64,
-    /// Most memory the decoded values of one step may take, as estimated by
-    /// [`decoded_size`] (`PARSER_MAX_DECODED_MB`).
+    /// Most decoded data of one step, in the unit of [`decoded_size`]: text and value
+    /// nodes, without what the allocator adds (`PARSER_MAX_DECODED_MB`). What is measured
+    /// in real memory instead has its own limit, [`DecodeLimits::max_memory`].
     pub max_decoded_bytes: u64,
+}
+
+impl DecodeLimits {
+    /// Most real memory one step may hold: two and a half times
+    /// [`DecodeLimits::max_decoded_bytes`].
+    ///
+    /// The two units are kept apart because no factor turns one into the other: a record
+    /// of one number takes ten times its decoded size, a long text takes just its size. In
+    /// one unit, either the first would pass far over the worker's memory, or the second
+    /// would be refused with most of it free.
+    pub fn max_memory(&self) -> u64 {
+        self.max_decoded_bytes.saturating_mul(5) / 2
+    }
 }
 
 impl Default for DecodeLimits {
@@ -51,9 +62,10 @@ pub const NODE_BYTES: u64 = std::mem::size_of::<Value>() as u64;
 /// and object keys. It is what [`DecodeLimits::max_decoded_bytes`] is measured in.
 ///
 /// Not what the allocator hands out: maps are allocated by the node and texts by the
-/// block (see [`map_memory`], [`text_memory`]). A [`DecodeBudget`] draws twice this size
-/// from the worker's memory, which covers both; for memory that is not drawn twice, use
-/// [`document_size`].
+/// block (see [`map_memory`], [`text_memory`]). [`DecodeBudget::add_bytes`] draws twice
+/// this size from the worker's memory, which suits texts and wide objects but is several
+/// times too little for small records: count those with [`DecodeBudget::hold`] and
+/// [`DecodeBudget::hold_document`].
 pub fn decoded_size(value: &Value) -> u64 {
     match value {
         Value::String(s) => NODE_BYTES + s.len() as u64,
@@ -102,6 +114,61 @@ pub fn map_memory(entries: usize) -> u64 {
     }
 }
 
+/// Memory one more entry adds to a map of `entries` entries.
+pub fn map_growth(entries: usize) -> u64 {
+    match entries {
+        0 => map_memory(1),
+        1..11 => 0,
+        n => map_memory(n + 1) - map_memory(n),
+    }
+}
+
+/// Memory of an array of `len` values filled one by one: a [`Vec`] starts with room for
+/// four and doubles. The unused end of a large one is never touched, so it is not counted.
+pub fn array_memory(len: usize) -> u64 {
+    const LARGE: usize = 1024;
+    match len {
+        0 => 0,
+        1..LARGE => text_memory(len.next_power_of_two().max(4) * std::mem::size_of::<Value>()),
+        _ => len as u64 * NODE_BYTES,
+    }
+}
+
+/// Heap memory `value` takes beside its own node, with the spare room of its arrays.
+pub fn value_memory(value: &Value) -> u64 {
+    match value {
+        Value::String(s) => text_memory(s.len()),
+        Value::Array(items) => {
+            array_memory(items.len()) + items.iter().map(value_memory).sum::<u64>()
+        }
+        Value::Object(map) => fields_memory(map.len(), map.iter()),
+        _ => 0,
+    }
+}
+
+/// [`object_memory`] with the spare room of arrays, as in [`value_memory`].
+fn fields_memory<'a>(len: usize, entries: impl Iterator<Item = (&'a String, &'a Value)>) -> u64 {
+    let texts = entries.map(|(k, v)| text_memory(k.len()) + value_memory(v));
+    map_memory(len) + texts.sum::<u64>()
+}
+
+/// About how long the JSON of `value` is.
+fn json_len(value: &Value) -> u64 {
+    match value {
+        Value::Null | Value::Bool(_) => 5,
+        Value::Number(_) => 8,
+        Value::String(s) => s.len() as u64 + 3,
+        Value::Array(items) => 2 + items.iter().map(json_len).sum::<u64>(),
+        Value::Object(map) => fields_json_len(map.iter()),
+    }
+}
+
+fn fields_json_len<'a>(entries: impl Iterator<Item = (&'a String, &'a Value)>) -> u64 {
+    2 + entries
+        .map(|(k, v)| k.len() as u64 + 4 + json_len(v))
+        .sum::<u64>()
+}
+
 /// Heap memory `value` takes beside its own node.
 fn heap_memory(value: &Value) -> u64 {
     match value {
@@ -122,6 +189,17 @@ fn object_memory<'a>(len: usize, entries: impl Iterator<Item = (&'a String, &'a 
 /// fields and its metadata.
 pub fn document_size(doc: &Document) -> u64 {
     let meta = &doc.meta;
+    DOCUMENT_BYTES
+        + document_texts(doc)
+            .map(|t| text_memory(t.len()))
+            .sum::<u64>()
+        + object_memory(doc.fields.len(), doc.fields.iter())
+        + object_memory(meta.extra.len(), meta.extra.iter())
+}
+
+/// The texts of a document beside its fields and extra metadata.
+fn document_texts(doc: &Document) -> impl Iterator<Item = &String> {
+    let meta = &doc.meta;
     let texts = [
         &doc.title,
         &meta.source,
@@ -131,19 +209,38 @@ pub fn document_size(doc: &Document) -> u64 {
         &meta.parent_id,
         &meta.language,
     ];
-    let texts = texts.into_iter().flatten().chain([&doc.id, &doc.content]);
+    texts.into_iter().flatten().chain([&doc.id, &doc.content])
+}
+
+/// [`document_size`] with the spare room of the arrays in its fields
+/// ([`value_memory`]), which many small arrays make most of the document.
+pub fn document_memory(doc: &Document) -> u64 {
     DOCUMENT_BYTES
-        + texts.map(|t| text_memory(t.len())).sum::<u64>()
-        + object_memory(doc.fields.len(), doc.fields.iter())
-        + object_memory(meta.extra.len(), meta.extra.iter())
+        + document_texts(doc)
+            .map(|t| text_memory(t.len()))
+            .sum::<u64>()
+        + fields_memory(doc.fields.len(), doc.fields.iter())
+        + fields_memory(doc.meta.extra.len(), doc.meta.extra.iter())
+}
+
+/// About how long the JSON of a document is before its texts and fields: the names around
+/// them.
+pub const DOCUMENT_JSON_BYTES: u64 = 90;
+
+/// About how long the JSON of `doc` is.
+fn document_json_len(doc: &Document) -> u64 {
+    DOCUMENT_JSON_BYTES
+        + document_texts(doc).map(|t| t.len() as u64).sum::<u64>()
+        + fields_json_len(doc.fields.iter())
+        + fields_json_len(doc.meta.extra.iter())
 }
 
 /// Memory one [`Document`] takes before its heap data.
 pub const DOCUMENT_BYTES: u64 = std::mem::size_of::<Document>() as u64;
 
-/// How much of the worker's memory pool one decoded byte takes: map nodes are half
-/// empty, small texts take a whole block, and the input is still held next to what is
-/// built from it (see [`DEFAULT_MAX_DECODED_BYTES`]).
+/// How much of the worker's memory pool one byte of [`DecodeBudget::add_bytes`] takes:
+/// map nodes are half empty, small texts take a whole block, and the input is still held
+/// next to what is built from it.
 const POOL_FACTOR: u64 = 2;
 
 /// The memory lease grows by at least this much at a time, so a decode loop does not
@@ -157,13 +254,25 @@ const FIRST_LEASE_STEP: u64 = 64 * 1024;
 
 /// The running tally of one decode against its [`DecodeLimits`] and, inside a worker,
 /// against the memory all its steps share.
+///
+/// It counts in one of two units. [`DecodeBudget::add_bytes`] counts decoded data, which
+/// only grows, against `PARSER_MAX_DECODED_MB`, and draws twice that from the pool.
+/// [`DecodeBudget::hold`], [`DecodeBudget::release`] and [`DecodeBudget::hold_document`]
+/// follow the memory the step really holds, against [`DecodeLimits::max_memory`], and draw
+/// just that: what record formats use, whose small records are mostly map nodes.
 #[derive(Debug)]
 pub struct DecodeBudget {
     limits: DecodeLimits,
     label: &'static str,
     rows: u64,
     bytes: u64,
+    /// Memory held now.
+    held: u64,
+    /// Memory the documents built take when the next step reads them back.
+    read_back: u64,
     memory: MemoryLease,
+    /// The most `held` has been, rounded up: what was drawn from the pool. It is not
+    /// given back when `held` goes down, for the allocator seldom gives it back either.
     leased: u64,
 }
 
@@ -175,6 +284,8 @@ impl DecodeBudget {
             label,
             rows: 0,
             bytes: 0,
+            held: 0,
+            read_back: 0,
             memory: MemoryLease::unlimited(),
             leased: 0,
         }
@@ -221,12 +332,64 @@ impl DecodeBudget {
         if self.bytes > self.limits.max_decoded_bytes {
             return Err(self.too_large());
         }
-        let wanted = self.bytes.saturating_mul(POOL_FACTOR);
-        if wanted > self.leased {
+        self.hold(n.saturating_mul(POOL_FACTOR))
+    }
+
+    /// Fail unless `n` more bytes of real memory would still fit. Does not count them.
+    pub fn check_memory(&self, n: u64) -> Result<(), PluginError> {
+        if self.held.saturating_add(n) > self.limits.max_memory() {
+            return Err(self.too_much_memory());
+        }
+        Ok(())
+    }
+
+    /// Count `n` bytes of real memory the step is about to hold, failing past what one
+    /// step may ([`DecodeLimits::max_memory`]).
+    pub fn hold(&mut self, n: u64) -> Result<(), PluginError> {
+        self.check_memory(n)?;
+        self.held += n;
+        if self.held > self.leased {
             let least = self.leased.clamp(FIRST_LEASE_STEP, LEASE_STEP);
-            let more = (wanted - self.leased).max(least);
+            let more = (self.held - self.leased).max(least);
             self.memory.grow_blocking(more)?;
             self.leased = self.leased.saturating_add(more);
+        }
+        Ok(())
+    }
+
+    /// Count `n` bytes the step holds and has already drawn from the pool, such as its
+    /// input. Once released, what comes next takes their place.
+    pub fn hold_leased(&mut self, n: u64) -> Result<(), PluginError> {
+        self.leased = self.leased.saturating_add(n);
+        self.hold(n)
+    }
+
+    /// `n` bytes counted by [`DecodeBudget::hold`] were freed.
+    pub fn release(&mut self, n: u64) {
+        self.held = self.held.saturating_sub(n);
+    }
+
+    /// Memory held now.
+    pub fn held(&self) -> u64 {
+        self.held
+    }
+
+    /// Count the memory of a document built. The next step reads all of them back next to
+    /// their JSON, so documents that would not fit there are refused here, where the error
+    /// can still say why.
+    pub fn hold_document(&mut self, doc: &Document) -> Result<(), PluginError> {
+        let memory = document_memory(doc);
+        let read_back = memory.saturating_add(document_json_len(doc));
+        self.check_documents(read_back)?;
+        self.read_back = self.read_back.saturating_add(read_back);
+        self.hold(memory)
+    }
+
+    /// Fail unless documents that take `n` more bytes, their JSON included, could still be
+    /// built. Does not count them.
+    pub fn check_documents(&self, n: u64) -> Result<(), PluginError> {
+        if self.read_back.saturating_add(n) > self.limits.max_memory() {
+            return Err(self.too_much_memory());
         }
         Ok(())
     }
@@ -263,6 +426,16 @@ impl DecodeBudget {
              file, or ask the operator to raise the limit",
             self.label,
             self.limits.max_decoded_bytes.div_ceil(1024 * 1024)
+        ))
+    }
+
+    fn too_much_memory(&self) -> PluginError {
+        PluginError::InvalidInput(format!(
+            "{}: the payload takes more than {} MiB of memory once decoded, the most this \
+             worker gives one step (2.5 times PARSER_MAX_DECODED_MB); nothing was indexed. \
+             Split the file, or ask the operator to raise the limit",
+            self.label,
+            self.limits.max_memory().div_ceil(1024 * 1024)
         ))
     }
 }
@@ -324,6 +497,60 @@ mod tests {
         for (len, memory) in [(0, 0), (1, 32), (24, 32), (25, 48), (1000, 1008)] {
             assert_eq!(text_memory(len), memory, "{len}");
         }
+    }
+
+    #[test]
+    fn a_budget_leases_the_most_it_held_at_once() {
+        use crate::memory::MemoryPool;
+        const MIB: u64 = 1024 * 1024;
+        let lease = MemoryPool::new(1 << 40).lease(Default::default());
+        let limits = DecodeLimits {
+            max_decoded_bytes: 40 * MIB,
+            ..DecodeLimits::default()
+        };
+        let mut budget = DecodeBudget::new(limits, "p").with_memory(lease.clone());
+        // Leased by the worker already: it only counts towards the limit.
+        budget.hold_leased(30 * MIB).unwrap();
+        assert_eq!(lease.held(), 0);
+        budget.hold(50 * MIB).unwrap();
+        budget.release(50 * MIB);
+        budget.hold(40 * MIB).unwrap();
+        assert!((50 * MIB..52 * MIB).contains(&lease.held()));
+        // 2.5 times the limit on what is decoded.
+        assert_eq!(limits.max_memory(), 100 * MIB);
+        budget.check_memory(30 * MIB).unwrap();
+        for refused in [budget.check_memory(31 * MIB), budget.hold(31 * MIB)] {
+            let message = refused.unwrap_err().to_string();
+            assert!(message.contains("PARSER_MAX_DECODED_MB"), "{message}");
+        }
+    }
+
+    #[test]
+    fn documents_must_fit_next_to_their_json() {
+        const MIB: u64 = 1024 * 1024;
+        let limits = DecodeLimits {
+            max_decoded_bytes: 4 * MIB,
+            ..DecodeLimits::default()
+        };
+        let doc = Document {
+            content: "x".repeat(MIB as usize),
+            ..Default::default()
+        };
+        let mut budget = DecodeBudget::new(limits, "p");
+        // Ten MiB hold ten of them alone, and four with their JSON.
+        for _ in 0..4 {
+            budget.hold_document(&doc).unwrap();
+        }
+        assert!(budget.held() < 5 * MIB);
+        assert!(budget.hold_document(&doc).is_err());
+    }
+
+    #[test]
+    fn a_growing_array_counts_the_room_it_keeps() {
+        // Nine items, in room for sixteen.
+        let array = json!([1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        assert_eq!(value_memory(&array), array_memory(9));
+        assert!((16 * 32..16 * 32 + 32).contains(&array_memory(9)));
     }
 
     #[test]

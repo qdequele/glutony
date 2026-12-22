@@ -3626,6 +3626,7 @@ name = "meili-ingest-plugin-pdf"
 version = "0.3.1"
 dependencies = [
  "async-trait",
+ "flate2",
  "lopdf 0.47.0",
  "meili-ingest-plugin-sdk",
  "pdf-extract",

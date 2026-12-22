@@ -8,8 +8,10 @@
 //! here, one object at a time, each counted before it is kept.
 
 use std::cell::RefCell;
+use std::io::Read;
 use std::panic::{self, AssertUnwindSafe};
 
+use flate2::read::ZlibDecoder;
 use lopdf::xref::XrefEntry;
 use lopdf::{
     DecompressError, Dictionary, Document, LoadOptions, Object, ObjectId, ObjectStream, Stream,
@@ -22,13 +24,21 @@ use meili_ingest_plugin_sdk::memory::MemoryLease;
 use crate::NAME;
 use crate::lex::{Lexer, Token, is_delimiter, is_space, unescape_name};
 
-/// Largest inflated size of all cross-reference streams together. Three bytes are the
-/// least an entry takes, and the table then holds about 40 for it. A million objects, far
-/// past real files, take 5 to 8 MiB.
+/// Largest inflated size of all cross-reference streams together; every save adds one.
+/// Three bytes are the least an entry takes, and the table then holds about 40 for it. A
+/// million objects, far past real files, take 5 to 8 MiB.
 const MAX_XREF_BYTES: usize = 32 * 1024 * 1024;
 
 /// Largest inflated size of one cross-reference stream.
 const MAX_XREF_STREAM_BYTES: usize = 8 * 1024 * 1024;
+
+/// Longest dictionary of a cross-reference stream that is measured. It lists the ranges of
+/// objects a save changed.
+const MAX_XREF_DICT: usize = 64 * 1024;
+
+/// Once this many cross-reference streams could not be measured, the others are not
+/// either: it bounds the time spent looking.
+const MAX_UNMEASURED: usize = 1024;
 
 /// How many times the decoded-size limit may be parsed and thrown away (annotations,
 /// document structure) before the file is refused: it bounds time, not memory.
@@ -275,11 +285,162 @@ fn is_field_widths(data: &[u8]) -> bool {
             .all(|token| matches!(token, Token::Number(_)))
 }
 
+fn xref_too_large() -> PluginError {
+    PluginError::InvalidInput(format!(
+        "{NAME}: the cross-reference tables of the PDF, one per save, are too large (at most \
+         {} MiB together and {} MiB each); nothing was indexed. Save the file as a new one \
+         (\"Save as\"), which writes a single table",
+        MAX_XREF_BYTES / (1024 * 1024),
+        MAX_XREF_STREAM_BYTES / (1024 * 1024),
+    ))
+}
+
+/// The content of a cross-reference stream.
+enum XrefContent {
+    /// Where it starts.
+    Deflated(usize),
+    /// How long it is.
+    Stored(usize),
+}
+
+/// The content of the cross-reference stream whose dictionary has its field widths at
+/// `raw[at..]`. `None` unless it is written the plain way, deflated once at most: the
+/// loader must not be able to read anything else than what is measured here.
+fn xref_content(raw: &[u8], at: usize) -> Option<XrefContent> {
+    let floor = at.saturating_sub(MAX_XREF_DICT);
+    let before = raw[floor..at].windows(3).rposition(|w| w == b"obj")?;
+    let start = floor + before + b"obj".len();
+    // `obj` follows two numbers alone on their line, so it is not part of something else.
+    let line = raw[floor..start - 3]
+        .iter()
+        .rposition(|b| matches!(b, b'\r' | b'\n'))?;
+    let mut numbers = Lexer::new(&raw[floor + line..start - 3]);
+    let two = (numbers.next(), numbers.next(), numbers.next());
+    if !matches!(two, (Some(Token::Number(_)), Some(Token::Number(_)), None)) {
+        return None;
+    }
+    let mut tokens = Lexer::new(&raw[start..raw.len().min(at + MAX_XREF_DICT)]);
+    let (mut depth, mut widths, mut filters, mut deflate) = (0usize, 0, 0, 0);
+    let mut length = None;
+    loop {
+        match tokens.next()? {
+            Token::DictOpen => depth += 1,
+            Token::DictClose => depth = depth.checked_sub(1)?,
+            Token::Name(b"W") => widths += 1,
+            Token::Name(b"Filter") => filters += 1,
+            Token::Name(b"FlateDecode") => deflate += 1,
+            Token::Name(b"Length") => {
+                let mut value = tokens.clone();
+                length = match (value.next()?, value.next()?) {
+                    // The length is in another object.
+                    (_, Token::Number(_)) => None,
+                    (Token::Number(n), _) => std::str::from_utf8(n).ok()?.parse::<usize>().ok(),
+                    _ => None,
+                }
+            }
+            Token::Name(name) if name.contains(&b'#') || name.ends_with(b"Decode") => return None,
+            Token::Literal(_) => return None,
+            _ => {}
+        }
+        if depth == 0 {
+            break;
+        }
+    }
+    let end = start + tokens.pos();
+    if widths != 1
+        || !matches!((filters, deflate), (0, 0) | (1, 1))
+        || tokens.next() != Some(Token::Word(b"stream"))
+        // A comment or half a string.
+        || raw[start..end].iter().any(|b| matches!(b, b'%' | b'(' | b')'))
+    {
+        return None;
+    }
+    let content = start + tokens.pos();
+    let line_end = [&b"\r\n"[..], b"\n", b"\r"]
+        .into_iter()
+        .find(|end| raw[content..].starts_with(end))?;
+    let content = content + line_end.len();
+    if filters == 1 {
+        return Some(XrefContent::Deflated(content));
+    }
+    let length = length?;
+    let after = raw.get(content.checked_add(length)?..)?;
+    let after = &after[after.iter().take(2).take_while(|b| is_space(**b)).count()..];
+    after
+        .starts_with(b"endstream")
+        .then_some(XrefContent::Stored(length))
+}
+
+/// How much `content` inflates to, up to `max`, and how much of it was read.
+fn inflated_size(content: &[u8], max: usize) -> (usize, u64) {
+    let mut decoder = ZlibDecoder::new(content);
+    let mut buf = [0; 16 * 1024];
+    let mut size = 0;
+    while size < max {
+        match decoder.read(&mut buf) {
+            // The loader too keeps what comes before an error.
+            Ok(0) | Err(_) => break,
+            Ok(n) => size += n,
+        }
+    }
+    (size, decoder.total_in())
+}
+
+/// The cross-reference streams of a file.
+#[derive(Default)]
+struct XrefStreams {
+    /// How many were measured, their size once inflated, and what was read for it.
+    measured: usize,
+    bytes: usize,
+    largest: usize,
+    read: u64,
+    unmeasured: usize,
+}
+
+impl XrefStreams {
+    /// Count the one with its field widths at `raw[at..]`.
+    fn add(&mut self, raw: &[u8], at: usize) -> Result<(), PluginError> {
+        // Streams that overlap could otherwise be read many times.
+        let look = self.unmeasured < MAX_UNMEASURED && self.read <= 2 * raw.len() as u64;
+        let content = look.then(|| xref_content(raw, at)).flatten();
+        let size = match content {
+            Some(XrefContent::Deflated(start)) => {
+                let (size, read) = inflated_size(&raw[start..], MAX_XREF_STREAM_BYTES + 1);
+                self.read += read;
+                size
+            }
+            Some(XrefContent::Stored(length)) => length,
+            None => 0,
+        };
+        if size == 0 {
+            self.unmeasured += 1;
+            return Ok(());
+        }
+        self.measured += 1;
+        self.bytes += size;
+        self.largest = self.largest.max(size);
+        if self.largest > MAX_XREF_STREAM_BYTES || self.bytes > MAX_XREF_BYTES {
+            return Err(xref_too_large());
+        }
+        Ok(())
+    }
+
+    /// The most each may inflate to, so that all of them fit [`MAX_XREF_BYTES`].
+    fn limit(&self) -> usize {
+        let left = match self.unmeasured {
+            0 => MAX_XREF_BYTES,
+            n => (MAX_XREF_BYTES - self.bytes) / n,
+        };
+        let share = MAX_XREF_BYTES / (self.measured + self.unmeasured).max(1);
+        left.max(share).min(MAX_XREF_STREAM_BYTES)
+    }
+}
+
 /// Disguise [`DISGUISED`] names, refusing a file that spells them with escapes, and
 /// return the most one cross-reference stream may inflate to.
-fn prepare(raw: &mut [u8]) -> Result<usize, PluginError> {
+pub(crate) fn prepare(raw: &mut [u8]) -> Result<usize, PluginError> {
     let ends = |raw: &[u8], at: usize| raw.get(at).is_none_or(|b| is_space(*b) || is_delimiter(*b));
-    let mut xref_streams = 0usize;
+    let mut xref = XrefStreams::default();
     let mut i = 0;
     while let Some(at) = raw[i..].iter().position(|b| *b == b'/') {
         let start = i + at;
@@ -305,10 +466,10 @@ fn prepare(raw: &mut [u8]) -> Result<usize, PluginError> {
             }
         }
         if name == b"W" && is_field_widths(&raw[i + len..]) {
-            xref_streams += 1;
+            xref.add(raw, start)?;
         }
     }
-    Ok(MAX_XREF_STREAM_BYTES.min(MAX_XREF_BYTES / xref_streams.max(1)))
+    Ok(xref.limit())
 }
 
 /// Undo [`prepare`] in the content of a stream.
@@ -388,6 +549,9 @@ fn load_plain(raw: &[u8], max_xref: usize, tally: Tally) -> Result<(Document, Ta
     }));
     let tally = LOAD.take();
     match (loaded, tally) {
+        (Ok(Err(lopdf::Error::Decompress(DecompressError::MemoryLimitExceeded { .. }))), _) => {
+            Err(xref_too_large())
+        }
         (Ok(document), Some(tally)) => Ok((document.map_err(pdf_error)?, tally)),
         (Ok(_), None) => Err(pdf_error("the loader lost its limits")),
         (Err(panic), _) => match panic.downcast::<Refused>() {

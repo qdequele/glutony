@@ -337,7 +337,7 @@ fn measure(stream: &[u8], budget: &DecodeBudget) -> Result<u64, PluginError> {
                 0x04BC | 0x0221 => return Err(overlap()),
                 _ => (),
             }
-            budget.check_bytes(held.saturating_add(text))?;
+            budget.check_memory(held.saturating_add(text))?;
         }
         let list = listed * size_of::<Cell<Data>>() as u64;
         let grid = values.cells() * node + text;
@@ -347,9 +347,9 @@ fn measure(stream: &[u8], budget: &DecodeBudget) -> Result<u64, PluginError> {
             .saturating_add(formulas.cells() * formula);
         // The list the grid is filled from, or the copy the cells are read from.
         largest = largest.max(grid.max(list));
-        if let Err(e) = budget.check_bytes(held.saturating_add(largest)) {
+        if let Err(e) = budget.check_memory(held.saturating_add(largest)) {
             // Its cells fit, and the room calamine gives to the empty ones does not.
-            budget.check_bytes(without_gaps)?;
+            budget.check_memory(without_gaps)?;
             if values.cells() / 2 < listed {
                 return Err(e);
             }

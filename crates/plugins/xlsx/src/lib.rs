@@ -24,7 +24,9 @@ use std::collections::HashSet;
 use std::io::Cursor;
 
 use calamine::{Data, Reader, Sheets, Xls, Xlsb, Xlsx};
-use meili_ingest_plugin_sdk::limits::{DOCUMENT_BYTES, NODE_BYTES};
+use meili_ingest_plugin_sdk::limits::{
+    DOCUMENT_BYTES, DOCUMENT_JSON_BYTES, map_growth, text_memory,
+};
 use meili_ingest_plugin_sdk::prelude::*;
 use meili_ingest_plugin_sdk::{DecodeBudget, DecodeLimits};
 use serde::Deserialize;
@@ -36,7 +38,7 @@ mod ooxml;
 mod xls;
 mod zip_budget;
 
-use cells::{SheetCells, block, document_memory, text_len};
+use cells::{CELL_JSON_BYTES, SheetCells, row_memory, text_len};
 use held::Held;
 
 /// Plugin name, as referenced by `steps[].plugin`.
@@ -365,7 +367,7 @@ fn read_sheet<RS: std::io::Read + std::io::Seek>(
             for (row, col, cell) in range.used_cells() {
                 check_cancelled()?;
                 let (row, col) = (row0 + row as u32, col0 + col as u32);
-                cells.insert_rows(budget, row..row + 1, &[(col..col + 1, cell)])?;
+                cells.insert(budget, (row, col), cell)?;
             }
         }
     }
@@ -383,17 +385,18 @@ fn read_names(
     if cfg.has_headers
         && let Some((_, row)) = cells.rows.pop_first()
     {
+        budget.release(row_memory(&row));
         for (col, cell) in row {
             if let Some(value) = cell_value(cell) {
                 let text = value_text(value);
-                budget.add_bytes(3 * text.len() as u64)?;
+                budget.hold(3 * text_memory(text.len()))?;
                 headers.resize((col - cells.first_col()) as usize, String::new());
                 headers.push(text);
             }
         }
     }
     let width = cells.width();
-    budget.add_bytes(2 * KEY_BYTES * width as u64)?;
+    budget.hold(2 * (KEY_BYTES + text_memory(1)) * width as u64)?;
     Ok(column_names(&headers, width))
 }
 
@@ -407,39 +410,20 @@ struct SheetInfo<'a> {
 }
 
 impl SheetInfo<'_> {
-    /// Bytes of the id and metadata each document of the sheet copies.
+    /// Memory each document of the sheet takes beside its fields and content.
     fn document_bytes(&self) -> u64 {
         // The id adds the row number, and separators, to these two names.
-        let id = self.base.len() + name_id_part(self.name).len() + 24;
+        let id = self.base.len() + name_id_part(self.name).len() + 12;
         let meta = &self.meta;
         let texts = [&meta.source, &meta.filename, &meta.mime, &meta.section];
-        let texts: usize = texts.into_iter().flatten().map(String::len).sum();
-        (id + texts) as u64
+        let texts = texts.into_iter().flatten().map(String::len);
+        let texts = texts.chain([id]).map(text_memory).sum::<u64>();
+        DOCUMENT_BYTES + DOCUMENT_JSON_BYTES + texts
     }
 }
 
-/// How many times over the budget draws each byte it counts from the step's memory.
-const POOL_FACTOR: u64 = 2;
-
-/// The step's memory is not locked for every document.
-const LEASE_STEP: u64 = 1024 * 1024;
-
-/// Memory `doc`, a row of a sheet, really takes.
-fn memory(doc: &Document) -> u64 {
-    let meta = &doc.meta;
-    let texts = [&meta.source, &meta.filename, &meta.mime, &meta.section];
-    let texts = texts.into_iter().flatten().chain([&doc.id, &doc.content]);
-    let fields = doc.fields.iter().map(|(name, value)| {
-        let text = value.as_str().map_or(0, |text| block(text.len() as u64));
-        block(name.len() as u64) + text
-    });
-    document_memory(doc.fields.len() as u64)
-        + texts.map(|text| block(text.len() as u64)).sum::<u64>()
-        + fields.sum::<u64>()
-}
-
 /// Fail if the documents of `cells` will not fit `budget`, before any is built next to
-/// the cells: what [`extract_rows`] counts, less the texts of numbers.
+/// the cells: what [`extract_rows`] counts, less the texts of numbers in the contents.
 fn check_documents(
     cells: &SheetCells,
     names: &[String],
@@ -447,26 +431,29 @@ fn check_documents(
     budget: &DecodeBudget,
 ) -> Result<(), PluginError> {
     let first_col = cells.first_col();
-    let mut bytes = 0;
+    let mut documents = 0;
     for row in cells.rows.values() {
-        let mut fields = 0;
+        let (mut fields, mut texts, mut content, mut json) = (0, 0, 0, 0);
         for (col, cell) in row {
             // The text of a cell that makes no field is not counted either.
             let text = match cell {
                 Data::Empty | Data::Error(_) => continue,
                 Data::String(s) if s.trim().is_empty() => continue,
                 Data::String(s) => s.trim().len(),
-                _ => 0,
+                other => text_len(other),
             };
             let name = &names[(col - first_col) as usize];
-            fields += KEY_BYTES + (name.len() + text + 1) as u64;
+            texts += map_growth(fields) + text_memory(name.len()) + text_memory(text);
+            fields += 1;
+            content += text + 1;
+            json += (name.len() + 2 * text) as u64 + CELL_JSON_BYTES;
         }
         if fields > 0 {
-            bytes += document_bytes + fields;
+            let row_field = map_growth(fields) + text_memory("_row".len());
+            documents += document_bytes + row_field + texts + text_memory(content) + json;
         }
-        budget.check_bytes(bytes)?;
     }
-    Ok(())
+    budget.check_documents(documents)
 }
 
 /// Add the documents of one sheet in row mode to `docs`, freeing each row as it goes.
@@ -480,17 +467,18 @@ fn extract_rows(
 ) -> Result<(), PluginError> {
     let first_row = cells.first_row() as usize;
     let first_col = cells.first_col();
+    let before = budget.held();
+    let read: u64 = cells.rows.values().map(row_memory).sum();
     let names = read_names(cfg, &mut cells, budget)?;
     let header_offset = usize::from(cfg.has_headers);
     let sheet_id = name_id_part(info.name);
-    let row_field = KEY_BYTES + "_row".len() as u64 + NODE_BYTES;
-    let document_bytes = info.document_bytes() + row_field;
-
-    check_documents(&cells, &names, document_bytes, budget)?;
-    // Memory the documents take past what the budget draws from the step's.
-    let mut uncounted = 0;
+    check_documents(&cells, &names, info.document_bytes(), budget)?;
+    let rows = cells.rows.len();
     // Growing by doubling would hold up to three times the documents.
-    docs.reserve(cells.rows.len());
+    docs.reserve(rows);
+    budget.hold(rows as u64 * DOCUMENT_BYTES)?;
+    // Memory of the documents of this sheet.
+    let mut built = 0;
     for (read, (row, row_cells)) in cells.rows.into_iter().enumerate() {
         ctx.check_cancelled()?;
         // Blank rows hold no cells but still count towards `max_rows`.
@@ -504,10 +492,8 @@ fn extract_rows(
         }
         let mut fields = serde_json::Map::new();
         let mut content = String::new();
-        let before = budget.bytes();
-        let mut cell_bytes = DOCUMENT_BYTES;
+        budget.release(row_memory(&row_cells) + DOCUMENT_BYTES);
         for (col, cell) in row_cells {
-            cell_bytes += NODE_BYTES + text_len(&cell);
             let Some(value) = cell_value(cell) else {
                 continue;
             };
@@ -520,8 +506,6 @@ fn extract_rows(
                     number.as_str()
                 }
             };
-            // The value was charged when its cell was read.
-            budget.add_bytes(KEY_BYTES + (name.len() + text.len() + 1) as u64)?;
             if !fields.is_empty() {
                 content.push(' ');
             }
@@ -532,20 +516,19 @@ fn extract_rows(
             continue;
         }
         budget.add_rows(1)?;
-        budget.add_bytes(document_bytes)?;
         content.shrink_to_fit();
         fields.insert("_row".into(), serde_json::Value::from(row_number));
         let mut doc = Document::with_id(format!("{}_{sheet_id}_r{row_number}", info.base), content);
         doc.fields = fields;
         doc.meta = info.meta.clone();
-        let counted = POOL_FACTOR * (budget.bytes() - before + cell_bytes);
-        uncounted += memory(&doc).saturating_sub(counted);
-        if uncounted >= LEASE_STEP {
-            ctx.memory().grow_blocking(uncounted)?;
-            uncounted = 0;
-        }
+        let held = budget.held();
+        budget.hold_document(&doc)?;
+        built += budget.held() - held;
         docs.push(doc);
     }
+    // The names, and the rows past `max_rows`.
+    let left = budget.held() + read - before - built;
+    budget.release(left);
     Ok(())
 }
 
@@ -561,6 +544,8 @@ fn extract_sheet(
     let first_col = cells.first_col();
     let mut content = String::new();
     let mut lines = 0usize;
+    let before = budget.held();
+    let read: u64 = cells.rows.values().map(row_memory).sum();
     for (read, (row, row_cells)) in cells.rows.into_iter().enumerate() {
         ctx.check_cancelled()?;
         // Blank rows hold no cells but still count towards `max_rows`.
@@ -580,7 +565,7 @@ fn extract_sheet(
             }
             let tabs = col - line_col.unwrap_or(first_col);
             // One stray cell in the last column takes 16 KB of tabs.
-            budget.add_bytes(u64::from(tabs) + text.len() as u64 + 1)?;
+            budget.hold(u64::from(tabs) + text.len() as u64 + 1)?;
             if line_col.is_none() {
                 if lines > 0 {
                     content.push('\n');
@@ -592,6 +577,8 @@ fn extract_sheet(
             line_col = Some(col);
         }
     }
+    // The cells are freed, and the content is counted with the document.
+    budget.release(budget.held() + read - before);
     if lines == 0 {
         return Ok(None);
     }
@@ -602,6 +589,7 @@ fn extract_sheet(
     doc.fields
         .insert("_rows".into(), serde_json::Value::from(lines));
     doc.meta = info.meta.clone();
+    budget.hold_document(&doc)?;
     Ok(Some(doc))
 }
 
@@ -621,6 +609,8 @@ fn extract(
     // `.xls` is not a zip and passes through: `open` bounds it.
     zip_budget::check(&blob.data, "spreadsheet", &LIMITS)?;
     let (mut workbook, held) = open(ctx, &blob.data, cfg, &mut budget)?;
+    // Both are already in the step's lease.
+    budget.hold_leased(blob.data.len() as u64 + held.bytes())?;
     let names: Vec<String> = match &workbook {
         Workbook::Calamine(workbook) => workbook.sheet_names(),
         Workbook::Ods(sheets) => sheets.iter().map(|(name, _)| name.clone()).collect(),
