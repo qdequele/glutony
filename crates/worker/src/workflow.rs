@@ -21,16 +21,16 @@ use meili_ingest_plugin_sdk::{
 };
 use meili_ingest_router::plugin_task_queue;
 use meili_ingest_usage::lab::reason::INVALID_CONFIG;
-use meili_ingest_usage::{JobUsageInput, clean_error};
+use meili_ingest_usage::{JobUsageInput, MAX_REPORT_BYTES, bound_steps, clean_error};
 use temporalio_common::RetryPolicy;
 use temporalio_common::error::IncomingError;
 use temporalio_common::protos::temporal::api::failure::v1::Failure;
 use temporalio_macros::{workflow, workflow_methods};
 use temporalio_sdk::workflows::join_all;
 use temporalio_sdk::{
-    ActivityCloseTimeouts, ActivityExecutionError, ActivityOptions, ApplicationFailure,
-    SyncWorkflowContext, WorkflowCancellationToken, WorkflowContext, WorkflowContextView,
-    WorkflowResult, WorkflowTermination,
+    ActivityCancellationType, ActivityCloseTimeouts, ActivityExecutionError, ActivityOptions,
+    ApplicationFailure, SyncWorkflowContext, WorkflowCancellationToken, WorkflowContext,
+    WorkflowContextView, WorkflowResult, WorkflowTermination,
 };
 
 use crate::activity::{FanOutActivityInput, JobStartedInput, StepActivities, StepFailureDetails};
@@ -51,6 +51,11 @@ const USAGE_RETRY_WINDOW: Duration = Duration::from_secs(7 * 24 * 3_600);
 /// Heartbeat timeout for every step activity. The activity keeps itself alive every
 /// 20 s independently of the plugin.
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// Patch marker: a cancelled job waits for its running steps to answer the cancellation,
+/// because only their answer says how many documents they had written. A history
+/// recorded without it stopped at once, and must replay that way.
+const WAIT_FOR_CANCELLED_STEPS: &str = "wait-for-cancelled-steps";
 
 /// One ingest job.
 #[workflow]
@@ -94,6 +99,7 @@ impl PipelineWorkflow {
                 return Err(ApplicationFailure::non_retryable(anyhow::anyhow!(msg)).into());
             }
         };
+        let wait_for_cancelled = ctx.patched(WAIT_FOR_CANCELLED_STEPS);
         ctx.state_mut(|s| {
             s.progress.status = JobStatus::Running;
             s.progress.total_steps = order.len();
@@ -139,13 +145,13 @@ impl PipelineWorkflow {
                 break;
             }
             ctx.state_mut(|s| {
-                s.progress.current_step = ready.first().map(|st| st.id.clone());
+                s.progress.current_step = ready.first().map(|st| clean_error(&st.id));
             });
 
             // Run all ready (mutually independent) steps in parallel.
             let mut step_futs = Vec::with_capacity(ready.len());
             for step in &ready {
-                step_futs.push(Self::run_step(ctx, &input, step, &done));
+                step_futs.push(Self::run_step(ctx, &input, step, &done, wait_for_cancelled));
             }
             let results = join_all(step_futs).await;
 
@@ -163,8 +169,15 @@ impl PipelineWorkflow {
                 s.progress.steps.extend(rows);
             });
             done.extend(round.outputs);
+            // A step asked to stop may fail instead (its request was cut short): the job
+            // was cancelled all the same.
+            let cancelled = wait_for_cancelled && ctx.cancellation_token().is_cancelled();
             match round.end {
                 None => {}
+                Some(_) if cancelled => {
+                    return Self::finish_cancelled(ctx, &input, started_at, index_report.as_ref())
+                        .await;
+                }
                 Some(RoundEnd::Cancelled) => {
                     return Self::finish_cancelled(ctx, &input, started_at, index_report.as_ref())
                         .await;
@@ -209,7 +222,8 @@ impl PipelineWorkflow {
             },
         )
         .await;
-        let steps = ctx.state(|s| s.progress.steps.clone());
+        // The output is a payload too.
+        let steps = bound_steps(ctx.state(|s| s.progress.steps.clone()), MAX_REPORT_BYTES);
         Ok(PipelineWorkflowOutput {
             job_id: input.job_id,
             status: JobStatus::Succeeded,
@@ -228,7 +242,9 @@ impl PipelineWorkflow {
     /// Full progress snapshot.
     #[query]
     pub fn progress(&self, _ctx: &WorkflowContextView) -> WorkflowProgress {
-        self.progress.clone()
+        let mut progress = self.progress.clone();
+        progress.steps = bound_steps(progress.steps, MAX_REPORT_BYTES);
+        progress
     }
 
     /// Currently executing step id (empty when none).
@@ -411,7 +427,8 @@ impl PipelineWorkflow {
             error,
             reason,
             group: input.group.clone(),
-        };
+        }
+        .bounded();
         let opts =
             ActivityOptions::with_close_timeouts(ActivityCloseTimeouts::ScheduleAndStartToClose {
                 schedule_to_close: USAGE_RETRY_WINDOW,
@@ -440,7 +457,10 @@ impl PipelineWorkflow {
         }
     }
 
-    fn activity_options(step: &StepDefinition) -> ActivityOptions {
+    /// `wait_for_cancelled`: whether a cancelled activity is waited for
+    /// ([`WAIT_FOR_CANCELLED_STEPS`]). The activity gives its plugin a few seconds to stop,
+    /// and one whose worker is gone ends with its heartbeat timeout.
+    fn activity_options(step: &StepDefinition, wait_for_cancelled: bool) -> ActivityOptions {
         let retry = retry_params(&step.effective_retry());
         let policy = RetryPolicy::builder()
             .maximum_attempts(retry.maximum_attempts)
@@ -453,6 +473,11 @@ impl PipelineWorkflow {
         .task_queue(plugin_task_queue(&step.plugin).to_string())
         .heartbeat_timeout(HEARTBEAT_TIMEOUT)
         .retry_policy(policy)
+        .cancellation_type(if wait_for_cancelled {
+            ActivityCancellationType::WaitCancellationCompleted
+        } else {
+            ActivityCancellationType::TryCancel
+        })
         .build()
     }
 
@@ -499,8 +524,9 @@ impl PipelineWorkflow {
         input: &PipelineWorkflowInput,
         step: &StepDefinition,
         done: &HashMap<String, PluginOutput>,
+        wait_for_cancelled: bool,
     ) -> Result<StepOutcome, StepFailure> {
-        let opts = Self::activity_options(step);
+        let opts = Self::activity_options(step, wait_for_cancelled);
         let config = Self::step_config(step, input);
         let merge_total = merge_total(&input.pipeline, &step.id);
         let mk = |branch: Option<usize>, total: Option<usize>, branch_input: PluginInput| {

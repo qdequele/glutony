@@ -794,7 +794,11 @@ fn bridge_context(
     let sdk_ctx = ctx.clone();
     let handle = tokio::spawn(async move {
         let payload = |message: String| {
-            heartbeat_payload(&details, message, before.max(details.documents_written()))
+            heartbeat_payload(
+                &details,
+                message,
+                details.documents_written().unwrap_or(before),
+            )
         };
         let mut tick = tokio::time::interval(KEEPALIVE_HEARTBEAT);
         tick.tick().await; // first tick fires immediately; skip it
@@ -844,15 +848,17 @@ impl StepActivities {
         )
         .await;
         forwarder.abort();
-        // A total over every attempt, so the largest one seen: never their sum.
-        let written = plugin_ctx.documents_written().max(previously_written(&ctx));
+        // A total over every attempt, never their sum. This attempt's own wins even when
+        // it is lower: it may have learnt that what was accepted then failed.
+        let counted = plugin_ctx.documents_written();
+        let written = counted.unwrap_or_else(|| previously_written(&ctx));
         // A plugin that checkpoints right before failing (an enricher whose last
         // document spent its retry budget) may return before the forwarder sent that
         // heartbeat. The failure carries the last heartbeat details to the retry, so
         // send the final checkpoint now.
         if let Err(e) = &result
             && e.is_retryable()
-            && (plugin_ctx.progress().is_some() || written > 0)
+            && (plugin_ctx.progress().is_some() || counted.is_some() || written > 0)
             && let Err(hb) = ctx
                 .record_heartbeat(heartbeat_payload(
                     &plugin_ctx,
@@ -2571,9 +2577,9 @@ mod tests {
         );
     }
 
-    /// Counts `written` documents as accepted, then stops with `error`.
+    /// Counts `written` documents as accepted, if any, then stops with `error`.
     struct StopsAfterWriting {
-        written: u64,
+        written: Option<u64>,
         error: fn() -> PluginError,
     }
     #[async_trait]
@@ -2587,8 +2593,8 @@ mod tests {
             _input: PluginInput,
             _config: serde_json::Value,
         ) -> Result<PluginOutput, PluginError> {
-            if self.written > 0 {
-                ctx.set_documents_written(self.written);
+            if let Some(written) = self.written {
+                ctx.set_documents_written(written);
             }
             Err((self.error)())
         }
@@ -2633,7 +2639,7 @@ mod tests {
         // Attempt 1 writes 40, then fails.
         let first = run_stopping(
             StopsAfterWriting {
-                written: 40,
+                written: Some(40),
                 error: retryable,
             },
             None,
@@ -2646,7 +2652,7 @@ mod tests {
         // Attempt 2 fails before it counted anything.
         let second = run_stopping(
             StopsAfterWriting {
-                written: 0,
+                written: None,
                 error: retryable,
             },
             Some(first),
@@ -2658,18 +2664,32 @@ mod tests {
         // Attempt 3 counts from the start again and gets further: 60, not 100.
         let third = run_stopping(
             StopsAfterWriting {
-                written: 60,
+                written: Some(60),
                 error: retryable,
             },
             Some(second),
         )
         .await;
-        assert_eq!(third.expect("a heartbeat")["documents_written"], 60);
+        let third = third.expect("a heartbeat");
+        assert_eq!(third["documents_written"], 60);
+
+        // Attempt 4 learns that all of them failed: its own lower count wins, and the
+        // heartbeat says so to attempt 5.
+        let fourth = run_stopping(
+            StopsAfterWriting {
+                written: Some(0),
+                error: retryable,
+            },
+            Some(third),
+        )
+        .await;
+        let fourth = fourth.expect("a heartbeat");
+        assert_eq!(fourth["documents_written"].as_u64().unwrap_or(0), 0);
 
         // Nothing written: nothing said.
         let none = run_stopping(
             StopsAfterWriting {
-                written: 0,
+                written: None,
                 error: retryable,
             },
             None,
