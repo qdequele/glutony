@@ -66,8 +66,8 @@ impl PluginRegistry {
     /// [`LAB_AI_PLUGINS`] without its env key is registered disabled rather than
     /// unavailable: a step with a Lab target runs, any other fails with
     /// `InvalidConfig` naming the missing key. `whisper_transcriber` takes no target
-    /// and is unchanged. `decode_limits` bound what one `parquet_parser`,
-    /// `avro_parser` or `msgpack_parser` step may decode (`PARSER_MAX_*`).
+    /// and is unchanged. `decode_limits` bound what one parsing step
+    /// may decode (`PARSER_MAX_*`).
     pub fn builtin_with(lab_ai_gateway: bool, decode_limits: DecodeLimits) -> Self {
         Self::builtin_from(lab_ai_gateway, AiPlugins::from_env(), decode_limits)
     }
@@ -76,22 +76,26 @@ impl PluginRegistry {
     /// touching the process environment).
     fn builtin_from(lab_ai_gateway: bool, ai: AiPlugins, decode_limits: DecodeLimits) -> Self {
         let mut reg = Self::new();
-        reg.register(Arc::new(meili_ingest_plugin_pdf::PdfExtractorPlugin::new()));
         reg.register(Arc::new(
-            meili_ingest_plugin_docx::DocxExtractorPlugin::new(),
+            meili_ingest_plugin_pdf::PdfExtractorPlugin::with_limits(decode_limits),
         ));
         reg.register(Arc::new(
-            meili_ingest_plugin_xlsx::XlsxExtractorPlugin::new(),
+            meili_ingest_plugin_docx::DocxExtractorPlugin::with_limits(decode_limits),
         ));
         reg.register(Arc::new(
-            meili_ingest_plugin_html::HtmlExtractorPlugin::new(),
+            meili_ingest_plugin_xlsx::XlsxExtractorPlugin::with_limits(decode_limits),
         ));
         reg.register(Arc::new(
-            meili_ingest_plugin_markdown::MarkdownExtractorPlugin::new(),
+            meili_ingest_plugin_html::HtmlExtractorPlugin::with_limits(decode_limits),
         ));
-        reg.register(Arc::new(meili_ingest_plugin_csv::CsvParserPlugin::new()));
         reg.register(Arc::new(
-            meili_ingest_plugin_json::JsonFlattenerPlugin::new(),
+            meili_ingest_plugin_markdown::MarkdownExtractorPlugin::with_limits(decode_limits),
+        ));
+        reg.register(Arc::new(
+            meili_ingest_plugin_csv::CsvParserPlugin::with_limits(decode_limits),
+        ));
+        reg.register(Arc::new(
+            meili_ingest_plugin_json::JsonFlattenerPlugin::with_limits(decode_limits),
         ));
         reg.register(Arc::new(
             meili_ingest_plugin_msgpack::MsgpackParserPlugin::with_limits(decode_limits),
@@ -102,18 +106,20 @@ impl PluginRegistry {
         reg.register(Arc::new(
             meili_ingest_plugin_parquet::ParquetParserPlugin::with_limits(decode_limits),
         ));
-        reg.register(Arc::new(meili_ingest_plugin_chunker::ChunkerPlugin::new()));
         reg.register(Arc::new(
-            meili_ingest_plugin_script::DocumentScriptPlugin::new(),
+            meili_ingest_plugin_chunker::ChunkerPlugin::with_limits(decode_limits),
+        ));
+        reg.register(Arc::new(
+            meili_ingest_plugin_script::DocumentScriptPlugin::new().with_limits(decode_limits),
         ));
         reg.register(Arc::new(
             meili_ingest_plugin_meili_indexer::MeiliIndexerPlugin::new(),
         ));
         reg.register(Arc::new(
-            meili_ingest_plugin_pptx::PptxExtractorPlugin::new(),
+            meili_ingest_plugin_pptx::PptxExtractorPlugin::with_limits(decode_limits),
         ));
         reg.register(Arc::new(
-            meili_ingest_plugin_video_audio::VideoAudioExtractorPlugin::new(),
+            meili_ingest_plugin_video_audio::VideoAudioExtractorPlugin::with_limits(decode_limits),
         ));
         reg.register_ai(
             meili_ingest_plugin_llm_enricher::NAME,

@@ -1194,6 +1194,27 @@ pub enum PipelineError {
         /// The maximum.
         max: usize,
     },
+    /// More than [`MAX_PIPELINE_STEPS`] steps.
+    #[error("pipeline has {count} steps, the maximum is {max}")]
+    TooManySteps {
+        /// How many steps it has.
+        count: usize,
+        /// The maximum.
+        max: usize,
+    },
+    /// A step's `id` or `plugin` is longer than [`MAX_STEP_NAME_LEN`]. The step is named
+    /// by its position: the text itself is what is too long.
+    #[error("steps[{index}].{field} is {len} characters long, the maximum is {max}")]
+    StepNameTooLong {
+        /// Position of the step.
+        index: usize,
+        /// `id` or `plugin`.
+        field: String,
+        /// Length of the text, in characters.
+        len: usize,
+        /// The maximum.
+        max: usize,
+    },
 }
 
 impl PipelineDefinition {
@@ -1239,7 +1260,8 @@ impl PipelineDefinition {
 
     /// [`validate`](Self::validate) plus the checks that only apply when a pipeline is
     /// created or updated: a `trigger.filename_pattern` longer than
-    /// [`MAX_FILENAME_PATTERN_LEN`] is rejected.
+    /// [`MAX_FILENAME_PATTERN_LEN`], more than [`MAX_PIPELINE_STEPS`] steps, and a step
+    /// `id` or `plugin` longer than [`MAX_STEP_NAME_LEN`] are rejected.
     ///
     /// The save paths call this one. The worker calls `validate` at the start of every
     /// job and on replay, so a pipeline stored before such a check existed keeps
@@ -1257,6 +1279,25 @@ impl PipelineDefinition {
                     len,
                     max: MAX_FILENAME_PATTERN_LEN,
                 });
+            }
+        }
+        if self.steps.len() > MAX_PIPELINE_STEPS {
+            return Err(PipelineError::TooManySteps {
+                count: self.steps.len(),
+                max: MAX_PIPELINE_STEPS,
+            });
+        }
+        for (index, step) in self.steps.iter().enumerate() {
+            for (field, text) in [("id", &step.id), ("plugin", &step.plugin)] {
+                let len = text.chars().count();
+                if len > MAX_STEP_NAME_LEN {
+                    return Err(PipelineError::StepNameTooLong {
+                        index,
+                        field: field.into(),
+                        len,
+                        max: MAX_STEP_NAME_LEN,
+                    });
+                }
             }
         }
         Ok(order)
@@ -1464,6 +1505,13 @@ pub fn mime_matches(pattern: &str, mime: &str) -> bool {
 
 /// Longest `trigger.filename_pattern` a pipeline may be saved with, in characters.
 pub const MAX_FILENAME_PATTERN_LEN: usize = 256;
+
+/// Most steps a pipeline may be saved with. Every step is a row of the job's usage
+/// report and at least one Temporal activity.
+pub const MAX_PIPELINE_STEPS: usize = 500;
+
+/// Longest step `id` and `plugin` a pipeline may be saved with, in characters.
+pub const MAX_STEP_NAME_LEN: usize = 256;
 
 /// Longest filename (its last path segment, in bytes) [`glob_match`] compares against a
 /// pattern. A longer name matches no pattern. Filesystems stop at 255 bytes; the
@@ -1867,6 +1915,20 @@ pub struct StepActivityInput {
     /// Tenant id for logging / scoping.
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "project_id")]
     pub tenant_id: Option<String>,
+    /// The tries the activity counts itself; `None` when the limit is Temporal's, as in
+    /// the activities scheduled before this field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tries: Option<StepTries>,
+}
+
+/// How often a step is tried, and how long each try may take. A step that only waited for
+/// the worker's memory was not tried, which Temporal cannot tell from a failed attempt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepTries {
+    /// The step's retry policy.
+    pub retry: RetryConfig,
+    /// Longest one try may take, in seconds.
+    pub timeout_secs: u64,
 }
 
 /// Output of the `execute_step` activity.
@@ -2655,6 +2717,44 @@ steps:
     }
 
     #[test]
+    fn saving_bounds_the_steps_but_a_stored_pipeline_still_runs() {
+        let steps = |n: usize| {
+            let steps = (0..n)
+                .map(|i| StepDefinition::new(format!("s{i}"), "p"))
+                .collect();
+            pipeline(steps)
+        };
+        let named = |id: String, plugin: String| pipeline(vec![StepDefinition::new(id, plugin)]);
+        assert!(steps(MAX_PIPELINE_STEPS).validate_for_save().is_ok());
+        // Counted in characters, like the `maxLength` of the OpenAPI schema.
+        let longest = "é".repeat(MAX_STEP_NAME_LEN);
+        assert!(named(longest.clone(), longest).validate_for_save().is_ok());
+
+        let long = || "s".repeat(MAX_STEP_NAME_LEN + 1);
+        let too_long = |field: &str| PipelineError::StepNameTooLong {
+            index: 0,
+            field: field.into(),
+            len: MAX_STEP_NAME_LEN + 1,
+            max: MAX_STEP_NAME_LEN,
+        };
+        for (stored, error) in [
+            (
+                steps(MAX_PIPELINE_STEPS + 1),
+                PipelineError::TooManySteps {
+                    count: MAX_PIPELINE_STEPS + 1,
+                    max: MAX_PIPELINE_STEPS,
+                },
+            ),
+            (named(long(), "p".into()), too_long("id")),
+            (named("s".into(), long()), too_long("plugin")),
+        ] {
+            assert_eq!(stored.validate_for_save(), Err(error));
+            // What the worker runs on every job.
+            assert_eq!(stored.validate().unwrap().len(), stored.steps.len());
+        }
+    }
+
+    #[test]
     fn mime_wildcards() {
         assert!(mime_matches("video/*", "video/mp4"));
         assert!(mime_matches(
@@ -3032,6 +3132,7 @@ steps:
             branch_total: None,
             merge_total: None,
             tenant_id: Some("acme".into()),
+            tries: None,
         };
         let back: StepActivityInput =
             serde_json::from_value(with_old_key(serde_json::to_value(&step).unwrap())).unwrap();

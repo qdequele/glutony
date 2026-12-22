@@ -59,9 +59,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
-use meili_ingest_plugin_json::limits::NODE_BYTES;
+use meili_ingest_plugin_json::limits::{
+    NODE_BYTES, grown_array_memory, map_growth, map_memory, text_memory, value_memory,
+};
 use meili_ingest_plugin_json::{
-    DecodeBudget, DecodeLimits, FlattenConfig, decoded_size, documents_from_values, id_stem,
+    DecodeBudget, DecodeLimits, DocumentBuilder, FlattenConfig, id_stem,
 };
 use meili_ingest_plugin_sdk::prelude::*;
 use parquet::arrow::ProjectionMask;
@@ -330,17 +332,18 @@ const FORMATTED_TEXT_BYTES: u64 = 128;
 /// and a dot.
 const DECIMAL_TEXT_BYTES: u64 = 80;
 
-/// Memory an object key takes before its text, as [`decoded_size`] counts it.
-const KEY_BYTES: u64 = std::mem::size_of::<String>() as u64;
+/// Memory of the texts of `len` bytes; one is never longer than its column's buffer.
+fn text(len: u64) -> u64 {
+    text_memory(usize::try_from(len).unwrap_or(usize::MAX - 16))
+}
 
-/// An upper bound on [`decoded_size`] of the JSON values a record batch renders
-/// to, read from the Arrow arrays before anything is rendered. It walks every
-/// child array, so a list column holding many values is counted in full, and it
-/// maps dictionary keys onto their values, so a short dictionary repeating a long
-/// string is counted at its rendered size, not at its size in Arrow.
-fn decoded_upper_bound(batch: &RecordBatch) -> Result<u64, PluginError> {
-    let rows = StructArray::from(batch.clone());
-    Ok(element_sizes(&rows)?.into_iter().sum())
+/// For each row of a record batch, an upper bound on the memory of the JSON value it
+/// renders to, read from the Arrow arrays before anything is rendered. It walks every
+/// child array, so a list column holding many values is counted in full, and it maps
+/// dictionary keys onto their values, so a short dictionary repeating a long string is
+/// counted at its rendered size, not at its size in Arrow.
+fn row_memory(batch: &RecordBatch) -> Result<Vec<u64>, PluginError> {
+    element_sizes(&StructArray::from(batch.clone()))
 }
 
 /// The ranges an offsets buffer marks out, one per element.
@@ -348,13 +351,13 @@ fn spans<O: OffsetSizeTrait>(offsets: &[O]) -> impl Iterator<Item = std::ops::Ra
     offsets.windows(2).map(|w| w[0].as_usize()..w[1].as_usize())
 }
 
-/// One node plus the sizes of the children in `range`.
-fn node_over(sizes: &[u64], range: std::ops::Range<usize>) -> u64 {
-    NODE_BYTES + sizes.get(range).map_or(0, |s| s.iter().sum::<u64>())
+/// An array of the values in `range`, whose heap memory is `sizes`.
+fn array_over(sizes: &[u64], range: std::ops::Range<usize>) -> u64 {
+    grown_array_memory(range.len()) + sizes.get(range).map_or(0, |s| s.iter().sum::<u64>())
 }
 
-/// For each element of `array`, an upper bound on the [`decoded_size`] of the
-/// value arrow-json renders it to. Nulls count as one node.
+/// For each element of `array`, an upper bound on the heap memory of the value
+/// arrow-json renders it to ([`value_memory`]).
 fn element_sizes(array: &dyn Array) -> Result<Vec<u64>, PluginError> {
     let n = array.len();
     Ok(match array.data_type() {
@@ -370,52 +373,52 @@ fn element_sizes(array: &dyn Array) -> Result<Vec<u64>, PluginError> {
         | DataType::UInt64
         | DataType::Float16
         | DataType::Float32
-        | DataType::Float64 => vec![NODE_BYTES; n],
+        | DataType::Float64 => vec![0; n],
         DataType::Decimal32(..)
         | DataType::Decimal64(..)
         | DataType::Decimal128(..)
-        | DataType::Decimal256(..) => vec![NODE_BYTES + DECIMAL_TEXT_BYTES; n],
-        t if t.is_temporal() => vec![NODE_BYTES + FORMATTED_TEXT_BYTES; n],
+        | DataType::Decimal256(..) => vec![text(DECIMAL_TEXT_BYTES); n],
+        t if t.is_temporal() => vec![text(FORMATTED_TEXT_BYTES); n],
         // Text is held as is; bytes are rendered as hex, two characters each.
         DataType::Utf8 => spans(array.as_string::<i32>().offsets())
-            .map(|r| NODE_BYTES + r.len() as u64)
+            .map(|r| text(r.len() as u64))
             .collect(),
         DataType::LargeUtf8 => spans(array.as_string::<i64>().offsets())
-            .map(|r| NODE_BYTES + r.len() as u64)
+            .map(|r| text(r.len() as u64))
             .collect(),
         DataType::Utf8View => array
             .as_string_view()
             .views()
             .iter()
-            .map(|v| NODE_BYTES + u64::from(*v as u32))
+            .map(|v| text(u64::from(*v as u32)))
             .collect(),
         DataType::Binary => spans(array.as_binary::<i32>().offsets())
-            .map(|r| NODE_BYTES + 2 * r.len() as u64)
+            .map(|r| text(2 * r.len() as u64))
             .collect(),
         DataType::LargeBinary => spans(array.as_binary::<i64>().offsets())
-            .map(|r| NODE_BYTES + 2 * r.len() as u64)
+            .map(|r| text(2 * r.len() as u64))
             .collect(),
         DataType::BinaryView => array
             .as_binary_view()
             .views()
             .iter()
-            .map(|v| NODE_BYTES + 2 * u64::from(*v as u32))
+            .map(|v| text(2 * u64::from(*v as u32)))
             .collect(),
         DataType::FixedSizeBinary(width) => {
-            vec![NODE_BYTES + 2 * u64::try_from(*width).unwrap_or(0); n]
+            vec![text(2 * u64::try_from(*width).unwrap_or(0)); n]
         }
         DataType::List(_) => {
             let list = array.as_list::<i32>();
             let items = element_sizes(list.values())?;
             spans(list.offsets())
-                .map(|r| node_over(&items, r))
+                .map(|r| array_over(&items, r))
                 .collect()
         }
         DataType::LargeList(_) => {
             let list = array.as_list::<i64>();
             let items = element_sizes(list.values())?;
             spans(list.offsets())
-                .map(|r| node_over(&items, r))
+                .map(|r| array_over(&items, r))
                 .collect()
         }
         DataType::FixedSizeList(..) => {
@@ -425,17 +428,21 @@ fn element_sizes(array: &dyn Array) -> Result<Vec<u64>, PluginError> {
             (0..n)
                 .map(|i| {
                     let start = list.value_offset_at(i);
-                    node_over(&items, start..start + width)
+                    array_over(&items, start..start + width)
                 })
                 .collect()
         }
         DataType::Struct(_) => {
             let object = array.as_struct();
-            let mut sizes = vec![NODE_BYTES; n];
+            let (mut sizes, mut entries) = (vec![0; n], vec![0usize; n]);
             for (field, column) in object.fields().iter().zip(object.columns()) {
-                let key = KEY_BYTES + field.name().len() as u64;
-                for (size, value) in sizes.iter_mut().zip(element_sizes(column)?) {
-                    *size += key + value;
+                let key = text_memory(field.name().len());
+                for (i, value) in element_sizes(column)?.into_iter().enumerate() {
+                    // A null field is left out.
+                    if column.is_valid(i) {
+                        sizes[i] += map_growth(entries[i]) + key + value;
+                        entries[i] += 1;
+                    }
                 }
             }
             sizes
@@ -445,13 +452,9 @@ fn element_sizes(array: &dyn Array) -> Result<Vec<u64>, PluginError> {
             let map = array.as_map();
             let keys = element_sizes(map.keys())?;
             let values = element_sizes(map.values())?;
-            let entries: Vec<u64> = keys
-                .iter()
-                .zip(&values)
-                .map(|(k, v)| KEY_BYTES + k + v)
-                .collect();
+            let entries: Vec<u64> = keys.iter().zip(&values).map(|(k, v)| k + v).collect();
             spans(map.offsets())
-                .map(|r| node_over(&entries, r))
+                .map(|r| map_memory(r.len()) + entries[r].iter().sum::<u64>())
                 .collect()
         }
         DataType::Dictionary(..) => {
@@ -459,7 +462,7 @@ fn element_sizes(array: &dyn Array) -> Result<Vec<u64>, PluginError> {
             let values = element_sizes(dict.values().as_ref())?;
             dict.normalized_keys()
                 .into_iter()
-                .map(|k| values.get(k).copied().unwrap_or(NODE_BYTES))
+                .map(|k| values.get(k).copied().unwrap_or(0))
                 .collect()
         }
         other => {
@@ -469,6 +472,10 @@ fn element_sizes(array: &dyn Array) -> Result<Vec<u64>, PluginError> {
         }
     })
 }
+
+/// Most memory of the rows rendered together, when they are more than one: enough to
+/// render a batch of ordinary rows at once.
+const RENDER_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Render a record batch as a JSON array of row objects.
 fn render(batch: &RecordBatch) -> Result<Vec<u8>, PluginError> {
@@ -491,17 +498,20 @@ fn render(batch: &RecordBatch) -> Result<Vec<u8>, PluginError> {
 /// exception, see [`WideDecimalsAsStrings`].
 ///
 /// The rows produced (after `max_rows`) and their decoded size are counted against
-/// `limits`; going over either fails with [`PluginError::InvalidInput`]. Before any
+/// `budget`; going over either fails with [`PluginError::InvalidInput`]. Before any
 /// page is decoded, the row groups' row counts and the page headers' value counts
 /// of repeated leaves ([`declared_levels`], one node each) are checked against them. Then each record
-/// batch is measured from its Arrow arrays ([`decoded_upper_bound`]) before it is
-/// rendered to JSON, and the parsed values are counted at their real size.
+/// batch is measured from its Arrow arrays ([`row_memory`]) and rendered to JSON a few
+/// rows at a time, and each row is handed to `emit` with its memory ([`value_memory`])
+/// held by the budget.
 fn decode_payload(
     data: Vec<u8>,
     cfg: &Config,
-    limits: DecodeLimits,
+    batch_size: usize,
+    budget: &mut DecodeBudget,
     cancelled: &Arc<AtomicBool>,
-) -> Result<Vec<Value>, PluginError> {
+    emit: &mut dyn FnMut(Value, &mut DecodeBudget) -> Result<(), PluginError>,
+) -> Result<(), PluginError> {
     if data.len() < MAGIC.len() * 2 || !data.starts_with(MAGIC) || !data.ends_with(MAGIC) {
         return Err(PluginError::InvalidInput(format!(
             "{NAME}: not a Parquet file (missing PAR1 marker)"
@@ -509,9 +519,7 @@ fn decode_payload(
     }
 
     let data = Bytes::from(data);
-    let mut builder =
-        reader_builder(data.clone())?.with_batch_size(effective_batch_size(cfg, limits));
-    let mut budget = DecodeBudget::new(limits, NAME);
+    let mut builder = reader_builder(data.clone())?.with_batch_size(batch_size);
 
     let mask = match &cfg.columns {
         None => None,
@@ -556,7 +564,7 @@ fn decode_payload(
             .map_or(declared, |max| declared.min(max as u64)),
     )?;
     let levels = declared_levels(&data, builder.metadata(), mask.as_ref(), cfg.max_rows)?;
-    budget.check_bytes(levels.saturating_mul(NODE_BYTES))?;
+    budget.check_memory(levels.saturating_mul(NODE_BYTES))?;
     drop(data);
 
     if let Some(max) = cfg.max_rows {
@@ -567,7 +575,6 @@ fn decode_payload(
     }
     let reader = builder.build().map_err(unreadable)?;
 
-    let mut rows = Vec::new();
     for batch in reader {
         // A wide file can hold many row groups; a cancel should not have to wait
         // for the whole decode to finish.
@@ -577,17 +584,39 @@ fn decode_payload(
         let batch =
             batch.map_err(|e| PluginError::InvalidInput(format!("{NAME}: bad row group: {e}")))?;
         budget.add_rows(batch.num_rows() as u64)?;
-        // Refuse a batch that cannot fit before rendering it: its JSON text and the
-        // values parsed from it can be far larger than its Arrow arrays.
-        budget.check_bytes(decoded_upper_bound(&batch)?)?;
-        let buf = render(&batch)?;
+        let arrays = batch.get_array_memory_size() as u64;
+        budget.hold(arrays)?;
+        // Refuse rows that cannot fit before rendering them: their JSON text and the
+        // values parsed from it can be far larger than their Arrow arrays.
+        let sizes = row_memory(&batch)?;
+        let mut start = 0;
+        while start < sizes.len() {
+            let mut memory = sizes[start];
+            let mut end = start + 1;
+            while end < sizes.len() && memory + sizes[end] <= RENDER_BYTES {
+                memory += sizes[end];
+                end += 1;
+            }
+            memory += (end - start) as u64 * NODE_BYTES;
+            budget.hold(memory)?;
+            let buf = render(&batch.slice(start, end - start))?;
+            let json = buf.capacity() as u64;
+            budget.hold(json)?;
+            let rows: Vec<Value> = serde_json::from_slice(&buf)?;
+            drop(buf);
+            budget.release(json + memory);
+            let nodes = rows.len() as u64 * NODE_BYTES;
+            budget.hold(nodes + rows.iter().map(value_memory).sum::<u64>())?;
+            for row in rows {
+                emit(row, budget)?;
+            }
+            budget.release(nodes);
+            start = end;
+        }
         drop(batch);
-        let decoded: Vec<Value> = serde_json::from_slice(&buf)?;
-        drop(buf);
-        budget.add_bytes(decoded.iter().map(decoded_size).sum())?;
-        rows.extend(decoded);
+        budget.release(arrays);
     }
-    Ok(rows)
+    Ok(())
 }
 
 #[async_trait]
@@ -679,14 +708,17 @@ impl Plugin for ParquetParserPlugin {
         let ctx = ctx.clone();
         // Decoding and flattening are CPU-bound: keep them off the async runtime.
         let docs = run_blocking(move || {
-            let rows = decode_payload(data, &cfg, limits, &ctx.cancellation_flag())?;
-            ctx.heartbeat(format!("{NAME}: {} rows decoded", rows.len()));
-            let items = rows
-                .into_iter()
-                .enumerate()
-                .map(|(i, v)| (v, format!("{stem}_r{}", i + 1)))
-                .collect();
-            documents_from_values(&ctx, items, &flatten, &meta, NAME)
+            let mut budget = DecodeBudget::new(limits, NAME).with_memory(ctx.memory().clone());
+            let cancelled = ctx.cancellation_flag();
+            let batch_size = effective_batch_size(&cfg, limits);
+            // Already in the step's lease.
+            budget.hold_leased(data.len() as u64)?;
+            let mut docs = DocumentBuilder::new(&ctx, &flatten, &meta, NAME);
+            let mut emit = |value, budget: &mut DecodeBudget| {
+                docs.push(value, format!("{stem}_r{}", docs.len() + 1), budget)
+            };
+            decode_payload(data, &cfg, batch_size, &mut budget, &cancelled, &mut emit)?;
+            Ok::<_, PluginError>(docs.finish())
         })
         .await??;
         Ok(PluginOutput::Documents(docs))
@@ -1010,6 +1042,42 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn flattening_counts_against_the_same_limits_and_memory() {
+        // Each of the 100 fields gets a key that starts with its parent's name.
+        let fields: Vec<(Arc<Field>, ArrayRef)> = (0..100)
+            .map(|i| {
+                (
+                    Arc::new(Field::new(format!("f{i}"), DataType::Int64, false)),
+                    Arc::new(Int64Array::from(vec![1])) as ArrayRef,
+                )
+            })
+            .collect();
+        let parent = Arc::new(StructArray::from(fields)) as ArrayRef;
+        let batch = RecordBatch::try_from_iter([("p".repeat(20_000), parent)]).unwrap();
+        let mut data = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut data, batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let exec = async |limit, ctx: &ActivityContext| {
+            let input = PluginInput::Bytes(Blob::new(data.clone(), "x", None));
+            ParquetParserPlugin::with_limits(DecodeLimits {
+                max_decoded_bytes: limit,
+                ..DecodeLimits::default()
+            })
+            .execute(ctx, input, json!({}))
+            .await
+        };
+        let err = exec(1024 * 1024, &ActivityContext::noop())
+            .await
+            .expect_err("2 MB of keys");
+        assert_too_large(&err);
+        let pool = meili_ingest_plugin_sdk::MemoryPool::new(1 << 30);
+        let ctx = ActivityContext::noop().with_memory(pool.lease(Arc::default()));
+        exec(8 * 1024 * 1024, &ctx).await.unwrap();
+        assert!(pool.used() >= 2_000_000, "{} bytes", pool.used());
+    }
+
     /// Counts the bytes each thread holds, so a test can see how much one decode
     /// allocated on its way to an error.
     mod meter {
@@ -1083,7 +1151,22 @@ mod tests {
     fn refused_with_peak(data: Vec<u8>, cfg: Value, limits: DecodeLimits) -> (PluginError, usize) {
         let cfg = Config::parse(cfg).unwrap();
         let cancelled = Arc::new(AtomicBool::new(false));
-        let (out, peak) = meter::peak_during(|| decode_payload(data, &cfg, limits, &cancelled));
+        let (out, peak) = meter::peak_during(|| {
+            let mut budget = DecodeBudget::new(limits, NAME);
+            let batch_size = effective_batch_size(&cfg, limits);
+            let mut keep = Vec::new();
+            decode_payload(
+                data,
+                &cfg,
+                batch_size,
+                &mut budget,
+                &cancelled,
+                &mut |v, _| {
+                    keep.push(v);
+                    Ok(())
+                },
+            )
+        });
         (out.expect_err("over the limit"), peak)
     }
 
@@ -1125,14 +1208,15 @@ mod tests {
     }
 
     #[test]
-    fn a_list_row_over_the_default_byte_limit_is_refused_before_it_is_decoded() {
-        // One more value than 512 MiB of decoded values holds.
-        let n = (meili_ingest_plugin_json::limits::DEFAULT_MAX_DECODED_BYTES
-            / meili_ingest_plugin_json::limits::NODE_BYTES) as usize
-            + 1;
+    fn a_list_row_one_value_over_the_limit_is_refused_before_it_is_decoded() {
+        let limits = DecodeLimits {
+            max_decoded_bytes: 32 * 1024 * 1024,
+            ..DecodeLimits::default()
+        };
+        let n = (limits.max_memory() / NODE_BYTES) as usize + 1;
         let data = one_list_row(n);
         assert!(data.len() < 1024 * 1024, "{} bytes", data.len());
-        let (err, peak) = refused_with_peak(data, Value::Null, DecodeLimits::default());
+        let (err, peak) = refused_with_peak(data, Value::Null, limits);
         assert_too_large(&err);
         assert!(
             peak < 16 * 1024 * 1024,
@@ -1242,7 +1326,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn every_arrow_type_parquet_yields_is_measured_above_its_decoded_size() {
+    async fn every_arrow_type_parquet_yields_is_measured_above_its_memory() {
         use arrow_array::builder::{Int32Builder, ListBuilder, MapBuilder, StringBuilder};
         use arrow_array::{
             BinaryArray, Date32Array, DictionaryArray, FixedSizeBinaryArray, LargeStringArray,
@@ -1327,12 +1411,12 @@ mod tests {
             );
         }
         for batch in &reread {
-            let bound = decoded_upper_bound(batch).unwrap();
+            let bound: u64 = row_memory(batch).unwrap().into_iter().sum();
             let decoded: Vec<Value> = serde_json::from_slice(&render(batch).unwrap()).unwrap();
-            let size: u64 = decoded.iter().map(decoded_size).sum();
+            let size: u64 = decoded.iter().map(value_memory).sum();
             assert!(bound >= size, "bound {bound} under the decoded {size}");
             assert!(
-                bound < 8 * size,
+                bound < 2 * size,
                 "bound {bound} far over the decoded {size}"
             );
         }

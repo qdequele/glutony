@@ -3175,7 +3175,6 @@ dependencies = [
  "bitflags",
  "brotli-decompressor 5.0.3",
  "cbc 0.2.1",
- "chrono",
  "ecb 0.2.1",
  "encoding_rs",
  "flate2",
@@ -3187,7 +3186,6 @@ dependencies = [
  "nom",
  "rand",
  "rangemap",
- "rayon",
  "sha2 0.11.3",
  "stringprep",
  "thiserror 2.0.21",
@@ -3371,6 +3369,8 @@ dependencies = [
  "axum",
  "bytes",
  "chrono",
+ "encoding_rs",
+ "futures",
  "http-body-util",
  "jsonschema",
  "meili-ingest-blob",
@@ -3454,6 +3454,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -3490,6 +3491,7 @@ dependencies = [
  "async-trait",
  "ego-tree",
  "encoding_rs",
+ "html5ever",
  "meili-ingest-plugin-sdk",
  "scraper",
  "serde",
@@ -3624,6 +3626,7 @@ name = "meili-ingest-plugin-pdf"
 version = "0.3.1"
 dependencies = [
  "async-trait",
+ "flate2",
  "lopdf 0.47.0",
  "meili-ingest-plugin-sdk",
  "pdf-extract",
@@ -3723,8 +3726,10 @@ version = "0.3.1"
 dependencies = [
  "async-trait",
  "calamine",
+ "cfb 0.16.0",
  "chrono",
  "meili-ingest-plugin-sdk",
+ "quick-xml 0.42.0",
  "rust_xlsxwriter",
  "serde",
  "serde_json",
@@ -3757,6 +3762,7 @@ dependencies = [
  "chrono-tz",
  "flate2",
  "futures",
+ "meili-ingest-plugin-sdk",
  "rand",
  "reqwest 0.13.5",
  "serde",

@@ -78,6 +78,7 @@
 use std::collections::BTreeMap;
 use std::io::{Cursor, Read};
 
+use meili_ingest_plugin_sdk::limits::{DecodeBudget, DecodeLimits, grown_vec_memory, text_memory};
 use meili_ingest_plugin_sdk::prelude::*;
 use quick_xml::events::{BytesRef, BytesStart, Event};
 use quick_xml::{Reader, XmlVersion};
@@ -110,12 +111,19 @@ const TITLE_PLACEHOLDERS: [&str; 2] = ["title", "ctrtitle"];
 
 /// The PPTX extractor plugin. Stateless; construct with [`PptxExtractorPlugin::new`].
 #[derive(Debug, Clone, Default)]
-pub struct PptxExtractorPlugin;
+pub struct PptxExtractorPlugin {
+    limits: DecodeLimits,
+}
 
 impl PptxExtractorPlugin {
     /// Create the plugin.
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    /// Create the plugin with the worker's [`DecodeLimits`].
+    pub fn with_limits(limits: DecodeLimits) -> Self {
+        Self { limits }
     }
 }
 
@@ -203,16 +211,25 @@ pub const MAX_PART_BYTES: u64 = 64 * 1024 * 1024;
 /// Largest total decompressed size accepted across all parts of one deck.
 pub const MAX_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
 
+/// What one deck may still use.
+struct Budget {
+    /// Whole-deck decompression allowance, shared by slide and notes parts.
+    unread: u64,
+    /// The worker's limits, and its shared memory.
+    decoded: DecodeBudget,
+}
+
 /// Read one zip entry as text (lossy UTF-8; OOXML parts are always UTF-8).
 ///
 /// Decompression is bounded twice: the entry's declared size is checked first (cheap,
 /// and rejects an honest bomb before any work), then the read itself is capped, which
-/// also catches a header that lies about the size. `budget` is the remaining
-/// whole-deck allowance and is decremented by what was actually read.
+/// also catches a header that lies about the size. `budget.unread` is the remaining
+/// whole-deck allowance and is decremented by what was actually read; the declared size
+/// is counted as decoded memory before anything is read.
 fn read_part<R: Read + std::io::Seek>(
     archive: &mut ZipArchive<R>,
     name: &str,
-    budget: &mut u64,
+    budget: &mut Budget,
 ) -> Result<String, PluginError> {
     let mut entry = archive
         .by_name(name)
@@ -226,7 +243,8 @@ fn read_part<R: Read + std::io::Seek>(
         )));
     }
 
-    let cap = MAX_PART_BYTES.min(*budget);
+    let cap = MAX_PART_BYTES.min(budget.unread).min(declared);
+    budget.decoded.add_bytes(cap)?;
     let mut buf = Vec::new();
     // `take(cap + 1)` lets us notice the overflow instead of silently truncating.
     entry
@@ -236,12 +254,13 @@ fn read_part<R: Read + std::io::Seek>(
         .map_err(|e| PluginError::NonRetryable(format!("cannot read `{name}` from pptx: {e}")))?;
     if buf.len() as u64 > cap {
         return Err(PluginError::NonRetryable(format!(
-            "pptx part `{name}` decompresses past the {cap} byte limit for this deck; \
+            "pptx part `{name}` decompresses past the {cap} bytes it declares or this deck may still use; \
              refusing to continue (possible zip bomb)"
         )));
     }
-    *budget -= buf.len() as u64;
-    Ok(String::from_utf8_lossy(&buf).into_owned())
+    budget.unread -= buf.len() as u64;
+    Ok(String::from_utf8(buf)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
 }
 
 /// `ppt/slides/slide3.xml` → `ppt/slides/_rels/slide3.xml.rels`.
@@ -380,7 +399,17 @@ fn push_reference(reference: &BytesRef<'_>, out: &mut String) {
 /// The parser is a flat event loop with a stack of shape indices, so shapes nested in
 /// groups (`<p:grpSp>`) keep their own text and their own placeholder attribution.
 /// Index 0 is an implicit root shape collecting text that belongs to no `<p:sp>`.
-fn parse_part(xml: &str, part: &str) -> Result<Vec<Shape>, PluginError> {
+///
+/// Every shape and line is counted on `budget`: `<p:sp></p:sp>` or a one-letter paragraph
+/// takes many times its size once parsed.
+fn parse_part(xml: &str, part: &str, budget: &mut DecodeBudget) -> Result<Vec<Shape>, PluginError> {
+    /// A shape and its place in the stack, in vectors that double as they grow, and the
+    /// room its first line makes.
+    const SHAPE_BYTES: u64 =
+        2 * (size_of::<Shape>() + size_of::<usize>()) as u64 + 4 * size_of::<String>() as u64;
+    /// A line and the copy of it in the slide's text, in vectors that double too.
+    const LINE_BYTES: u64 = 2 * 2 * size_of::<String>() as u64;
+
     let mut reader = Reader::from_str(xml);
     let mut shapes: Vec<Shape> = vec![Shape::default()];
     let mut open: Vec<usize> = vec![0];
@@ -400,6 +429,7 @@ fn parse_part(xml: &str, part: &str) -> Result<Vec<Shape>, PluginError> {
                 let empty = matches!(event, Event::Empty(_));
                 match tag.local_name().as_ref() {
                     "sp" if !empty => {
+                        budget.hold(SHAPE_BYTES)?;
                         shapes.push(Shape::default());
                         open.push(shapes.len() - 1);
                     }
@@ -434,6 +464,7 @@ fn parse_part(xml: &str, part: &str) -> Result<Vec<Shape>, PluginError> {
                             && let Some(idx) = open.last().copied()
                             && let Some(shape) = shapes.get_mut(idx)
                         {
+                            budget.hold(LINE_BYTES + 2 * text_memory(line.len()))?;
                             shape.lines.push(line.to_owned());
                         }
                     }
@@ -499,6 +530,13 @@ impl SlideText {
         }
     }
 
+    /// Memory it takes.
+    fn memory(&self) -> u64 {
+        let texts = self.lines.iter().chain(&self.title).chain([&self.notes]);
+        grown_vec_memory::<String>(self.lines.len())
+            + texts.map(|t| text_memory(t.len())).sum::<u64>()
+    }
+
     fn body(&self) -> String {
         self.lines.join("\n")
     }
@@ -546,7 +584,7 @@ fn slide_notes_part<R: Read + std::io::Seek>(
     part: &str,
     number: u32,
     notes_parts: &BTreeMap<u32, String>,
-    budget: &mut u64,
+    budget: &mut Budget,
 ) -> Result<Option<String>, PluginError> {
     let rels_part = rels_part_name(part);
     if archive.index_for_name(&rels_part).is_some() {
@@ -568,8 +606,13 @@ fn slide_notes_part<R: Read + std::io::Seek>(
 
 /// Whole synchronous parse: unzip, read the slide parts in numeric order, build the
 /// documents. Runs inside [`run_blocking`] because zip inflation and XML parsing are
-/// CPU-bound.
-fn extract(ctx: &ActivityContext, blob: Blob, cfg: &Config) -> Result<Vec<Document>, PluginError> {
+/// CPU-bound, and the budget may wait for the worker's memory.
+fn extract(
+    ctx: &ActivityContext,
+    blob: Blob,
+    cfg: &Config,
+    limits: DecodeLimits,
+) -> Result<Vec<Document>, PluginError> {
     let base = base_id(&blob);
     let meta = base_meta(&blob);
 
@@ -598,25 +641,36 @@ fn extract(ctx: &ActivityContext, blob: Blob, cfg: &Config) -> Result<Vec<Docume
         BTreeMap::new()
     };
 
-    // Whole-deck decompression allowance, shared by slide and notes parts.
-    let mut budget = MAX_TOTAL_BYTES;
+    let mut budget = Budget {
+        unread: MAX_TOTAL_BYTES,
+        decoded: DecodeBudget::new(limits, NAME).with_memory(ctx.memory().clone()),
+    };
+    // One slide is one row, and at most one document.
+    budget.decoded.check_rows(slide_parts.len() as u64)?;
     let mut slides = Vec::with_capacity(slide_parts.len());
     for (index, (number, part)) in slide_parts.iter().enumerate() {
         ctx.check_cancelled()?;
         if index > 0 && index.is_multiple_of(HEARTBEAT_EVERY) {
             ctx.heartbeat(format!("slide {}", index + 1));
         }
+        let before = budget.decoded.held();
         let xml = read_part(&mut archive, part, &mut budget)?;
         // `meta.page` is the slide's position in the deck, not the part number: the
         // `N` in `slide<N>.xml` is an arbitrary part id that need not be contiguous.
-        let mut slide = SlideText::from_shapes(index as u32 + 1, parse_part(&xml, part)?);
+        let mut slide = SlideText::from_shapes(
+            index as u32 + 1,
+            parse_part(&xml, part, &mut budget.decoded)?,
+        );
         if cfg.include_notes
             && let Some(notes_part) =
                 slide_notes_part(&mut archive, part, *number, &notes_parts, &mut budget)?
         {
             let notes_xml = read_part(&mut archive, &notes_part, &mut budget)?;
-            slide.notes = notes_text(parse_part(&notes_xml, &notes_part)?);
+            slide.notes = notes_text(parse_part(&notes_xml, &notes_part, &mut budget.decoded)?);
         }
+        // Of the parts read and their shapes, only the text stays.
+        budget.decoded.release(budget.decoded.held() - before);
+        budget.decoded.hold(slide.memory())?;
         slides.push(slide);
     }
 
@@ -625,28 +679,29 @@ fn extract(ctx: &ActivityContext, blob: Blob, cfg: &Config) -> Result<Vec<Docume
     // the work, whether or not `skip_empty_slides` then drops its document.
     ctx.record_usage(UsageUnits::pages(slides.len() as u64));
 
-    let docs = if cfg.per_slide {
-        slides
+    let mut docs = Vec::new();
+    if cfg.per_slide {
+        for slide in slides
             .iter()
             .filter(|s| !(cfg.skip_empty_slides && s.is_empty()))
-            .map(|slide| {
-                let mut doc = Document::with_id(
-                    format!("{base}_s{}", slide.page),
-                    slide.content(cfg.notes_in_content),
+        {
+            let mut doc = Document::with_id(
+                format!("{base}_s{}", slide.page),
+                slide.content(cfg.notes_in_content),
+            );
+            doc.title = slide.title.clone();
+            doc.meta = meta.clone();
+            doc.meta.page = Some(slide.page);
+            doc.meta.section = slide.title.clone();
+            if !slide.notes.is_empty() {
+                doc.fields.insert(
+                    "notes".into(),
+                    serde_json::Value::String(slide.notes.clone()),
                 );
-                doc.title = slide.title.clone();
-                doc.meta = meta.clone();
-                doc.meta.page = Some(slide.page);
-                doc.meta.section = slide.title.clone();
-                if !slide.notes.is_empty() {
-                    doc.fields.insert(
-                        "notes".into(),
-                        serde_json::Value::String(slide.notes.clone()),
-                    );
-                }
-                doc
-            })
-            .collect()
+            }
+            budget.decoded.hold_document(&doc)?;
+            docs.push(doc);
+        }
     } else {
         // Whole-deck mode: slides joined by a blank line, all notes concatenated the
         // same way, the deck titled after its first titled slide.
@@ -655,9 +710,7 @@ fn extract(ctx: &ActivityContext, blob: Blob, cfg: &Config) -> Result<Vec<Docume
             "\n\n",
         );
         let notes = join_non_empty(slides.iter().map(|s| s.notes.clone()), "\n\n");
-        if content.is_empty() && notes.is_empty() {
-            Vec::new()
-        } else {
+        if !(content.is_empty() && notes.is_empty()) {
             let mut doc = Document::with_id(base, content);
             doc.title = slides.iter().find_map(|s| s.title.clone());
             doc.meta = meta;
@@ -665,9 +718,10 @@ fn extract(ctx: &ActivityContext, blob: Blob, cfg: &Config) -> Result<Vec<Docume
                 doc.fields
                     .insert("notes".into(), serde_json::Value::String(notes));
             }
-            vec![doc]
+            budget.decoded.hold_document(&doc)?;
+            docs.push(doc);
         }
-    };
+    }
     Ok(docs)
 }
 
@@ -734,7 +788,8 @@ impl Plugin for PptxExtractorPlugin {
         let blob = input.into_bytes()?;
 
         let ctx = ctx.clone();
-        let docs = run_blocking(move || extract(&ctx, blob, &cfg)).await??;
+        let limits = self.limits;
+        let docs = run_blocking(move || extract(&ctx, blob, &cfg, limits)).await??;
 
         tracing::debug!(plugin = NAME, documents = docs.len(), "extracted pptx");
         Ok(PluginOutput::Documents(docs))
@@ -744,6 +799,7 @@ impl Plugin for PptxExtractorPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use std::io::Write;
     use zip::write::SimpleFileOptions;
 
@@ -1278,5 +1334,107 @@ mod tests {
             }
             other => panic!("unexpected error: {other:?}"),
         }
+    }
+
+    async fn extract_within(
+        data: Vec<u8>,
+        limits: DecodeLimits,
+        config: serde_json::Value,
+    ) -> Result<PluginOutput, PluginError> {
+        PptxExtractorPlugin::with_limits(limits)
+            .execute(
+                &ActivityContext::noop(),
+                PluginInput::Bytes(Blob::new(data, PPTX_MIME, Some("deck.pptx".into()))),
+                config,
+            )
+            .await
+    }
+
+    fn mib(max: u64) -> DecodeLimits {
+        DecodeLimits {
+            max_decoded_bytes: max * 1024 * 1024,
+            ..DecodeLimits::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_slide_that_takes_more_memory_than_allowed_is_refused() {
+        // About 1 MiB of XML each, and several once parsed.
+        for body in [
+            "<p:sp></p:sp>".repeat(80_000),
+            "<a:p><a:t>x</a:t></a:p>".repeat(45_000),
+        ] {
+            let xml = format!("<p:sld><p:cSld>{body}</p:cSld></p:sld>");
+            let data = package(&[("ppt/slides/slide1.xml".into(), xml)]);
+            assert!(data.len() < 64 * 1024, "{} bytes", data.len());
+            for config in [json!({}), json!({"per_slide": false})] {
+                let err = extract_within(data.clone(), mib(3), config.clone())
+                    .await
+                    .unwrap_err();
+                assert!(
+                    matches!(&err, PluginError::InvalidInput(m) if m.contains("PARSER_MAX_DECODED_MB")),
+                    "{err:?}"
+                );
+                extract_within(data.clone(), mib(64), config).await.unwrap();
+            }
+        }
+    }
+
+    /// Slides are parsed one at a time: only their text adds up.
+    #[tokio::test]
+    async fn a_long_deck_takes_the_memory_of_its_largest_slide() {
+        let shapes = "<p:sp></p:sp>".repeat(12_000);
+        let xml = format!("<p:sld><p:cSld>{shapes}</p:cSld></p:sld>");
+        let slides: Vec<_> = (1..=20)
+            .map(|i| (format!("ppt/slides/slide{i}.xml"), xml.clone()))
+            .collect();
+        extract_within(package(&slides), mib(4), json!({}))
+            .await
+            .unwrap();
+        let one = extract_within(package(&slides[..1]), mib(1), json!({})).await;
+        assert!(one.is_err(), "{one:?}");
+    }
+
+    #[tokio::test]
+    async fn slides_count_as_rows() {
+        let data = deck(&[("a", ""), ("b", ""), ("c", "")]);
+        let limits = |max_rows| DecodeLimits {
+            max_rows,
+            ..DecodeLimits::default()
+        };
+        let err = extract_within(data.clone(), limits(2), json!({}))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, PluginError::InvalidInput(m) if m.contains("PARSER_MAX_ROWS")),
+            "{err:?}"
+        );
+        let docs = extract_within(data, limits(3), json!({})).await.unwrap();
+        assert_eq!(docs.document_count(), 3);
+    }
+
+    /// Notes shared by every slide are read, and counted, once per slide.
+    #[tokio::test]
+    async fn shared_notes_are_counted_for_every_slide() {
+        let mut parts = vec![(
+            "ppt/notesSlides/notesSlide1.xml".to_owned(),
+            notes_xml(&"x".repeat(100_000)),
+        )];
+        let rels = concat!(
+            r#"<Relationships><Relationship Type="http://x/notesSlide" "#,
+            r#"Target="../notesSlides/notesSlide1.xml"/></Relationships>"#
+        );
+        for i in 1..=20 {
+            parts.push((format!("ppt/slides/slide{i}.xml"), slide_xml("a", "b")));
+            parts.push((format!("ppt/slides/_rels/slide{i}.xml.rels"), rels.into()));
+        }
+        let data = package(&parts);
+        assert!(
+            extract_within(data.clone(), mib(1), json!({}))
+                .await
+                .is_err()
+        );
+        let docs = extract_within(data, mib(32), json!({})).await.unwrap();
+        assert_eq!(docs.document_count(), 20);
     }
 }

@@ -196,6 +196,8 @@ paths:
           $ref: "#/components/responses/PipelineNotFound"
         "422":
           $ref: "#/components/responses/Unprocessable"
+        "408":
+          $ref: "#/components/responses/UploadTooSlow"
         "413":
           $ref: "#/components/responses/PayloadTooLarge"
         "415":
@@ -242,6 +244,8 @@ paths:
                 $ref: "#/components/schemas/BatchIngestResponse"
         "400":
           $ref: "#/components/responses/BadRequest"
+        "408":
+          $ref: "#/components/responses/UploadTooSlow"
         "413":
           $ref: "#/components/responses/PayloadTooLarge"
         "415":
@@ -323,6 +327,8 @@ paths:
           $ref: "#/components/responses/PipelineNotFound"
         "422":
           $ref: "#/components/responses/Unprocessable"
+        "408":
+          $ref: "#/components/responses/UploadTooSlow"
         "413":
           $ref: "#/components/responses/PayloadTooLarge"
         "502":
@@ -382,6 +388,8 @@ paths:
           $ref: "#/components/responses/PipelineNotFound"
         "422":
           $ref: "#/components/responses/Unprocessable"
+        "408":
+          $ref: "#/components/responses/UploadTooSlow"
         "413":
           $ref: "#/components/responses/PayloadTooLarge"
         "415":
@@ -423,6 +431,8 @@ paths:
                 $ref: "#/components/schemas/BatchIngestResponse"
         "400":
           $ref: "#/components/responses/BadRequest"
+        "408":
+          $ref: "#/components/responses/UploadTooSlow"
         "413":
           $ref: "#/components/responses/PayloadTooLarge"
         "502":
@@ -483,6 +493,8 @@ paths:
           $ref: "#/components/responses/PipelineNotFound"
         "422":
           $ref: "#/components/responses/Unprocessable"
+        "408":
+          $ref: "#/components/responses/UploadTooSlow"
         "413":
           $ref: "#/components/responses/PayloadTooLarge"
         "502":
@@ -1605,8 +1617,17 @@ components:
           schema:
             $ref: "#/components/schemas/Error"
           example: { "error": "the API key cannot add documents to index \"hn\": The API key cannot acces the index `hn`, authorized indexes are [\"glutony-*\"].", "code": "forbidden" }
+    UploadTooSlow:
+      description: |
+        The body stalled, arrived too slowly or took too long
+        (`UPLOAD_IDLE_TIMEOUT_SECS`, `UPLOAD_MIN_RATE_KB`). Nothing was ingested; send it again.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example: { "error": "no byte of the request body arrived for 30 s (UPLOAD_IDLE_TIMEOUT_SECS); send it again", "code": "request_timeout" }
     PayloadTooLarge:
-      description: Body exceeds `MAX_UPLOAD_MB`.
+      description: Body exceeds `MAX_UPLOAD_MB`, or its JSON takes more memory once parsed than `MAX_JSON_DECODED_MB` or `MAX_INFLIGHT_UPLOAD_MB` allows.
       content:
         application/json:
           schema:
@@ -1687,10 +1708,9 @@ components:
       description: |
         Nothing was queued or started; retry later. Either:
 
-        - `code: overloaded`: the gateway already holds as much request body as
-          `MAX_INFLIGHT_UPLOAD_MB` allows (by default twice `MAX_UPLOAD_MB`), and
-          no room freed up within 2 s. A request is charged its `Content-Length`,
-          or the whole upload limit when it sends none. Comes with `Retry-After`.
+        - `code: overloaded`: the gateway already holds as much as
+          `MAX_INFLIGHT_UPLOAD_MB` allows, and no room freed up within 30 s (60 s for
+          a JSON body that waits for its turn to be parsed). Comes with `Retry-After`.
         - `code: lab_unavailable` (hosted Lab engine only): the project's balance
           could not be checked. The Lab has not yet confirmed this deployment's
           credentials, or it cannot answer and there is no answer for the project
@@ -1790,7 +1810,7 @@ components:
         code:
           type: string
           description: Stable snake_case error code.
-          examples: [missing_context, bad_request, forbidden, insufficient_credits, not_found, payload_too_large, unsupported_media_type, invalid_pipeline, upstream_error, lab_unavailable, overloaded, internal_error]
+          examples: [missing_context, bad_request, forbidden, insufficient_credits, not_found, request_timeout, payload_too_large, unsupported_media_type, invalid_pipeline, upstream_error, lab_unavailable, overloaded, internal_error]
 
     JobStatus:
       type: string
@@ -2115,9 +2135,11 @@ components:
       properties:
         id:
           type: string
+          maxLength: 256
           description: Unique step id within the pipeline.
         plugin:
           type: string
+          maxLength: 256
           description: Plugin name (matches `PluginManifest.name`).
           example: pdf_extractor
         depends_on:
@@ -2186,6 +2208,7 @@ components:
         steps:
           type: array
           minItems: 1
+          maxItems: 500
           items:
             $ref: "#/components/schemas/StepDefinition"
         builtin:

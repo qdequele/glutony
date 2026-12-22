@@ -54,6 +54,14 @@
 //! enqueue time); from the first one it cannot confirm, every batch is sent again, so
 //! the additions keep their order. Checkpoints are best effort: without one, the
 //! retry sends everything, which `addOrReplace` makes harmless.
+//!
+//! [`ActivityContext::set_documents_written`] is kept up to date with the documents
+//! Meilisearch accepted, over every attempt: a step that gives up waiting did write them.
+//! Once a batch failed, only the batches known to have succeeded count.
+//!
+//! Batches are built one at a time, each document freed as it is written into the
+//! request, and the step's share of the worker's memory ([`ActivityContext::memory`])
+//! shrinks with them: a step that only waits for its tasks holds none.
 
 mod http;
 
@@ -61,6 +69,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use meili_ingest_plugin_sdk::IndexerConfig;
+use meili_ingest_plugin_sdk::limits::document_size;
 use meili_ingest_plugin_sdk::prelude::*;
 use meilisearch_sdk::documents::DocumentDeletionQuery;
 use meilisearch_sdk::errors::{Error as MeiliError, ErrorCode, ErrorType, MeilisearchError};
@@ -88,6 +97,15 @@ const WAIT_SLICE: Duration = Duration::from_secs(10);
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 #[cfg(test)]
 const WAIT_SLICE: Duration = Duration::from_millis(100);
+/// Once a batch failed, how long to spend learning how the ones after it ended. They
+/// are already queued and usually fail or finish right behind it.
+#[cfg(not(test))]
+const SETTLE_TIMEOUT: Duration = Duration::from_secs(30);
+#[cfg(test)]
+const SETTLE_TIMEOUT: Duration = Duration::from_millis(500);
+/// Most characters of a message from Meilisearch repeated in an error. The host is the
+/// tenant's, and Meilisearch itself quotes a whole filter back.
+const MAX_REMOTE_MESSAGE_CHARS: usize = 1000;
 /// Default time to wait for one task before giving up (retryable), when neither the
 /// step's `task_timeout_secs` nor the worker's [`TASK_TIMEOUT_ENV`] says otherwise.
 const DEFAULT_TASK_TIMEOUT: Duration = Duration::from_secs(120);
@@ -260,13 +278,24 @@ fn is_index_not_found(err: &MeiliError) -> bool {
     }
 }
 
+/// `message`, written by the remote host, cut to [`MAX_REMOTE_MESSAGE_CHARS`].
+fn clip(message: impl std::fmt::Display) -> String {
+    let mut message = message.to_string();
+    if let Some((end, _)) = message.char_indices().nth(MAX_REMOTE_MESSAGE_CHARS) {
+        message.truncate(end);
+        message.push_str("... (cut)");
+    }
+    message
+}
+
 /// Map an SDK error onto the plugin error semantics (retryable vs not).
 fn map_error(err: MeiliError, what: &str) -> PluginError {
     match err {
         MeiliError::Meilisearch(e) => {
             let msg = format!(
                 "{NAME}: {what}: Meilisearch returned [{:?}] {}",
-                e.error_code, e.error_message
+                e.error_code,
+                clip(&e.error_message)
             );
             match e.error_type {
                 ErrorType::Auth => PluginError::NonRetryable(format!(
@@ -308,9 +337,10 @@ fn map_error(err: MeiliError, what: &str) -> PluginError {
             "{NAME}: {what}: the api_key cannot be sent as an HTTP header (invalid characters)"
         )),
         MeiliError::ParseError(e) => PluginError::NonRetryable(format!(
-            "{NAME}: {what}: unexpected response body from Meilisearch: {e}"
+            "{NAME}: {what}: unexpected response body from Meilisearch: {}",
+            clip(e)
         )),
-        other => PluginError::NonRetryable(format!("{NAME}: {what}: {other}")),
+        other => PluginError::NonRetryable(format!("{NAME}: {what}: {}", clip(other))),
     }
 }
 
@@ -465,34 +495,50 @@ fn prune_filters(children: &[(String, Value)], primary_key: &str, max_ids: usize
     filters
 }
 
-/// The `(parent id, primary key value)` of every document of `payloads` that has a
-/// parent, in input order, leaving out the parents this step does not see whole.
+/// A document of this run cut from a parent, as `prune` needs it.
+struct Child {
+    parent: String,
+    /// Its primary key value.
+    id: Value,
+    /// The `_meta.chunk_total` it announces.
+    total: Option<u64>,
+}
+
+impl Child {
+    /// `None` for a document without a parent.
+    fn of(payload: &Value, primary_key: &str) -> Option<Self> {
+        let meta = payload.get("_meta")?;
+        Some(Self {
+            parent: meta.get("parent_id")?.as_str()?.to_owned(),
+            id: payload.get(primary_key).cloned().unwrap_or(Value::Null),
+            total: meta.get("chunk_total").and_then(Value::as_u64),
+        })
+    }
+
+    /// Estimated memory it takes.
+    fn size(&self) -> u64 {
+        let id = self.id.as_str().map_or(0, str::len);
+        (std::mem::size_of::<Self>() + self.parent.len() + id) as u64
+    }
+}
+
+/// The `(parent id, primary key value)` of every one of `children`, in input order,
+/// leaving out the parents this step does not see whole.
 ///
 /// A parent whose documents carry `_meta.chunk_total` is kept only when they all
 /// agree on it and this step holds exactly that many distinct ids: otherwise some of
 /// its current documents went to another invocation (a split input), and pruning
 /// would delete them. Such a parent is skipped with a warning. A parent without
 /// `chunk_total` cannot be checked and is kept.
-fn complete_children(payloads: &[Value], primary_key: &str) -> Vec<(String, Value)> {
-    let children: Vec<(&str, Value, Option<u64>)> = payloads
-        .iter()
-        .filter_map(|p| {
-            let meta = p.get("_meta")?;
-            let parent = meta.get("parent_id")?.as_str()?;
-            let id = p.get(primary_key).cloned().unwrap_or(Value::Null);
-            let total = meta.get("chunk_total").and_then(Value::as_u64);
-            Some((parent, id, total))
-        })
-        .collect();
-
+fn complete_children(children: Vec<Child>) -> Vec<(String, Value)> {
     // Per parent: the totals its documents announce, and the distinct ids present.
     let mut seen: HashMap<&str, (HashSet<Option<u64>>, HashSet<String>)> = HashMap::new();
-    for (parent, id, total) in &children {
-        let (totals, ids) = seen.entry(parent).or_default();
+    for Child { parent, id, total } in &children {
+        let (totals, ids) = seen.entry(parent.as_str()).or_default();
         totals.insert(*total);
         ids.insert(id.to_string());
     }
-    let partial: HashSet<&str> = seen
+    let partial: HashSet<String> = seen
         .into_iter()
         .filter(
             |(_, (totals, ids))| match totals.iter().collect::<Vec<_>>()[..] {
@@ -510,14 +556,14 @@ fn complete_children(payloads: &[Value], primary_key: &str) -> Vec<(String, Valu
                 "prune: this step does not hold every document of this parent; \
                  its stale documents are left in place"
             );
-            parent
+            parent.to_owned()
         })
         .collect();
 
     children
         .into_iter()
-        .filter(|(parent, _, _)| !partial.contains(parent))
-        .map(|(parent, id, _)| (parent.to_owned(), id))
+        .filter(|child| !partial.contains(&child.parent))
+        .map(|child| (child.parent, child.id))
         .collect()
 }
 
@@ -533,18 +579,18 @@ fn with_prune_hint(err: PluginError, primary_key: &str) -> PluginError {
     }
 }
 
-/// Delete the derived documents of the parents in `payloads` that this run did not
+/// Delete the derived documents of the parents of `children` that this run did not
 /// send (see [`prune_filters`]). Runs once the additions succeeded, so a failed run
 /// never loses the previous version of a document.
 async fn prune(
     client: &Client,
     ctx: &ActivityContext,
     index: &Index,
-    payloads: &[Value],
+    children: Vec<Child>,
     primary_key: &str,
     timeout: Duration,
 ) -> Result<(), PluginError> {
-    let children = complete_children(payloads, primary_key);
+    let children = complete_children(children);
     let mut tasks = Vec::new();
     for filter in prune_filters(&children, primary_key, PRUNE_IDS_PER_FILTER) {
         ctx.check_cancelled()?;
@@ -601,6 +647,10 @@ struct Checkpoint {
     documents: String,
     /// The batches enqueued so far, a prefix of the batch plan.
     batches: Vec<EnqueuedBatch>,
+    /// How many leading documents some attempt had accepted. Unlike `batches`, it is
+    /// kept when a retry sends them again.
+    #[serde(default)]
+    accepted: usize,
 }
 
 /// One enqueued batch: the documents it covers and the task Meilisearch gave it.
@@ -630,18 +680,84 @@ fn unix_ms(nanos: i128) -> i64 {
 }
 
 impl Checkpoint {
-    /// The previous attempt's checkpoint, when it is this plugin's and describes the
-    /// same destination and documents.
-    fn matching(previous: Option<&Value>, destination: &str, documents: &str) -> Option<Self> {
+    /// The previous attempt's checkpoint, when it is this plugin's.
+    fn read(previous: Option<&Value>) -> Option<Self> {
         let cp: Self = serde_json::from_value(previous?.clone()).ok()?;
-        (cp.meili_indexer == CHECKPOINT_VERSION
-            && cp.destination == destination
-            && cp.documents == documents)
-            .then_some(cp)
+        (cp.meili_indexer == CHECKPOINT_VERSION).then_some(cp)
+    }
+
+    /// Whether it describes the same destination and documents.
+    fn matches(&self, destination: &str, documents: &str) -> bool {
+        self.destination == destination && self.documents == documents
+    }
+
+    /// How many leading documents the attempts so far had accepted.
+    fn accepted(&self) -> usize {
+        let sent = self.batches.last().map_or(0, |b| b.end);
+        self.accepted.max(sent)
     }
 
     fn to_value(&self) -> Value {
         serde_json::to_value(self).unwrap_or(Value::Null)
+    }
+}
+
+/// Keeps [`ActivityContext::set_documents_written`] at the documents Meilisearch
+/// accepted or, once a batch failed, at those of the batches known to have succeeded:
+/// what broke one batch usually breaks the ones behind it. Batches are sent in order, so
+/// what was accepted is always the leading documents, and one sent again by a retry
+/// counts once.
+///
+/// Nothing is published before this attempt knows something, so that the worker keeps
+/// the previous attempt's count until then.
+struct Written<'a> {
+    ctx: &'a ActivityContext,
+    /// How many leading documents were accepted, by this attempt or an earlier one.
+    accepted: usize,
+    /// Documents of the batches that succeeded.
+    succeeded: usize,
+    /// Whether a batch failed.
+    failed: bool,
+    /// The batches whose end is known, by start: each counts once.
+    ended: HashSet<usize>,
+}
+
+impl<'a> Written<'a> {
+    fn new(ctx: &'a ActivityContext, accepted: usize) -> Self {
+        Self {
+            ctx,
+            accepted,
+            succeeded: 0,
+            failed: false,
+            ended: HashSet::new(),
+        }
+    }
+
+    fn accept(&mut self, end: usize) {
+        self.accepted = self.accepted.max(end);
+        self.publish();
+    }
+
+    fn succeed(&mut self, batch: &EnqueuedBatch) {
+        if self.ended.insert(batch.start) {
+            self.succeeded += batch.end - batch.start;
+        }
+        self.publish();
+    }
+
+    fn fail(&mut self, batch: &EnqueuedBatch) {
+        self.ended.insert(batch.start);
+        self.failed = true;
+        self.publish();
+    }
+
+    fn publish(&self) {
+        let written = if self.failed {
+            self.succeeded
+        } else {
+            self.accepted
+        };
+        self.ctx.set_documents_written(written as u64);
     }
 }
 
@@ -654,6 +770,7 @@ async fn confirmed_batches(
     index_uid: &str,
     plan: &[std::ops::Range<usize>],
     checkpoint: Checkpoint,
+    written: &mut Written<'_>,
 ) -> Result<Vec<EnqueuedBatch>, PluginError> {
     let mut confirmed = Vec::new();
     for (range, batch) in plan.iter().zip(checkpoint.batches) {
@@ -678,6 +795,11 @@ async fn confirmed_batches(
         {
             break;
         }
+        match task {
+            Task::Failed { .. } => written.fail(&batch),
+            Task::Succeeded { .. } => written.succeed(&batch),
+            Task::Enqueued { .. } | Task::Processing { .. } => {}
+        }
         confirmed.push(batch);
     }
     Ok(confirmed)
@@ -696,7 +818,8 @@ fn is_task_not_found(err: &MeiliError) -> bool {
 fn task_failed(uid: u32, what: &str, err: &MeilisearchError) -> PluginError {
     PluginError::NonRetryable(format!(
         "{NAME}: Meilisearch task {uid} ({what}) failed: [{:?}] {}",
-        err.error_code, err.error_message
+        err.error_code,
+        clip(&err.error_message)
     ))
 }
 
@@ -732,6 +855,42 @@ async fn wait_for_task(
             )));
         }
     }
+}
+
+/// After a batch failed, learn how the `later` ones ended, for at most `budget`, so that
+/// `written` counts the ones that succeeded. One whose end stays unknown does not count.
+async fn settle(
+    client: &Client,
+    ctx: &ActivityContext,
+    later: &[EnqueuedBatch],
+    written: &mut Written<'_>,
+    budget: Duration,
+) {
+    let survey = async {
+        for batch in later {
+            match wait_for_task(client, ctx, batch.task, "document addition", budget).await {
+                Ok(None) => written.succeed(batch),
+                Ok(Some(_)) => written.fail(batch),
+                // This task cannot be read (deleted, canceled); the next one may.
+                Err(PluginError::NonRetryable(_)) => {}
+                // Cancelled, unreachable, or still queued, and then so are the rest.
+                Err(_) => return,
+            }
+        }
+    };
+    if tokio::time::timeout(budget, survey).await.is_err() {
+        tracing::debug!(plugin = NAME, "gave up waiting for the remaining batches");
+    }
+}
+
+/// Take the next `n` documents out of `docs`, which holds them last first, and free the
+/// room they leave.
+fn take_next(docs: &mut Vec<Document>, n: usize) -> impl Iterator<Item = Document> + use<> {
+    let next = docs.split_off(docs.len().saturating_sub(n));
+    if docs.capacity() / 2 > docs.len() {
+        docs.shrink_to_fit();
+    }
+    next.into_iter().rev()
 }
 
 /// What [`ensure_index`] found (or did) for the target index.
@@ -941,7 +1100,10 @@ impl Plugin for MeiliIndexerPlugin {
             host,
             api_key,
         } = parse_config(config)?;
-        let docs = input.into_documents()?;
+        let mut docs = input.into_documents()?;
+        let previous = Checkpoint::read(ctx.previous_progress());
+        let accepted = previous.as_ref().map_or(0, Checkpoint::accepted);
+        let mut written = Written::new(ctx, accepted.min(docs.len()));
         tracing::info!(
             plugin = NAME,
             job_id = %ctx.job_id(),
@@ -955,13 +1117,12 @@ impl Plugin for MeiliIndexerPlugin {
         let host = host.trim_end_matches('/').to_owned();
         let http = TenantHttpClient::new(&api_key)
             .map_err(|e| map_error(e, "building the Meilisearch client"))?;
-        let client = Client::new_with_client(host, Some(api_key.as_str()), http);
+        let client = Client::new_with_client(host, Some(api_key.as_str()), http.clone());
 
         let timeout = task_timeout(cfg.task_timeout_secs);
         let state =
             ensure_index(&client, &index_uid, &cfg.primary_key, cfg.auto_create_index).await?;
         let creation = state.creation();
-        let addition_primary_key = state.addition_primary_key(&cfg.primary_key);
 
         if docs.is_empty() {
             if let Some(task) = creation
@@ -976,12 +1137,19 @@ impl Plugin for MeiliIndexerPlugin {
             }));
         }
 
-        let index = client.index(index_uid.clone());
         let document_count = docs.len();
-        // Consumes the documents: their strings move into the payloads, so the input
-        // is held once rather than twice while the batches are sent.
-        let payloads: Vec<Value> = docs.into_iter().map(Document::into_index_json).collect();
-        let measured: Vec<Measured> = payloads.iter().map(measure).collect();
+        // The input is counted from its serialized size, which says less than the
+        // documents take. On top of them, one at a time is held twice: as the payload
+        // being measured, then as the one being written into its batch.
+        let memory = ctx.memory();
+        let (total, largest) = docs
+            .iter()
+            .map(document_size)
+            .fold((0, 0), |(t, l), size| (t + size, l.max(size)));
+        memory
+            .grow(total.saturating_sub(memory.held()) + largest)
+            .await?;
+        let measured: Vec<Measured> = docs.iter().map(|d| measure(&d.to_index_json())).collect();
         let sizes: Vec<usize> = measured.iter().map(|m| m.bytes).collect();
         let batches = plan_batches(&sizes, cfg.batch_size, cfg.max_batch_bytes).map_err(
             |OversizedDoc { index, bytes }| {
@@ -989,8 +1157,7 @@ impl Plugin for MeiliIndexerPlugin {
                     "{NAME}: document {:?} is {bytes} bytes serialized, over \
                      `max_batch_bytes` ({}); it cannot be sent in any batch. Raise \
                      `max_batch_bytes` or chunk the document upstream",
-                    payloads[index]["id"].as_str().unwrap_or_default(),
-                    cfg.max_batch_bytes
+                    docs[index].id, cfg.max_batch_bytes
                 ))
             },
         )?;
@@ -1005,18 +1172,20 @@ impl Plugin for MeiliIndexerPlugin {
             .iter()
             .fold(Fnv::new(), |h, m| h.part(&m.hash.to_le_bytes()))
             .hex();
+        drop(measured);
         let mut checkpoint = Checkpoint {
             meili_indexer: CHECKPOINT_VERSION,
             destination,
             documents,
             batches: Vec::with_capacity(batch_total),
+            accepted: written.accepted,
         };
-        if let Some(previous) = Checkpoint::matching(
-            ctx.previous_progress(),
-            &checkpoint.destination,
-            &checkpoint.documents,
-        ) {
-            checkpoint.batches = confirmed_batches(&client, &index_uid, &batches, previous).await?;
+        if let Some(previous) =
+            previous.filter(|p| p.matches(&checkpoint.destination, &checkpoint.documents))
+        {
+            checkpoint.batches =
+                confirmed_batches(&client, &index_uid, &batches, previous, &mut written).await?;
+            written.publish();
             tracing::info!(
                 plugin = NAME,
                 index = %index_uid,
@@ -1033,16 +1202,50 @@ impl Plugin for MeiliIndexerPlugin {
         }
 
         let resumed = checkpoint.batches.len();
-        for (batch_no, range) in batches.into_iter().enumerate().skip(resumed) {
+        let primary_key = state.primary_key(&cfg.primary_key);
+        let mut children: Vec<Child> = Vec::new();
+        let url = match state.addition_primary_key(&cfg.primary_key) {
+            Some(key) => format!(
+                "{}/indexes/{index_uid}/documents?primaryKey={key}",
+                client.get_host()
+            ),
+            None => format!("{}/indexes/{index_uid}/documents", client.get_host()),
+        };
+        docs.reverse();
+        for (batch_no, range) in batches.into_iter().enumerate() {
+            let batch = take_next(&mut docs, range.len());
+            if batch_no < resumed {
+                if cfg.prune {
+                    children
+                        .extend(batch.filter_map(|d| Child::of(&d.into_index_json(), primary_key)));
+                }
+                continue;
+            }
             ctx.check_cancelled()?;
-            let payload = &payloads[range.clone()];
+            let documents = range.len();
             ctx.heartbeat(format!(
-                "{NAME}: sending batch {}/{batch_total} ({} documents)",
+                "{NAME}: sending batch {}/{batch_total} ({documents} documents)",
                 batch_no + 1,
-                payload.len()
             ));
-            let info = index
-                .add_or_replace(payload, addition_primary_key)
+            // The brackets, and the commas between the documents.
+            let body_bytes = 1 + sizes[range.clone()].iter().map(|s| s + 1).sum::<usize>();
+            let mut body = Vec::with_capacity(body_bytes);
+            // The body takes the place of the documents it is made of.
+            let mut freed = 0;
+            for doc in batch {
+                freed += document_size(&doc);
+                let payload = doc.into_index_json();
+                if cfg.prune {
+                    children.extend(Child::of(&payload, primary_key));
+                }
+                body.push(if body.is_empty() { b'[' } else { b',' });
+                serde_json::to_writer(&mut body, &payload).map_err(|e| {
+                    PluginError::NonRetryable(format!("{NAME}: serializing a document: {e}"))
+                })?;
+            }
+            body.push(b']');
+            let info = http
+                .add_documents(&url, body)
                 .await
                 .map_err(|e| map_error(e, &format!("adding documents (batch {})", batch_no + 1)))?;
             tracing::debug!(
@@ -1050,21 +1253,33 @@ impl Plugin for MeiliIndexerPlugin {
                 index = %index_uid,
                 task_uid = info.task_uid,
                 batch = batch_no + 1,
-                documents = payload.len(),
+                documents,
                 "batch enqueued"
             );
+            memory.shrink(freed);
+            written.accept(range.end);
+            checkpoint.accepted = written.accepted;
             checkpoint.batches.push(EnqueuedBatch::new(&range, &info));
             ctx.record_progress(checkpoint.to_value());
         }
+        // Waiting for the tasks takes no memory but what `prune` still needs.
+        drop((docs, sizes));
+        let kept: u64 = children.iter().map(Child::size).sum();
+        memory.shrink(memory.held().saturating_sub(kept));
         let task_uids: Vec<u32> = checkpoint.batches.iter().map(|b| b.task).collect();
 
         if cfg.wait_for_completion {
-            for &uid in &task_uids {
+            for (batch_no, batch) in checkpoint.batches.iter().enumerate() {
                 if let Some(err) =
-                    wait_for_task(&client, ctx, uid, "document addition", timeout).await?
+                    wait_for_task(&client, ctx, batch.task, "document addition", timeout).await?
                 {
-                    return Err(task_failed(uid, "document addition", &err));
+                    written.fail(batch);
+                    let later = &checkpoint.batches[batch_no + 1..];
+                    let budget = timeout.min(SETTLE_TIMEOUT);
+                    settle(&client, ctx, later, &mut written, budget).await;
+                    return Err(task_failed(batch.task, "document addition", &err));
                 }
+                written.succeed(batch);
             }
             // Enqueued before the additions, so it finished before them: no extra wait.
             if let Some(task) = creation {
@@ -1073,8 +1288,8 @@ impl Plugin for MeiliIndexerPlugin {
         }
         // Only after every addition succeeded (`prune` requires waiting for them).
         if cfg.prune {
-            let primary_key = state.primary_key(&cfg.primary_key);
-            prune(&client, ctx, &index, &payloads, primary_key, timeout).await?;
+            let index = client.index(index_uid.clone());
+            prune(&client, ctx, &index, children, primary_key, timeout).await?;
         }
 
         Ok(PluginOutput::Indexed(IndexReport {
@@ -2165,6 +2380,270 @@ mod tests {
         }
     }
 
+    /// Run one attempt of the three documents, one per batch, and return its result, its
+    /// checkpoint and the documents it reports as written, `None` when it cannot tell.
+    async fn run_counted(
+        server: &MockServer,
+        previous: Option<Value>,
+    ) -> (
+        Result<PluginOutput, PluginError>,
+        Option<Value>,
+        Option<u64>,
+    ) {
+        let mut cfg = config(&server.uri());
+        cfg["batch_size"] = json!(1);
+        cfg["task_timeout_secs"] = json!(1);
+        let ctx = ActivityContext::noop().with_previous_progress(previous);
+        let out = MeiliIndexerPlugin::new()
+            .execute(&ctx, PluginInput::Documents(three_docs()), cfg)
+            .await;
+        (out, ctx.progress(), ctx.documents_written())
+    }
+
+    fn invalid_id() -> Option<Value> {
+        Some(meili_error(
+            "invalid_document_id",
+            "invalid_request",
+            "Document identifier is invalid.",
+        ))
+    }
+
+    #[tokio::test]
+    async fn a_step_that_fails_reports_the_documents_of_the_batches_that_did_not() {
+        // The last batch failed: the two before it are indexed.
+        let server = MockServer::start().await;
+        mount_existing_index(&server).await;
+        mount_numbered_additions(&server, 10, 3).await;
+        mount_task(&server, 10, "succeeded", None).await;
+        mount_task(&server, 11, "succeeded", None).await;
+        mount_task(&server, 12, "failed", invalid_id()).await;
+        let (out, _, written) = run_counted(&server, None).await;
+        assert!(matches!(out, Err(PluginError::NonRetryable(_))), "{out:?}");
+        assert_eq!(written, Some(2));
+
+        // The first two failed: the state of the second is learnt before returning, and
+        // the error still names the first.
+        let server = MockServer::start().await;
+        mount_existing_index(&server).await;
+        mount_numbered_additions(&server, 10, 3).await;
+        mount_task(&server, 10, "failed", invalid_id()).await;
+        mount_task(&server, 11, "failed", invalid_id()).await;
+        mount_task(&server, 12, "succeeded", None).await;
+        let (out, _, written) = run_counted(&server, None).await;
+        let err = out.unwrap_err().to_string();
+        assert!(err.contains("task 10 "), "{err}");
+        assert_eq!(written, Some(1));
+    }
+
+    #[tokio::test]
+    async fn learning_the_other_tasks_is_bounded_and_unknown_ones_do_not_count() {
+        let server = MockServer::start().await;
+        mount_existing_index(&server).await;
+        mount_numbered_additions(&server, 10, 3).await;
+        mount_task(&server, 10, "failed", invalid_id()).await;
+        // Never answers within the budget.
+        Mock::given(method("GET"))
+            .and(path("/tasks/11"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(60)))
+            .mount(&server)
+            .await;
+        let started = std::time::Instant::now();
+        let (out, _, written) = run_counted(&server, None).await;
+        assert!(matches!(out, Err(PluginError::NonRetryable(_))), "{out:?}");
+        assert!(started.elapsed() < Duration::from_secs(20));
+        assert_eq!(written, Some(0));
+    }
+
+    #[tokio::test]
+    async fn a_wait_that_times_out_still_reports_the_accepted_documents() {
+        let server = MockServer::start().await;
+        mount_existing_index(&server).await;
+        mount_numbered_additions(&server, 10, 3).await;
+        for uid in [10, 11, 12] {
+            mount_task(&server, uid, "enqueued", None).await;
+        }
+        let (out, _, written) = run_counted(&server, None).await;
+        assert!(matches!(out, Err(PluginError::Retryable(_))), "{out:?}");
+        assert_eq!(written, Some(3));
+    }
+
+    #[tokio::test]
+    async fn a_retry_that_learns_the_batches_failed_counts_less_than_the_first_attempt() {
+        let server = MockServer::start().await;
+        mount_existing_index(&server).await;
+        mount_numbered_additions(&server, 10, 3).await;
+        for uid in [10, 11, 12] {
+            mount_task(&server, uid, "enqueued", None).await;
+        }
+        let (_, progress, written) = run_counted(&server, None).await;
+        assert_eq!(written, Some(3));
+
+        server.reset().await;
+        mount_existing_index(&server).await;
+        mount_task(&server, 10, "succeeded", None).await;
+        mount_task(&server, 11, "failed", invalid_id()).await;
+        mount_task(&server, 12, "failed", invalid_id()).await;
+        let (out, _, written) = run_counted(&server, progress).await;
+        assert!(matches!(out, Err(PluginError::NonRetryable(_))), "{out:?}");
+        assert_eq!(written, Some(1));
+    }
+
+    /// Documents of every shape: own fields that shadow the reserved ones, metadata,
+    /// characters JSON escapes.
+    fn varied_docs(n: usize) -> Vec<Document> {
+        (0..n)
+            .map(|i| {
+                let mut doc = Document::with_id(format!("d{i}"), "caf\u{e9} \"\n\u{1}".repeat(i));
+                doc.title = (i % 2 == 0).then(|| format!("title {i}"));
+                for (key, value) in [("b", json!({"z": 1, "a": [i]})), ("a", json!(null))] {
+                    doc.fields.insert(key.into(), value);
+                }
+                doc.fields.insert("id".into(), json!("shadow"));
+                if i % 3 == 0 {
+                    doc.fields.insert("title".into(), json!(i));
+                    doc.meta.parent_id = Some("p".into());
+                }
+                doc
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn batches_are_what_the_sdk_would_send_and_the_memory_is_given_back() {
+        let docs = varied_docs(25);
+        let payloads: Vec<Value> = docs.iter().map(Document::to_index_json).collect();
+        let sizes: Vec<usize> = payloads.iter().map(|p| measure(p).bytes).collect();
+        let expected: Vec<Vec<u8>> = plan_batches(&sizes, 4, 700)
+            .unwrap()
+            .into_iter()
+            .map(|range| serde_json::to_vec(&payloads[range]).unwrap())
+            .collect();
+        assert!(expected.len() > 7, "cut by size too");
+
+        let pool = meili_ingest_plugin_sdk::MemoryPool::new(1 << 30);
+        let server = MockServer::start().await;
+        mount_existing_index(&server).await;
+        // What the step held as each batch arrived.
+        let held = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (seen, at_send) = (held.clone(), pool.clone());
+        Mock::given(method("POST"))
+            .and(path(format!("/indexes/{INDEX}/documents")))
+            .respond_with(move |_: &wiremock::Request| {
+                seen.lock().unwrap().push(at_send.used());
+                ResponseTemplate::new(202).set_body_json(task_info(7, "documentAdditionOrUpdate"))
+            })
+            .mount(&server)
+            .await;
+        // The task ends once the step holds nothing.
+        let while_waiting = pool.clone();
+        Mock::given(method("GET"))
+            .and(path("/tasks/7"))
+            .respond_with(move |_: &wiremock::Request| {
+                let (status, details) = match while_waiting.used() {
+                    0 => (
+                        "succeeded",
+                        json!({"receivedDocuments": 1, "indexedDocuments": 1}),
+                    ),
+                    _ => (
+                        "processing",
+                        json!({"receivedDocuments": 1, "indexedDocuments": null}),
+                    ),
+                };
+                let body = task(7, status, "documentAdditionOrUpdate", details, None);
+                ResponseTemplate::new(200).set_body_json(body)
+            })
+            .mount(&server)
+            .await;
+
+        let mut cfg = config(&server.uri());
+        cfg["batch_size"] = json!(4);
+        cfg["max_batch_bytes"] = json!(700);
+        cfg["task_timeout_secs"] = json!(5);
+        let input: u64 = docs.iter().map(document_size).sum();
+        let ctx = ActivityContext::noop().with_memory(pool.lease(Default::default()));
+        // Less than the documents take, as an estimate made from their JSON may be.
+        ctx.memory().grow(input / 2).await.unwrap();
+        let out = MeiliIndexerPlugin::new()
+            .execute(&ctx, PluginInput::Documents(docs), cfg)
+            .await;
+        assert_eq!(out.unwrap().document_count(), 25);
+
+        let sent: Vec<Vec<u8>> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.method.as_str() == "POST")
+            .map(|r| r.body)
+            .collect();
+        assert_eq!(sent, expected);
+        let held = held.lock().unwrap();
+        assert!(held[0] >= input, "{} of {input}", held[0]);
+        assert!(held.windows(2).all(|w| w[1] < w[0]), "{held:?}");
+    }
+
+    #[tokio::test]
+    async fn a_retry_continues_the_count_and_counts_a_resent_batch_once() {
+        // Attempt 1: two batches accepted, the third refused with a 5xx.
+        let server = MockServer::start().await;
+        mount_existing_index(&server).await;
+        mount_numbered_additions(&server, 10, 2).await;
+        let unavailable = || {
+            Mock::given(method("POST"))
+                .and(path(format!("/indexes/{INDEX}/documents")))
+                .respond_with(ResponseTemplate::new(503))
+        };
+        unavailable().mount(&server).await;
+        let (out, progress, written) = run_counted(&server, None).await;
+        assert!(matches!(out, Err(PluginError::Retryable(_))), "{out:?}");
+        assert_eq!(written, Some(2));
+
+        // Attempt 2 fails on its very first call.
+        server.reset().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
+        let (out, progress, written) = run_counted(&server, progress).await;
+        assert!(matches!(out, Err(PluginError::Retryable(_))), "{out:?}");
+        // Nothing learnt: the worker keeps the count of attempt 1.
+        assert_eq!(written, None);
+
+        // Attempt 3 cannot confirm the tasks, so it sends everything again, and fails
+        // before the first batch is accepted. They were still written.
+        server.reset().await;
+        mount_existing_index(&server).await;
+        Mock::given(method("GET"))
+            .and(path("/tasks/10"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        unavailable().mount(&server).await;
+        let (out, progress, written) = run_counted(&server, progress).await;
+        assert!(matches!(out, Err(PluginError::Retryable(_))), "{out:?}");
+        assert_eq!(written, Some(2));
+
+        // Attempt 4 sends all three: each document counts once.
+        server.reset().await;
+        mount_existing_index(&server).await;
+        mount_numbered_additions(&server, 20, 3).await;
+        for uid in [20, 21, 22] {
+            mount_task(&server, uid, "succeeded", None).await;
+        }
+        let (out, _, written) = run_counted(&server, progress).await;
+        assert_eq!(out.unwrap().document_count(), 3);
+        assert_eq!(written, Some(3));
+    }
+
+    #[test]
+    fn a_checkpoint_from_before_the_count_was_kept_still_counts_its_batches() {
+        let old = json!({
+            "meili_indexer": 1, "destination": "d", "documents": "h",
+            "batches": [{"start": 0, "end": 4, "task": 1, "enqueued_at_ms": 0}]
+        });
+        assert_eq!(Checkpoint::read(Some(&old)).unwrap().accepted(), 4);
+    }
+
     /// `redirected` answers with a 307 to a second server, which must never be called.
     async fn assert_redirect_refused(redirected: &str, verb: &str) {
         let internal = MockServer::start().await;
@@ -2221,6 +2700,29 @@ mod tests {
         assert_redirect_refused(&format!("/indexes/{INDEX}"), "GET").await;
         assert_redirect_refused(&format!("/indexes/{INDEX}/documents"), "POST").await;
         assert_redirect_refused("/tasks/7", "GET").await;
+    }
+
+    #[tokio::test]
+    async fn a_long_message_from_the_host_is_cut() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(meili_error(
+                "invalid_index_uid",
+                "invalid_request",
+                &"\u{e9}".repeat(100_000),
+            )))
+            .mount(&server)
+            .await;
+        let err = run(
+            &server,
+            PluginInput::Documents(docs()),
+            config(&server.uri()),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("(cut)"), "{err}");
+        assert!(err.chars().count() < MAX_REMOTE_MESSAGE_CHARS + 300);
     }
 
     #[tokio::test]

@@ -25,9 +25,9 @@ use temporalio_common::RetryPolicy;
 use temporalio_macros::{workflow, workflow_methods};
 use temporalio_sdk::workflows::join_all;
 use temporalio_sdk::{
-    ActivityExecutionError, ActivityOptions, ApplicationFailure, ChildWorkflowOptions,
-    ContinueAsNewOptions, SyncWorkflowContext, WorkflowCancellationToken, WorkflowContext,
-    WorkflowContextView, WorkflowResult, WorkflowTermination,
+    ActivityCloseTimeouts, ActivityExecutionError, ActivityOptions, ApplicationFailure,
+    ChildWorkflowOptions, ContinueAsNewOptions, SyncWorkflowContext, WorkflowCancellationToken,
+    WorkflowContext, WorkflowContextView, WorkflowResult, WorkflowTermination,
 };
 use uuid::Uuid;
 
@@ -406,19 +406,30 @@ pub fn outcome_error(a: &ArchiveProgress) -> Option<String> {
     None
 }
 
+/// Longest an archive waits for its turn to be expanded, tries included.
+const EXPAND_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
+
 /// Reading and staging a large archive takes a while: generous timeout, kept alive by
-/// heartbeats, and a few retries for a blob store or network hiccup.
+/// heartbeats.
+///
+/// Attempts are not limited here: an archive that finds the worker busy ends its
+/// attempt and is tried again later, so it does not hold an activity slot while it
+/// waits, and Temporal counts those attempts too. The activity counts the ones that did
+/// work and gives up after [`MAX_TRIES`](crate::archive_activity::MAX_TRIES).
 fn expand_options() -> ActivityOptions {
-    ActivityOptions::with_start_to_close_timeout(Duration::from_secs(60 * 60))
-        .heartbeat_timeout(Duration::from_secs(90))
-        .retry_policy(
-            RetryPolicy::builder()
-                .maximum_attempts(3)
-                .initial_interval(Duration::from_secs(10))
-                .backoff_coefficient(3.0)
-                .build(),
-        )
-        .build()
+    ActivityOptions::with_close_timeouts(ActivityCloseTimeouts::ScheduleAndStartToClose {
+        schedule_to_close: EXPAND_WINDOW,
+        start_to_close: Duration::from_secs(60 * 60),
+    })
+    .heartbeat_timeout(Duration::from_secs(90))
+    .retry_policy(
+        RetryPolicy::builder()
+            .maximum_attempts(0)
+            .initial_interval(Duration::from_secs(10))
+            .backoff_coefficient(3.0)
+            .build(),
+    )
+    .build()
 }
 
 /// Routing a wave is a few control-plane calls per file.
@@ -462,6 +473,16 @@ mod tests {
             reason: "step extract (pdf_extractor) failed: bad xref".into(),
             job_id: None,
         }
+    }
+
+    #[test]
+    fn waiting_for_a_turn_does_not_use_up_the_attempts_of_an_expansion() {
+        let options = expand_options();
+        assert_eq!(options.retry_policy.map(|p| p.maximum_attempts()), Some(0));
+        assert!(matches!(
+            options.close_timeouts,
+            ActivityCloseTimeouts::ScheduleAndStartToClose { .. }
+        ));
     }
 
     #[test]

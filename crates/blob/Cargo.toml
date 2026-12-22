@@ -21,8 +21,9 @@ anyhow.workspace = true
 uuid.workspace = true
 mime_guess.workspace = true
 tracing.workspace = true
+# To abort an abandoned upload from a `Drop`.
+tokio = { workspace = true, features = ["rt"] }
 
 [dev-dependencies]
-tokio.workspace = true
 wiremock.workspace = true
 tempfile.workspace = true

@@ -10,7 +10,9 @@ rust-version.workspace = true
 [dependencies]
 meili-ingest-plugin-sdk.workspace = true
 async-trait.workspace = true
-rhai.workspace = true
+# `internals`: the syntax tree, to find the variables anonymous functions read, and the
+# cells rhai keeps them in (`src/cells.rs`).
+rhai = { workspace = true, features = ["internals"] }
 serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true

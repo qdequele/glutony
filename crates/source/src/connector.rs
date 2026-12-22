@@ -13,12 +13,16 @@
 //! into the blob store is the worker activity's job, and keeping it out of this crate is
 //! what lets every connector test run without an object store.
 
+use std::sync::Arc;
+
 use chrono::{DateTime, Utc};
+use meili_ingest_plugin_sdk::MemoryLease;
 
 use crate::SourceError;
 use crate::guard::UrlGuard;
 use crate::host_policy::HostPolicy;
 use crate::model::{FetchAuth, IncrementalState, Location};
+use crate::spool::Spool;
 
 /// One fetched item, before it is staged into the blob store.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,6 +76,10 @@ pub struct ResolveRuntime {
     pub scheduled_at: DateTime<Utc>,
     /// IANA timezone the templates render in.
     pub timezone: String,
+    /// What is read into memory is counted here, as it arrives. Unlimited by default.
+    pub memory: MemoryLease,
+    /// Where a large body is kept while it arrives. `None`, the default: in memory.
+    pub spool: Option<Arc<dyn Spool>>,
 }
 
 impl ResolveRuntime {
@@ -84,7 +92,23 @@ impl ResolveRuntime {
             limits: UrlGuard::default(),
             scheduled_at,
             timezone,
+            memory: MemoryLease::unlimited(),
+            spool: None,
         }
+    }
+
+    /// Count what is fetched and inflated against `memory`.
+    #[must_use]
+    pub fn with_memory(mut self, memory: MemoryLease) -> Self {
+        self.memory = memory;
+        self
+    }
+
+    /// Keep a large body in `spool` while it arrives.
+    #[must_use]
+    pub fn with_spool(mut self, spool: Arc<dyn Spool>) -> Self {
+        self.spool = Some(spool);
+        self
     }
 
     /// Sets [`ResolveRuntime::list_allowed`]: pass `tenant_id.is_none()`.

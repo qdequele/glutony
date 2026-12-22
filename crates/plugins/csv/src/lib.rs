@@ -28,14 +28,24 @@
 //! which the bytes just contradicted; else windows-1252, which maps every byte, so
 //! an Excel export in a Western European locale reads right and no file fails on a
 //! stray byte. A forced `encoding` replaces bytes it cannot map with U+FFFD.
+//!
+//! Whatever the step says, the worker's [`DecodeLimits`] (`PARSER_MAX_ROWS`,
+//! `PARSER_MAX_DECODED_MB`) bound what one file may turn into. Every row repeats its
+//! column names and carries a document of its own, so each is counted before it is
+//! built, and a file over either limit fails the step as invalid input.
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
+use std::io::{self, Read};
 
 use encoding_rs::Encoding;
 
 use csv::{ByteRecord, ReaderBuilder, StringRecord, Trim};
+use meili_ingest_plugin_sdk::limits::{
+    DecodeBudget, DecodeLimits, NODE_BYTES, map_growth, text_memory,
+};
 use meili_ingest_plugin_sdk::prelude::*;
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -58,12 +68,19 @@ const SNIFF_RECORDS: usize = 100;
 
 /// The CSV parser plugin. Stateless; construct with [`CsvParserPlugin::new`].
 #[derive(Debug, Clone, Default)]
-pub struct CsvParserPlugin;
+pub struct CsvParserPlugin {
+    limits: DecodeLimits,
+}
 
 impl CsvParserPlugin {
     /// Create the plugin.
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    /// Create the plugin with the worker's [`DecodeLimits`].
+    pub fn with_limits(limits: DecodeLimits) -> Self {
+        Self { limits }
     }
 }
 
@@ -136,31 +153,106 @@ impl Config {
 /// Encoding of a file that is not valid UTF-8 and declares nothing usable.
 const FALLBACK_ENCODING: &Encoding = encoding_rs::WINDOWS_1252;
 
+/// Bytes transcoded between two charges of the text built from them.
+const DECODE_CHUNK: usize = 1024 * 1024;
+
+/// `data` in `encoding` as UTF-8, borrowed when it already is. The text can be three
+/// times the file, so it is counted in the worker's memory as it grows, and refused
+/// past what one step may decode.
+fn transcode<'a>(
+    data: &'a [u8],
+    encoding: &'static Encoding,
+    ctx: &ActivityContext,
+    limits: DecodeLimits,
+) -> Result<Cow<'a, [u8]>, PluginError> {
+    if encoding == encoding_rs::UTF_8 && std::str::from_utf8(data).is_ok() {
+        return Ok(Cow::Borrowed(data));
+    }
+    let budget = DecodeBudget::new(limits, NAME);
+    let mut decoder = encoding.new_decoder_without_bom_handling();
+    let mut text = String::new();
+    let mut chunks = data.chunks(DECODE_CHUNK).peekable();
+    while let Some(chunk) = chunks.next() {
+        ctx.check_cancelled()?;
+        let room = decoder
+            .max_utf8_buffer_length(chunk.len())
+            .unwrap_or(chunk.len().saturating_mul(3));
+        budget.check_bytes(text.len() as u64)?;
+        ctx.memory().grow_blocking(room as u64)?;
+        text.reserve(room);
+        let before = text.len();
+        // `text` has room for the whole chunk, so one call takes all of it.
+        let _ = decoder.decode_to_string(chunk, &mut text, chunks.peek().is_none());
+        ctx.memory().shrink((room - (text.len() - before)) as u64);
+    }
+    Ok(Cow::Owned(text.into_bytes()))
+}
+
 /// The file's bytes as UTF-8, borrowed when they already are. See the module docs
 /// for the detection order; `forced` (the `encoding` option) skips it.
 fn decode_text<'a>(
     data: &'a [u8],
     declared: Option<&str>,
     forced: Option<&'static Encoding>,
-) -> Cow<'a, [u8]> {
-    let utf8 = |text: Cow<'a, str>| match text {
-        Cow::Borrowed(t) => Cow::Borrowed(t.as_bytes()),
-        Cow::Owned(t) => Cow::Owned(t.into_bytes()),
-    };
+    ctx: &ActivityContext,
+    limits: DecodeLimits,
+) -> Result<Cow<'a, [u8]>, PluginError> {
     if let Some(encoding) = forced {
-        return utf8(encoding.decode_with_bom_removal(data).0);
+        let bom_len = match Encoding::for_bom(data) {
+            Some((bom, len)) if bom == encoding => len,
+            _ => 0,
+        };
+        return transcode(&data[bom_len..], encoding, ctx, limits);
     }
     if let Some((encoding, bom_len)) = Encoding::for_bom(data) {
-        return utf8(encoding.decode_without_bom_handling(&data[bom_len..]).0);
+        return transcode(&data[bom_len..], encoding, ctx, limits);
     }
     if std::str::from_utf8(data).is_ok() {
-        return Cow::Borrowed(data);
+        return Ok(Cow::Borrowed(data));
     }
     let encoding = declared
         .and_then(|label| Encoding::for_label(label.as_bytes()))
         .filter(|e| *e != encoding_rs::UTF_8)
         .unwrap_or(FALLBACK_ENCODING);
-    utf8(encoding.decode_without_bom_handling(data).0)
+    transcode(data, encoding, ctx, limits)
+}
+
+/// Memory one field of a document takes before its texts: the key and the value.
+const FIELD_BYTES: u64 = std::mem::size_of::<String>() as u64 + NODE_BYTES;
+
+/// Copies of a column's name kept while the file is read (the reader's own, the raw
+/// headers, the unique names and the lookup sets built from them).
+const COLUMN_COPIES: u64 = 4;
+
+/// Memory one column takes before its name's text.
+const COLUMN_BYTES: u64 = COLUMN_COPIES * FIELD_BYTES;
+
+/// Refuses a record of too many cells while it is being read. The CSV reader keeps an
+/// offset per cell, empty or not, so a line of nothing but delimiters takes many times
+/// its size before the first row is seen.
+struct BoundedRecords<'a> {
+    data: &'a [u8],
+    delimiter: u8,
+    /// Delimiters handed out since the current record started, quoted ones included.
+    seen: &'a Cell<u64>,
+    max: u64,
+}
+
+impl Read for BoundedRecords<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.data.read(buf)?;
+        let delimiters = buf[..n].iter().filter(|b| **b == self.delimiter).count();
+        self.seen.set(self.seen.get() + delimiters as u64);
+        if self.seen.get() > self.max {
+            return Err(io::Error::other(format!(
+                "one record holds more than {} cells, the most this worker decodes in one \
+                 (set by PARSER_MAX_DECODED_MB); nothing was indexed. Check the delimiter, split \
+                 the file, or ask the operator to raise the limit",
+                self.max
+            )));
+        }
+        Ok(n)
+    }
 }
 
 /// How a candidate delimiter splits the sample. Compared field by field: the
@@ -453,7 +545,8 @@ impl Plugin for CsvParserPlugin {
         let blob = input.into_bytes()?;
         // Parsing is CPU-bound: keep it off the async runtime.
         let ctx = ctx.clone();
-        let docs = run_blocking(move || parse_csv(&ctx, &blob, &cfg)).await??;
+        let limits = self.limits;
+        let docs = run_blocking(move || parse_csv(&ctx, &blob, &cfg, limits)).await??;
         Ok(PluginOutput::Documents(docs))
     }
 }
@@ -465,26 +558,46 @@ fn parse_csv(
     ctx: &ActivityContext,
     blob: &Blob,
     cfg: &Config,
+    limits: DecodeLimits,
 ) -> Result<Vec<Document>, PluginError> {
-    let data = decode_text(&blob.data, blob.charset.as_deref(), cfg.forced_encoding()?);
+    let mut budget = DecodeBudget::new(limits, NAME).with_memory(ctx.memory().clone());
+    let data = decode_text(
+        &blob.data,
+        blob.charset.as_deref(),
+        cfg.forced_encoding()?,
+        ctx,
+        limits,
+    )?;
+    // Both are already in the step's lease.
+    budget.hold_leased(blob.data.len() as u64)?;
+    if let Cow::Owned(text) = &data {
+        budget.hold_leased(text.len() as u64)?;
+    }
     let delimiter = match cfg.delimiter {
         Some(c) => c as u8,
         None => sniff_delimiter(&data),
     };
+    let seen = Cell::new(0);
     let mut reader = ReaderBuilder::new()
         .delimiter(delimiter)
         .has_headers(cfg.has_headers)
         .flexible(true)
         .trim(if cfg.trim { Trim::All } else { Trim::None })
-        .from_reader(&*data);
+        .from_reader(BoundedRecords {
+            data: &data,
+            delimiter,
+            seen: &seen,
+            max: limits.max_memory() / FIELD_BYTES,
+        });
 
     let raw_headers: Vec<String> = if cfg.has_headers {
-        reader
+        let headers = reader
             .headers()
-            .map_err(|e| PluginError::InvalidInput(format!("{NAME}: invalid CSV header: {e}")))?
-            .iter()
-            .map(str::to_owned)
-            .collect()
+            .map_err(|e| PluginError::InvalidInput(format!("{NAME}: invalid CSV header: {e}")))?;
+        budget.hold(
+            headers.len() as u64 * COLUMN_BYTES + headers.as_slice().len() as u64 * COLUMN_COPIES,
+        )?;
+        headers.iter().map(str::to_owned).collect()
     } else {
         Vec::new()
     };
@@ -527,6 +640,7 @@ fn parse_csv(
         if cfg.max_rows.is_some_and(|max| row >= max) {
             break;
         }
+        seen.set(0);
         let more = reader.read_record(&mut record).map_err(|e| {
             PluginError::InvalidInput(format!("{NAME}: invalid CSV at row {}: {e}", row + 1))
         })?;
@@ -540,15 +654,27 @@ fn parse_csv(
 
         let mut fields = Map::new();
         let mut content_parts: Vec<&str> = Vec::new();
+        let before = budget.held();
+        let mut named = 0;
         for (i, cell) in record.iter().enumerate() {
             if cell.is_empty() {
                 continue;
             }
-            fields.insert(columns.name(i).to_owned(), typed_cell(cell));
             let include = match &content_idx {
                 Some(idx) => idx.contains(&i),
                 None => true,
             };
+            // Cells past the header row name their column on first use.
+            let unnamed = (i + 1).saturating_sub(columns.names.len()) as u64;
+            budget.hold(unnamed * COLUMN_BYTES)?;
+            named += unnamed * COLUMN_BYTES;
+            let name = columns.name(i);
+            // Refuse a row as it grows. The cell's text is held twice when it is also part
+            // of `content`.
+            let copy = if include { cell.len() as u64 + 1 } else { 0 };
+            let texts = text_memory(name.len()) + text_memory(cell.len());
+            budget.hold(map_growth(fields.len()) + texts + copy)?;
+            fields.insert(name.to_owned(), typed_cell(cell));
             if include {
                 content_parts.push(cell);
             }
@@ -563,15 +689,20 @@ fn parse_csv(
             .filter(|v| !v.is_empty())
             .map(sanitize_id)
             .unwrap_or_else(|| format!("{stem}_r{row}"));
+        budget.add_rows(1)?;
         fields.insert(columns.row_key.clone(), Value::from(row));
 
-        docs.push(Document {
+        let doc = Document {
             id,
             title: None,
             content: content_parts.join(" "),
             fields,
             meta: meta.clone(),
-        });
+        };
+        // The columns it named stay counted.
+        budget.release(budget.held() - before - named);
+        budget.hold_document(&doc)?;
+        docs.push(doc);
     }
 
     Ok(docs)
@@ -616,7 +747,7 @@ mod tests {
 
     #[test]
     fn manifest_is_correct() {
-        let m = CsvParserPlugin.manifest();
+        let m = CsvParserPlugin::new().manifest();
         assert_eq!(m.name, NAME);
         assert_eq!(m.accepts, vec![InputKind::Bytes]);
         assert_eq!(m.produces, OutputKind::Documents);
@@ -1027,5 +1158,195 @@ mod tests {
     async fn empty_file_yields_no_documents() {
         let docs = run("a,b\n", None, json!({})).await;
         assert!(docs.is_empty());
+    }
+
+    fn capped(max_rows: u64, max_decoded_bytes: u64) -> DecodeLimits {
+        DecodeLimits {
+            max_rows,
+            max_decoded_bytes,
+        }
+    }
+
+    async fn run_capped(
+        limits: DecodeLimits,
+        data: impl Into<Vec<u8>>,
+        cfg: Value,
+    ) -> Result<usize, String> {
+        let input = PluginInput::Bytes(Blob::new(data.into(), "text/csv", None));
+        match CsvParserPlugin::with_limits(limits)
+            .execute(&ActivityContext::noop(), input, cfg)
+            .await
+        {
+            Ok(PluginOutput::Documents(d)) => Ok(d.len()),
+            Err(PluginError::InvalidInput(m)) => Err(m),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn rows_over_the_worker_limit_are_refused_and_max_rows_still_truncates() {
+        let limits = capped(3, u64::MAX);
+        let four = "a\n1\n2\n3\n4\n";
+        let m = run_capped(limits, four, json!({})).await.unwrap_err();
+        assert!(m.contains("PARSER_MAX_ROWS"), "{m}");
+        assert_eq!(
+            run_capped(limits, four, json!({"max_rows": 3})).await,
+            Ok(3)
+        );
+        // Blank rows make no document, so they do not count.
+        assert_eq!(
+            run_capped(limits, "a,b\n1,2\n,\n,\n3,4\n5,6\n", json!({})).await,
+            Ok(3)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_long_header_repeated_on_every_row_is_refused() {
+        // 10 KB of header over 500 two-byte rows: 11 KB of file, 5 MB of keys.
+        let data = format!("{}\n{}", "h".repeat(10_000), "1\n".repeat(500));
+        let m = run_capped(capped(u64::MAX, 1 << 20), data, json!({}))
+            .await
+            .unwrap_err();
+        assert!(m.contains("PARSER_MAX_DECODED_MB"), "{m}");
+    }
+
+    #[tokio::test]
+    async fn every_document_counts_even_when_its_row_is_tiny() {
+        let data = format!("a\n{}", "1\n".repeat(1_000));
+        let m = run_capped(capped(u64::MAX, 200 * 1024), data.clone(), json!({}))
+            .await
+            .unwrap_err();
+        assert!(m.contains("PARSER_MAX_DECODED_MB"), "{m}");
+        assert_eq!(
+            run_capped(capped(u64::MAX, 1 << 20), data, json!({})).await,
+            Ok(1_000)
+        );
+    }
+
+    #[test]
+    fn the_counted_size_covers_the_documents_built() {
+        use meili_ingest_plugin_sdk::limits::document_memory;
+        use meili_ingest_plugin_sdk::memory::MemoryPool;
+        for columns in [3, 5, 12, 30] {
+            let pool = MemoryPool::new(1 << 30);
+            let ctx = ActivityContext::noop().with_memory(pool.lease(Default::default()));
+            let line = |cell: &dyn Fn(usize) -> String| {
+                (0..columns).map(cell).collect::<Vec<_>>().join(",") + "\n"
+            };
+            let mut data = line(&|c| format!("column {c}"));
+            for i in 0..5_000 {
+                data.push_str(&line(&|c| format!("item {i} {c}")));
+            }
+            let blob = Blob::new(data.into_bytes(), "text/csv", Some("p.csv".into()));
+            let docs = parse_csv(&ctx, &blob, &Config::default(), DecodeLimits::default()).unwrap();
+            let built: u64 = docs.iter().map(document_memory).sum();
+            let drawn = pool.used();
+            assert!(drawn >= built, "{columns} columns: {drawn} < {built}");
+            // The lease grows by the MiB.
+            assert!(
+                drawn < built / 10 * 11 + (1 << 20),
+                "{columns} columns: {drawn} vs {built}"
+            );
+        }
+    }
+
+    /// Run by hand (`--ignored`): these files, at the edge of what the default limits
+    /// take, went from upload to index in a worker capped at 2 GiB.
+    #[test]
+    #[ignore = "builds 700 MB of documents per file"]
+    fn large_ordinary_files_are_within_the_default_limits() {
+        let accepted = |header: &str, rows: usize, row: &dyn Fn(usize) -> String| {
+            let mut data = format!("{header}\n");
+            for i in 0..rows {
+                data.push_str(&row(i));
+                data.push('\n');
+            }
+            let blob = Blob::new(data.into_bytes(), "text/csv", Some("catalogue.csv".into()));
+            let ctx = ActivityContext::noop();
+            parse_csv(&ctx, &blob, &Config::default(), DecodeLimits::default()).map(|d| d.len())
+        };
+        let three = accepted("id,name,price", 1_000_000, &|i| {
+            format!("{i},product {i},{}.5", i % 1000)
+        });
+        assert_eq!(three.unwrap(), 1_000_000);
+        // 75 MiB of five columns.
+        let five = accepted("id,name,description,category,price", 543_000, &|i| {
+            format!(
+                "{i},product {i},{},category {},{}",
+                "d".repeat(100),
+                i % 50,
+                i % 1000
+            )
+        });
+        assert_eq!(five.unwrap(), 543_000);
+        // 30 MiB of thirty columns.
+        let header: Vec<String> = (0..30).map(|c| format!("c{c}")).collect();
+        let thirty = accepted(&header.join(","), 178_000, &|i| {
+            let cells: Vec<String> = (0..30).map(|c| (i * 31 + c * 977).to_string()).collect();
+            cells.join(",")
+        });
+        assert_eq!(thirty.unwrap(), 178_000);
+    }
+
+    #[tokio::test]
+    async fn a_record_of_nothing_but_delimiters_is_refused_while_it_is_read() {
+        let limits = capped(u64::MAX, 1 << 20);
+        let wide = ",".repeat(100_000);
+        for data in [
+            wide.clone(),
+            format!("a,b\n{wide}\n"),
+            // Quoted line breaks keep it one record.
+            format!("a,b\n{}", "\"\n\",".repeat(100_000)),
+        ] {
+            let m = run_capped(limits, data, json!({"delimiter": ","}))
+                .await
+                .unwrap_err();
+            assert!(m.contains("one record holds more than"), "{m}");
+        }
+        // The same number of delimiters over many records is an ordinary sparse file.
+        let sparse = format!("a,b,c\n{}1,2,3\n", ",,\n".repeat(50_000));
+        assert_eq!(run_capped(limits, sparse, json!({})).await, Ok(1));
+    }
+
+    #[tokio::test]
+    async fn many_columns_are_counted_before_they_are_named() {
+        // 15,000 columns fit the cell bound but not their names.
+        let limits = capped(u64::MAX, 1 << 20);
+        for data in ["h,".repeat(15_000), format!("a\n{}1\n", ",".repeat(15_000))] {
+            let m = run_capped(limits, data, json!({"delimiter": ","}))
+                .await
+                .unwrap_err();
+            assert!(m.contains("PARSER_MAX_DECODED_MB"), "{m}");
+            assert!(!m.contains("one record holds"), "{m}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_file_that_grows_when_transcoded_is_bounded() {
+        // Every 0x80 is a euro sign, three bytes of UTF-8. `max_rows` reads one row only.
+        let mut data = b"a\n1\n".to_vec();
+        data.extend(vec![0x80; 3 << 20]);
+        let cfg = json!({"max_rows": 1});
+        let m = run_capped(capped(u64::MAX, 1 << 20), data.clone(), cfg.clone())
+            .await
+            .unwrap_err();
+        assert!(m.contains("PARSER_MAX_DECODED_MB"), "{m}");
+        assert_eq!(run_capped(DecodeLimits::default(), data, cfg).await, Ok(1));
+    }
+
+    #[tokio::test]
+    async fn a_character_across_two_transcoded_chunks_is_kept() {
+        // UTF-16: the header takes 6 bytes, so the surrogate pairs straddle the chunks.
+        let cell = "\u{1F600}".repeat(DECODE_CHUNK / 2);
+        let mut data = vec![0xFF, 0xFE];
+        data.extend(
+            format!("a\n1{cell}\n")
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes),
+        );
+        let blob = Blob::new(data, "text/csv", None);
+        let ctx = ActivityContext::noop();
+        let docs = parse_csv(&ctx, &blob, &Config::default(), DecodeLimits::default()).unwrap();
+        assert_eq!(docs[0].fields["a"], json!(format!("1{cell}")));
     }
 }

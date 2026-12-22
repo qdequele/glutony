@@ -18,6 +18,7 @@ pub mod guard;
 pub mod host_policy;
 pub mod model;
 pub mod secret;
+pub mod spool;
 pub mod template;
 pub mod url;
 
@@ -29,6 +30,7 @@ pub use model::{
     SourceRunInput, redact,
 };
 pub use secret::{SecretKey, open_json, seal_json};
+pub use spool::{Spool, SpoolWriter};
 pub use template::render;
 pub use url::{UrlConnector, probe_content_type};
 
@@ -73,4 +75,9 @@ pub enum SourceError {
     /// Not transient: fetching the same file again yields the same size.
     #[error("too large: {0}")]
     TooLarge(String),
+    /// The content did not fit in the memory the fetch may use
+    /// ([`ResolveRuntime::with_memory`]). Carries the lease's own error: retryable when
+    /// the memory stayed full.
+    #[error(transparent)]
+    Memory(#[from] meili_ingest_plugin_sdk::PluginError),
 }

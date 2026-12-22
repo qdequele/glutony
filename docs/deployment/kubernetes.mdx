@@ -290,8 +290,11 @@ image a few minutes before the release workflow has pushed it; apply a tag, not
 `main`, to avoid an `ImagePullBackOff` in that window. The `Secret` is not in the
 kustomization, so this never resets it; add any new key with `kubectl patch secret`
 and restart the pods. Control-plane migrations run automatically at boot
-(`sqlx::migrate!`). Workflows in flight keep running: the workflow code is versioned
-by Temporal and activities are retried on the new workers.
+(`sqlx::migrate!`). Workflows in flight keep running across an upgrade and a rollback:
+the workflow code is versioned by Temporal and activities are retried on the new workers.
+The exception is a job that is being cancelled at the moment of a rollback to a version
+older than the one that started waiting for cancelled steps: it stays open until the newer
+worker is back, or until you terminate it in Temporal.
 
 The gateway and `workers-general` `Deployment`s set no `replicas`: the HPA and the
 KEDA `ScaledObject` own the count, so `kubectl apply -k` keeps it. On a cluster first

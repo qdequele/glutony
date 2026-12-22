@@ -126,7 +126,6 @@ globset = "0.4"
 regex = "1"
 serde_json_path = "0.7"
 pdf-extract = "0.12"
-lopdf = "0.47"
 docx-rs = { version = "0.4", default-features = false }
 calamine = "0.39"
 scraper = "0.29"

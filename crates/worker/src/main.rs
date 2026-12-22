@@ -5,6 +5,7 @@
 
 use std::str::FromStr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Context;
 use meili_ingest_blob::BlobStore;
@@ -17,8 +18,14 @@ use temporalio_sdk::runtime::worker_tuner::{FixedSizeSlotSupplier, TunerHolder};
 use temporalio_sdk::{Runtime, Worker, WorkerOptions};
 use tracing_subscriber::EnvFilter;
 
+fn main() -> anyhow::Result<()> {
+    // Before the runtime starts its threads.
+    meili_ingest_worker::malloc::limit_arenas();
+    run()
+}
+
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn run() -> anyhow::Result<()> {
     let _ = dotenvy::dotenv();
     init_tracing();
     let config = WorkerConfig::from_env()?;
@@ -172,11 +179,17 @@ async fn main() -> anyhow::Result<()> {
         .ok()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "documents".to_string());
+    // Every running step, source fetch and archive draws its input and decoded values
+    // from one budget, so work that is each within its limits cannot add up to more
+    // than the process has.
+    let memory = meili_ingest_plugin_sdk::MemoryPool::new(config.memory_budget_bytes)
+        .with_concurrency(config.max_concurrent_activities);
     let source_activities = SourceActivities::new(config.control_plane_url.clone(), blob.clone())
         .with_control_plane_token(config.control_plane_token.clone())
         .with_security(connection_key.clone(), fetch_policy)
         .with_default_index(default_index.clone())
-        .with_lab_events(config.lab_events_enabled);
+        .with_lab_events(config.lab_events_enabled)
+        .with_memory(memory.clone());
     // Archives route their files through the control plane like the gateway does, and
     // stage them in the same blob store; they need no fetch credential.
     // One archive expands at a time on this worker, holding at most
@@ -184,7 +197,8 @@ async fn main() -> anyhow::Result<()> {
     let archive_activities = ArchiveActivities::new(
         SourceActivities::new(config.control_plane_url.clone(), blob.clone())
             .with_control_plane_token(config.control_plane_token.clone())
-            .with_default_index(default_index),
+            .with_default_index(default_index)
+            .with_memory(memory.clone()),
         config.archive_limits.clone(),
     )
     .with_inflight_bytes(config.archive_inflight_bytes);
@@ -226,7 +240,11 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
+    let stopping = Arc::new(AtomicBool::new(false));
     let activities = StepActivities::new(registry, blob, config.payload_spill_bytes)
+        .with_memory(memory)
+        .with_concurrency(config.max_concurrent_activities)
+        .with_shutdown(stopping.clone())
         .with_usage(usage)
         .with_lab_events(config.lab_events_enabled)
         .with_lab_ai_gateway(config.lab_ai_gateway)
@@ -250,6 +268,9 @@ async fn main() -> anyhow::Result<()> {
         .register_activities(source_activities)
         .register_activities(archive_activities)
         .tuner(tuner)
+        // A running step learns that its job was cancelled from a heartbeat's answer. By
+        // default the SDK holds heartbeats back for up to 60 s.
+        .max_heartbeat_throttle_interval(meili_ingest_worker::activity::KEEPALIVE_HEARTBEAT)
         // On SIGTERM the worker stops polling at once; activities still running after
         // this long are cancelled, which Temporal records as a retryable `WorkerShutdown`
         // failure and retries on another worker.
@@ -265,6 +286,7 @@ async fn main() -> anyhow::Result<()> {
             grace_secs = grace.as_secs(),
             "shutdown signal received, draining worker"
         );
+        stopping.store(true, Ordering::Relaxed);
         shutdown();
         // Backstop: an activity that never returns would hold `worker.run()` until the
         // orchestrator's SIGKILL. Exit first; Temporal retries what it had once its

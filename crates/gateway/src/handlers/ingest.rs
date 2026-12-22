@@ -12,7 +12,7 @@ use meili_ingest_plugin_sdk::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::{Query, QueryParams, query_param, read_payload};
+use super::{Query, QueryParams, query_param, receive_payload};
 use crate::connections::require_tenant_connections;
 use crate::context::{
     lists_fetch_allowlist, require_destination, resolve_index, resolve_request_context,
@@ -77,6 +77,39 @@ pub fn context_for(
 ) -> Result<MeiliContext, GatewayError> {
     let query_index = query_param(query, "index").or(extracted.index.as_deref());
     resolve_request_context(headers, query_index, &state.config)
+}
+
+/// Refuse, before the body is read, a request that no pipeline it can reach would
+/// accept: one without a Meilisearch destination, unless a pipeline pinned to a
+/// connection may take it.
+///
+/// `pipeline` is the pipeline the request is bound to, when headers, path and query
+/// settle it. Otherwise the body or its type decides, so any pinned pipeline the caller
+/// can see lets the request through, and [`submit_one`] checks the one it gets.
+async fn check_context(
+    state: &AppState,
+    headers: &HeaderMap,
+    query: &QueryParams,
+    pipeline: Option<&str>,
+) -> Result<(), GatewayError> {
+    let ctx = resolve_request_context(headers, query_param(query, "index"), &state.config)?;
+    let Err(missing) = require_destination(&ctx) else {
+        return Ok(());
+    };
+    let visible = state
+        .control_plane
+        .list_pipelines(ctx.tenant_id.as_deref())
+        .await?;
+    let accepted = match pipeline {
+        // The caller's own pipelines come first, as when it is resolved.
+        Some(uid) => visible
+            .iter()
+            .find(|p| p.uid == uid)
+            .ok_or_else(|| GatewayError::NotFound(format!("pipeline {uid:?} not found")))?
+            .pins_destination(),
+        None => visible.iter().any(PipelineDefinition::pins_destination),
+    };
+    if accepted { Ok(()) } else { Err(missing) }
 }
 
 /// Validate an index uid a request names (in the URL path, `?index=`, the `index`
@@ -700,7 +733,9 @@ async fn ingest_inner(
     req: Request,
     locked_index: Option<&str>,
 ) -> Result<(StatusCode, Json<IngestResponse>), GatewayError> {
-    let extracted = read_payload(&headers, &query, req).await?;
+    check_context(&state, &headers, &query, query_param(&query, "pipeline")).await?;
+    // Held until the response is built.
+    let (extracted, _room) = receive_payload(&state, &headers, &query, req).await?;
     let ctx = context_for(&state, &headers, &query, &extracted)?;
     let explicit = query_param(&query, "pipeline")
         .map(str::to_string)
@@ -750,7 +785,10 @@ async fn ingest_batch_inner(
     req: Request,
     locked_index: Option<&str>,
 ) -> Result<(StatusCode, Json<BatchResponse>), GatewayError> {
-    let extracted = read_payload(&headers, &query, req).await?;
+    // An item may name its own pipeline, over `?pipeline=`.
+    check_context(&state, &headers, &query, None).await?;
+    // Held until the response is built.
+    let (extracted, _room) = receive_payload(&state, &headers, &query, req).await?;
     let ctx = context_for(&state, &headers, &query, &extracted)?;
     let explicit = query_param(&query, "pipeline")
         .map(str::to_string)
@@ -1070,6 +1108,8 @@ mod tests {
     async fn a_tenant_edge_gateway_hides_the_fetch_allowlist_from_unproven_requests() {
         let server = MockServer::start().await;
         mount_resolve(&server, "builtin.pdf", None).await;
+        // The unproven headers name no destination: a pinned pipeline lets it through.
+        mount_pinned_list(&server, "prod-movies").await;
         mount_jobs_ok(&server).await;
         let config = GatewayConfig {
             control_plane_url: server.uri(),
@@ -1699,10 +1739,11 @@ mod tests {
 
     #[tokio::test]
     async fn missing_context_is_400_for_a_pipeline_without_a_connection() {
-        // The context is checked once the pipeline is known, so this request is routed
-        // first; its pipeline pins no connection, so the request's context is required.
+        // Another pipeline is pinned, so the request is routed first; the one it gets
+        // pins no connection, so the request's context is required.
         let server = MockServer::start().await;
         mount_resolve(&server, "builtin.pdf", None).await;
+        mount_pinned_list(&server, "prod-movies").await;
         let (app, starter) = test_app(&server, GatewayConfig::default()).await;
 
         let req = Request::builder()
@@ -1720,13 +1761,7 @@ mod tests {
     #[tokio::test]
     async fn a_pipeline_pinned_to_a_connection_needs_no_context() {
         let server = MockServer::start().await;
-        let mut pinned = sample_pipeline("movies", None);
-        pinned.steps[0].config = json!({ "connection": "prod-movies" });
-        Mock::given(method("POST"))
-            .and(path("/internal/resolve"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "pipeline": pinned })))
-            .mount(&server)
-            .await;
+        mount_pinned_resolve(&server, "prod-movies").await;
         mount_jobs_ok(&server).await;
         let (app, starter) = test_app(&server, GatewayConfig::default()).await;
 
@@ -1748,10 +1783,30 @@ mod tests {
         );
     }
 
-    /// Mount `POST /internal/resolve` → a pipeline whose indexer pins `connection`.
-    async fn mount_pinned_resolve(server: &MockServer, connection: &str) {
+    /// The pipeline `movies`, whose indexer pins `connection`.
+    fn pinned_pipeline(connection: &str) -> PipelineDefinition {
         let mut pinned = sample_pipeline("movies", None);
         pinned.steps[0].config = json!({ "connection": connection });
+        pinned
+    }
+
+    /// Mount `GET /pipelines` → an unpinned pipeline and [`pinned_pipeline`].
+    async fn mount_pinned_list(server: &MockServer, connection: &str) {
+        let list = [
+            sample_pipeline("builtin.pdf", None),
+            pinned_pipeline(connection),
+        ];
+        Mock::given(method("GET"))
+            .and(path("/pipelines"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!(list)))
+            .mount(server)
+            .await;
+    }
+
+    /// Mount `POST /internal/resolve` → [`pinned_pipeline`], and list it.
+    async fn mount_pinned_resolve(server: &MockServer, connection: &str) {
+        mount_pinned_list(server, connection).await;
+        let pinned = pinned_pipeline(connection);
         Mock::given(method("POST"))
             .and(path("/internal/resolve"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "pipeline": pinned })))

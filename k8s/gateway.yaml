@@ -139,13 +139,16 @@ spec:
               port: http
             initialDelaySeconds: 10
             periodSeconds: 20
+          # The gateway may hold MAX_INFLIGHT_UPLOAD_MB of uploads (by default 1064 MiB:
+          # twice MAX_UPLOAD_MB, at least MAX_JSON_DECODED_MB, plus 64). Keep the limit at
+          # about 1.5 times that, plus 256 MiB, and change both together.
           resources:
             requests:
               cpu: 250m
-              memory: 256Mi
+              memory: 512Mi
             limits:
               cpu: "1"
-              memory: 1Gi
+              memory: 2Gi
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

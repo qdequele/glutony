@@ -3,8 +3,8 @@
 //! Every handler returns `Result<_, GatewayError>`; the [`IntoResponse`] impl turns the
 //! error into `{"error": "<message>", "code": "<snake_case>"}` with the status code from
 //! the plan (400 missing context / bad request, 401 unauthorized, 402 insufficient credits,
-//! 403 forbidden, 404 not found, 409 job already finished or name taken, 413 too large,
-//! 415 no pipeline for the MIME type, 422 invalid pipeline, 502 upstream, 503 lab
+//! 403 forbidden, 404 not found, 408 body stalled, 409 job already finished or name
+//! taken, 413 too large, 415 no pipeline for the MIME type, 422 invalid pipeline, 502 upstream, 503 lab
 //! unavailable or upload budget full, 500 internal). Messages never contain API keys:
 //! they are built from our own strings, from
 //! control-plane error bodies, or from transport errors that carry URLs but no
@@ -45,6 +45,9 @@ pub enum GatewayError {
     /// allows (503, with `Retry-After`).
     #[error("{0}")]
     Overloaded(String),
+    /// An ingest body stopped arriving, or arrived below the minimum rate (408).
+    #[error("{0}")]
+    RequestTimeout(String),
     /// Unknown pipeline, job or resource (404).
     #[error("{0}")]
     NotFound(String),
@@ -93,6 +96,7 @@ impl GatewayError {
             GatewayError::LabUnavailable(_) | GatewayError::Overloaded(_) => {
                 StatusCode::SERVICE_UNAVAILABLE
             }
+            GatewayError::RequestTimeout(_) => StatusCode::REQUEST_TIMEOUT,
             GatewayError::NotFound(_) => StatusCode::NOT_FOUND,
             GatewayError::AlreadyFinished(_) | GatewayError::Conflict(_) => StatusCode::CONFLICT,
             GatewayError::TooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
@@ -117,6 +121,7 @@ impl GatewayError {
             GatewayError::PaymentRequired(_) => "insufficient_credits",
             GatewayError::LabUnavailable(_) => "lab_unavailable",
             GatewayError::Overloaded(_) => "overloaded",
+            GatewayError::RequestTimeout(_) => "request_timeout",
             GatewayError::NotFound(_) => "not_found",
             GatewayError::AlreadyFinished(_) => "already_finished",
             GatewayError::Conflict(_) => "conflict",

@@ -9,8 +9,8 @@ use super::ingest::{
     BatchResponse, IngestResponse, PipelineSelection, check_index_uid, context_for, submit_batch,
     submit_one,
 };
-use super::{Query, QueryParams, check_pipeline_name, query_param, read_payload};
-use crate::context::resolve_request_context;
+use super::{Query, QueryParams, check_pipeline_name, query_param, receive_payload};
+use crate::context::{require_destination, resolve_request_context};
 use crate::error::GatewayError;
 use crate::extract::IngestPayload;
 use crate::state::AppState;
@@ -79,7 +79,12 @@ async fn ingest_with_pipeline_inner(
     };
     // The query parameter is known before the body is read.
     refuse_other(query_param(&query, "pipeline"))?;
-    let extracted = read_payload(&headers, &query, req).await?;
+    // So is whether the request has the destination this pipeline needs.
+    if !pipeline.pins_destination() {
+        require_destination(&pre)?;
+    }
+    // Held until the response is built.
+    let (extracted, _room) = receive_payload(&state, &headers, &query, req).await?;
     if query_param(&query, "pipeline").is_none() {
         refuse_other(extracted.pipeline.as_deref())?;
     }

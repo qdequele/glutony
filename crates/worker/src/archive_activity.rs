@@ -12,20 +12,22 @@
 //! recorded instead of leaving orphans behind.
 
 use std::cell::Cell;
-use std::sync::Arc;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use meili_ingest_archive::{ArchiveError, Event, Format, Limits};
-use meili_ingest_blob::{BlobError, BlobStore};
+use meili_ingest_blob::{BlobError, BlobStore, FetchPace};
 use meili_ingest_plugin_sdk::{
-    ARCHIVE_ISSUES_KEPT, ArchiveFileIssue, Blob, ForcedPipeline, JobGroup, JobStatus, MeiliContext,
-    PipelineDefinition, PipelineWorkflowInput, PluginError, PluginInput,
+    ARCHIVE_ISSUES_KEPT, ArchiveFileIssue, Blob, ContentRef, ForcedPipeline, JobGroup, JobStatus,
+    MeiliContext, MemoryLease, PipelineDefinition, PipelineWorkflowInput, PluginError, PluginInput,
 };
 use meili_ingest_router::{canonical_mime, detect_mime, mime_to_default_index};
 use serde::{Deserialize, Serialize};
 use temporalio_macros::activities;
+use temporalio_sdk::ApplicationFailure;
 use temporalio_sdk::activities::{ActivityContext, ActivityError};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
@@ -35,6 +37,40 @@ use crate::source_activity::SourceActivities;
 
 /// How often the expansion heartbeats while it works.
 const KEEPALIVE: Duration = Duration::from_secs(20);
+
+/// Tries of an expansion that started working, crashes included, before the archive
+/// job fails. Attempts that only found the worker busy do not count.
+pub const MAX_TRIES: u32 = 3;
+
+/// Archives downloaded at once by one worker, one per tenant. A download holds one
+/// upload part in memory and no place among the walks, so a slow host only delays its
+/// own tenant.
+const DOWNLOADS: usize = 3;
+
+/// Longest download of an archive: what the hour of its activity leaves for it when the
+/// rest is kept to expand it.
+const DOWNLOAD_DEADLINE: Duration = Duration::from_secs(45 * 60);
+
+/// Slowest download not given up before the deadline: about 17 KiB/s, below any link
+/// that could finish a large archive in time. Not for step inputs: like any other step, a
+/// slow download ends with the step's own timeout.
+const DOWNLOAD_PACE: FetchPace = FetchPace {
+    min_bytes: 1024 * 1024,
+    window: Duration::from_secs(60),
+    longest: DOWNLOAD_DEADLINE,
+};
+
+/// Wait before the second attempt of an archive that found the worker busy. Doubles
+/// with every attempt, up to [`BUSY_DELAY_MAX`].
+const BUSY_DELAY: Duration = Duration::from_secs(1);
+
+/// Longest such wait, before it is spread by half either way. Short, because a place
+/// stays empty while the tenant whose turn it is waits, and because the attempt may go
+/// to another worker, which leaves the turn unused on this one.
+const BUSY_DELAY_MAX: Duration = Duration::from_secs(8);
+
+/// How much later than announced a waiting tenant may come back and keep its turn.
+const TURN_GRACE: Duration = Duration::from_secs(2);
 
 /// Default of `ARCHIVE_INFLIGHT_MB`: the decompressed files one worker holds in memory
 /// at once, between the walk and the blob store.
@@ -112,6 +148,122 @@ impl InflightBudget {
     }
 }
 
+/// A few places shared by the archives of every tenant, one per tenant at a time. A
+/// refused archive does not wait inside: its tenant keeps a turn for when it comes back,
+/// and tenants take turns, however many archives each of them has.
+struct Gate {
+    places: usize,
+    state: Mutex<GateState>,
+}
+
+#[derive(Default)]
+struct GateState {
+    /// Tenants holding a place.
+    running: Vec<Option<String>>,
+    /// Tenants refused one, first come first served, and until when their turn is kept.
+    waiting: VecDeque<(Option<String>, Instant)>,
+}
+
+/// A place of a [`Gate`], held until dropped.
+struct Pass {
+    gate: Arc<Gate>,
+    tenant: Option<String>,
+}
+
+impl Gate {
+    fn new(places: usize) -> Arc<Self> {
+        Arc::new(Self {
+            places,
+            state: Mutex::default(),
+        })
+    }
+
+    fn state(&self) -> MutexGuard<'_, GateState> {
+        // Nothing panics while holding it, and the state is whole at every step.
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Take a place for `tenant` if one is free and no other tenant is ahead for it.
+    /// Otherwise the tenant is expected back in `retry_in`.
+    fn try_enter(self: &Arc<Self>, tenant: &Option<String>, retry_in: Duration) -> Option<Pass> {
+        let mut state = self.state();
+        if state.running.contains(tenant) {
+            return None;
+        }
+        let now = Instant::now();
+        state.waiting.retain(|(_, until)| *until > now);
+        let turn = state.waiting.iter().position(|(t, _)| t == tenant);
+        let ahead = turn.unwrap_or(state.waiting.len());
+        if state.running.len() + ahead < self.places {
+            if let Some(turn) = turn {
+                state.waiting.remove(turn);
+            }
+            state.running.push(tenant.clone());
+            return Some(Pass {
+                gate: Arc::clone(self),
+                tenant: tenant.clone(),
+            });
+        }
+        let until = now + retry_in + TURN_GRACE;
+        match turn {
+            Some(turn) => state.waiting[turn].1 = until,
+            None => state.waiting.push_back((tenant.clone(), until)),
+        }
+        None
+    }
+}
+
+impl Drop for Pass {
+    fn drop(&mut self) {
+        let mut state = self.gate.state();
+        if let Some(i) = state.running.iter().position(|t| *t == self.tenant) {
+            state.running.swap_remove(i);
+        }
+    }
+}
+
+/// Why an expansion did not produce a manifest.
+#[derive(Debug)]
+pub enum ExpandError {
+    /// The worker has no room for it now. Nothing was lost: try again later.
+    Busy(String),
+    /// It failed.
+    Failed(PluginError),
+}
+
+impl From<PluginError> for ExpandError {
+    fn from(e: PluginError) -> Self {
+        Self::Failed(e)
+    }
+}
+
+/// The memory an archive takes while it is walked, given back once this is dropped.
+struct Walking(MemoryLease);
+
+impl Drop for Walking {
+    fn drop(&mut self) {
+        self.0.shrink(u64::MAX);
+    }
+}
+
+/// Heartbeat details of an expansion, handed to its next attempt.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct ExpandProgress {
+    /// Tries that started working, the running one included.
+    tries: u32,
+}
+
+/// When an archive that found the worker busy comes back: later and later, and not all
+/// at once.
+fn busy_delay(job_id: Uuid, attempt: u32) -> Duration {
+    let doublings = attempt.saturating_sub(1).min(16);
+    let delay = BUSY_DELAY
+        .saturating_mul(1 << doublings)
+        .min(BUSY_DELAY_MAX);
+    let spread = Uuid::new_v5(&job_id, &attempt.to_be_bytes()).as_bytes()[0];
+    delay / 2 + delay * u32::from(spread) / 255
+}
+
 /// Shared state of the archive activities.
 pub struct ArchiveActivities {
     /// Control plane access, blob store and default index (shared with the source
@@ -119,9 +271,12 @@ pub struct ArchiveActivities {
     pub base: SourceActivities,
     /// Bounds on one archive.
     pub limits: Limits,
-    /// One expansion at a time on this worker: each holds its whole archive in memory
-    /// while it walks it.
-    expansions: Arc<Semaphore>,
+    /// Archives being copied from a URL or an object ref to the blob store.
+    downloads: Arc<Gate>,
+    /// One walk at a time on this worker: each holds its whole archive in memory.
+    walks: Arc<Gate>,
+    /// Longest download of an archive.
+    download_deadline: Duration,
     /// Decompressed files held in memory at once.
     budget: Arc<InflightBudget>,
     /// Tests: counts the bytes of each file the walk hands over, measured apart from
@@ -141,7 +296,9 @@ impl ArchiveActivities {
         Self {
             base,
             limits,
-            expansions: Arc::new(Semaphore::new(1)),
+            downloads: Gate::new(DOWNLOADS),
+            walks: Gate::new(1),
+            download_deadline: DOWNLOAD_DEADLINE,
             budget,
             #[cfg(test)]
             live_files: None,
@@ -318,6 +475,15 @@ pub fn manifest_key(job_id: Uuid) -> String {
     BlobStore::staged_key(job_id, "archive/manifest.json")
 }
 
+/// Blob-store keys of the copy of an archive named by URL or object ref, and of the
+/// reference written once that copy is complete.
+fn download_keys(job_id: Uuid) -> [String; 2] {
+    [
+        BlobStore::staged_key(job_id, "archive/source"),
+        BlobStore::staged_key(job_id, "archive/source.json"),
+    ]
+}
+
 fn basename(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
@@ -341,10 +507,20 @@ fn from_archive_error(e: ArchiveError) -> PluginError {
 
 fn from_blob_error(what: &str, e: BlobError) -> PluginError {
     match e {
+        BlobError::Memory(e) => e,
         BlobError::Blocked(_) | BlobError::Rejected(_) => {
             PluginError::NonRetryable(format!("{what}: {e}"))
         }
         other => PluginError::Retryable(format!("{what}: {other}")),
+    }
+}
+
+/// An error of reading the archive itself. A worker whose memory is taken by other
+/// steps is busy, like one expanding another archive.
+fn from_fetch_error(e: BlobError) -> ExpandError {
+    match e {
+        BlobError::Memory(PluginError::Retryable(why)) => ExpandError::Busy(why),
+        e => ExpandError::Failed(from_blob_error("fetching the archive", e)),
     }
 }
 
@@ -375,33 +551,159 @@ pub fn file_index(
 }
 
 impl ArchiveActivities {
-    /// Read, stage and list every file of the archive.
+    /// Read, stage and list every file of the archive, waiting here for its turn.
     pub async fn expand(
         &self,
         input: &ExpandArchiveInput,
     ) -> Result<ExpandArchiveOutput, PluginError> {
-        // Taken before the archive is read into memory: expansions waiting their turn
-        // hold nothing.
-        let expansion = Arc::clone(&self.expansions)
-            .acquire_owned()
-            .await
-            .expect("the expansion semaphore is never closed");
-        let blob = match &input.input {
+        const POLL: Duration = Duration::from_secs(1);
+        loop {
+            match self.try_expand(input, POLL).await {
+                Ok(out) => return Ok(out),
+                Err(ExpandError::Failed(e)) => return Err(e),
+                Err(ExpandError::Busy(why)) => {
+                    tracing::debug!(job_id = %input.job_id, why, "the archive waits for its turn");
+                    tokio::time::sleep(POLL).await;
+                }
+            }
+        }
+    }
+
+    /// Copy an archive named by URL or object ref to the blob store, unless an earlier
+    /// attempt did. Bounded in time and in memory, so one slow host cannot hold what
+    /// other archives need.
+    async fn download(
+        &self,
+        input: &ExpandArchiveInput,
+        r: &ContentRef,
+        retry_in: Duration,
+    ) -> Result<ContentRef, ExpandError> {
+        let [key, marker] = download_keys(input.job_id);
+        match self.blob().get(&marker).await {
+            Ok(bytes) => {
+                if let Ok(staged) = serde_json::from_slice(&bytes) {
+                    return Ok(staged);
+                }
+            }
+            Err(BlobError::NotFound(_)) => {}
+            Err(e) => return Err(from_fetch_error(e)),
+        }
+        let _place = self
+            .downloads
+            .try_enter(&input.tenant_id, retry_in)
+            .ok_or_else(|| ExpandError::Busy("other archives are being downloaded".into()))?;
+        let store = self
+            .blob()
             // A tenant's archive is not told the fetch allowlist; a standalone one is.
-            PluginInput::Ref(r) => self
-                .blob()
-                .with_guard_disclosure(input.tenant_id.is_none())
-                .fetch_ref(r, &self.base.http)
-                .await
-                .map_err(|e| from_blob_error("fetching the archive", e))?,
-            PluginInput::Bytes(b) => b.clone(),
+            .with_guard_disclosure(input.tenant_id.is_none())
+            .with_memory(self.base.memory.lease(Arc::default()))
+            .with_fetch_pace(DOWNLOAD_PACE);
+        let staged = tokio::time::timeout(
+            self.download_deadline,
+            store.spool_ref(r, &self.base.http, &key),
+        )
+        .await
+        .map_err(|_| {
+            PluginError::Retryable(format!(
+                "fetching the archive: not finished after {} s; upload it instead of naming a \
+                 URL if its host is slow",
+                self.download_deadline.as_secs()
+            ))
+        })?
+        .map_err(from_fetch_error)?;
+        // Written last: the copy is complete once this names it.
+        let bytes = serde_json::to_vec(&staged)
+            .map_err(|e| PluginError::NonRetryable(format!("archive reference: {e}")))?;
+        self.blob()
+            .put(&marker, bytes.into())
+            .await
+            .map_err(from_fetch_error)?;
+        Ok(staged)
+    }
+
+    /// Read, stage and list every file of the archive, or say at once that the worker is
+    /// busy: the caller is then expected back in `retry_in`.
+    pub async fn try_expand(
+        &self,
+        input: &ExpandArchiveInput,
+        retry_in: Duration,
+    ) -> Result<ExpandArchiveOutput, ExpandError> {
+        let mut downloaded = false;
+        let archive = match &input.input {
+            PluginInput::Ref(r @ ContentRef::Staged { .. }) => PluginInput::Ref(r.clone()),
+            PluginInput::Ref(r) => {
+                downloaded = true;
+                PluginInput::Ref(self.download(input, r, retry_in).await?)
+            }
+            other => other.clone(),
+        };
+        // Taken before the archive is read into memory, and never while waiting for
+        // someone else's server: what is left to read is in the blob store.
+        let place = self
+            .walks
+            .try_enter(&input.tenant_id, retry_in)
+            .ok_or_else(|| ExpandError::Busy("another archive is being expanded".into()))?;
+        let key = Uuid::new_v5(&input.job_id, b"archive");
+        let memory =
+            self.base
+                .memory
+                .lease_with_turn(key, 0, Arc::default(), Duration::from_secs(5));
+        // An archive that finds no memory comes back like one that finds no place.
+        let busy = |e: PluginError| match e {
+            PluginError::Retryable(why) if memory.was_refused() => {
+                memory.comes_back_in(retry_in);
+                ExpandError::Busy(why)
+            }
+            e => ExpandError::Failed(e),
+        };
+        memory.book().map_err(busy)?;
+        let blob = match archive {
+            PluginInput::Ref(r) => {
+                let store = self.blob().with_memory(memory.clone());
+                let read = store.fetch_ref(&r, &self.base.http);
+                match tokio::time::timeout(self.download_deadline, read).await {
+                    Ok(read) => read.map_err(|e| match e {
+                        BlobError::Memory(e) => busy(e),
+                        e => from_fetch_error(e),
+                    })?,
+                    Err(_) => {
+                        return Err(ExpandError::Failed(PluginError::Retryable(
+                            "reading the archive from the blob store: timeout".into(),
+                        )));
+                    }
+                }
+            }
+            PluginInput::Bytes(b) => b,
             other => {
-                return Err(PluginError::NonRetryable(format!(
+                return Err(ExpandError::Failed(PluginError::NonRetryable(format!(
                     "an archive job needs a file, got {:?} input",
                     other.kind()
-                )));
+                ))));
             }
         };
+        let out = self
+            .expand_blob(input.job_id, blob, (place, Walking(memory.clone())))
+            .await
+            .map_err(busy)?;
+        if downloaded {
+            // The files are staged: the copy they came from is not read again.
+            for key in download_keys(input.job_id).iter().rev() {
+                if let Err(e) = self.blob().delete(key).await {
+                    tracing::debug!(job_id = %input.job_id, error = %e, "archive copy not deleted");
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Walk the archive in `blob`, stage its files and write their manifest. `held` is
+    /// what the archive holds while it is in memory: let go once the walk is done.
+    async fn expand_blob(
+        &self,
+        archive_job_id: Uuid,
+        blob: Blob,
+        held: (Pass, Walking),
+    ) -> Result<ExpandArchiveOutput, PluginError> {
         // Magic bytes first: a URL can be named `.zip` and serve a tarball.
         let format = Format::sniff(&blob.data)
             .or_else(|| Format::from_mime(canonical_mime(&blob.mime)))
@@ -428,7 +730,7 @@ impl ArchiveActivities {
         let live_files = self.live_files.clone();
         let walker = tokio::task::spawn_blocking(move || {
             // The walk holds the archive: the next expansion starts once it is done.
-            let _expansion = expansion;
+            let _held = held;
             let abandoned = || "the archive expansion was abandoned".to_string();
             // The reservation of the file being decompressed, until its event.
             let pending: Cell<Option<Reservation>> = Cell::new(None);
@@ -481,7 +783,7 @@ impl ArchiveActivities {
         while let Some((event, _reservation)) = rx.recv().await {
             match event {
                 Walked::File { path, data, mime } => {
-                    let job_id = file_job_id(input.job_id, entries.len());
+                    let job_id = file_job_id(archive_job_id, entries.len());
                     // Always staged: bytes never enter workflow history. The full path
                     // is the filename, so documents keep their folder and two `a.pdf`
                     // in different folders get different ids.
@@ -517,7 +819,7 @@ impl ArchiveActivities {
             .map_err(|e| PluginError::Retryable(format!("archive expansion crashed: {e}")))?
             .map_err(from_archive_error)?;
 
-        let manifest = manifest_key(input.job_id);
+        let manifest = manifest_key(archive_job_id);
         let bytes = serde_json::to_vec(&entries)
             .map_err(|e| PluginError::NonRetryable(format!("archive manifest: {e}")))?;
         self.blob()
@@ -525,7 +827,7 @@ impl ArchiveActivities {
             .await
             .map_err(|e| from_blob_error("writing the archive manifest", e))?;
         tracing::info!(
-            job_id = %input.job_id,
+            job_id = %archive_job_id,
             files = entries.len(),
             skipped,
             decompressed_bytes = summary.decompressed_bytes,
@@ -750,6 +1052,38 @@ impl ArchiveActivities {
     }
 }
 
+/// Tries the earlier attempts of this activity recorded. None for the details of a
+/// worker that did not count them.
+fn previous_tries(ctx: &ActivityContext) -> u32 {
+    match ctx.heartbeat_details().deserialize::<serde_json::Value>() {
+        Ok(details) => {
+            details
+                .and_then(|d| serde_json::from_value::<ExpandProgress>(d).ok())
+                .unwrap_or_default()
+                .tries
+        }
+        Err(e) => {
+            tracing::debug!(error = %e, "ignoring undecodable heartbeat details");
+            0
+        }
+    }
+}
+
+async fn heartbeat(ctx: &ActivityContext, progress: ExpandProgress) {
+    if let Err(e) = ctx.record_heartbeat(progress).await {
+        tracing::debug!(error = %e, "archive heartbeat failed");
+    }
+}
+
+/// A failure Temporal retries after `delay`, whatever the retry policy says.
+fn retry_in(message: String, delay: Duration) -> ActivityError {
+    ActivityError::application(
+        ApplicationFailure::builder(anyhow::anyhow!(message))
+            .next_retry_delay(delay)
+            .build(),
+    )
+}
+
 #[activities]
 impl ArchiveActivities {
     /// Read the archive, stage its files and write their manifest.
@@ -759,21 +1093,71 @@ impl ArchiveActivities {
         ctx: ActivityContext,
         input: ExpandArchiveInput,
     ) -> Result<ExpandArchiveOutput, ActivityError> {
+        // Scheduled by a worker that limited the attempts: one that only found this
+        // worker busy would use up one of the few it has, so it waits here instead.
+        let limited = ctx
+            .info()
+            .retry_policy
+            .as_ref()
+            .is_some_and(|p| p.maximum_attempts() > 0);
+        let before = previous_tries(&ctx);
+        let progress = ExpandProgress { tries: before + 1 };
+        if !limited && before >= MAX_TRIES {
+            return Err(to_activity_error(PluginError::NonRetryable(format!(
+                "the archive could not be expanded: the worker stopped during each of its \
+                 {MAX_TRIES} tries"
+            ))));
+        }
+        // Recorded first, so that a try which takes the worker down is counted.
+        heartbeat(&ctx, progress).await;
         let hb = ctx.clone();
         let keepalive = tokio::spawn(async move {
             let mut tick = tokio::time::interval(KEEPALIVE);
             tick.tick().await;
             loop {
                 tick.tick().await;
-                if let Err(e) = hb.record_heartbeat("expanding".to_string()).await {
-                    tracing::debug!(error = %e, "archive heartbeat failed");
-                }
+                heartbeat(&hb, progress).await;
             }
         });
+        let delay = busy_delay(input.job_id, ctx.info().attempt);
         // Cancellation reaches an activity through its heartbeats.
-        let result = self.expand_unless(&input, ctx.cancelled()).await;
+        let result = if limited {
+            self.expand_unless(&input, ctx.cancelled())
+                .await
+                .map_err(ExpandError::Failed)
+        } else {
+            tokio::select! {
+                biased;
+                () = ctx.cancelled() => Err(ExpandError::Failed(PluginError::Cancelled)),
+                expanded = self.try_expand(&input, delay) => expanded,
+            }
+        };
         keepalive.abort();
-        result.map_err(to_activity_error)
+        // Ended for sure, or it could overwrite what is recorded below.
+        let _ = keepalive.await;
+        match result {
+            Ok(out) => Ok(out),
+            Err(ExpandError::Busy(why)) => {
+                // Waiting for its turn is not a try.
+                heartbeat(&ctx, ExpandProgress { tries: before }).await;
+                Err(retry_in(
+                    format!("waiting to expand the archive: {why}"),
+                    delay,
+                ))
+            }
+            Err(ExpandError::Failed(PluginError::Retryable(why))) if !limited => {
+                if progress.tries >= MAX_TRIES {
+                    return Err(to_activity_error(PluginError::NonRetryable(format!(
+                        "{why} (given up after {MAX_TRIES} tries)"
+                    ))));
+                }
+                // 10 s, then 30 s. Not the policy's backoff, which counts the attempts
+                // spent waiting too.
+                let delay = Duration::from_secs(10) * 3u32.pow(before);
+                Err(retry_in(why, delay))
+            }
+            Err(ExpandError::Failed(e)) => Err(to_activity_error(e)),
+        }
     }
 
     /// Route one page of the manifest into child jobs.
@@ -800,7 +1184,7 @@ impl ArchiveActivities {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use meili_ingest_plugin_sdk::{ContentRef, PipelineTrigger, StepDefinition};
+    use meili_ingest_plugin_sdk::{MemoryPool, PipelineTrigger, StepDefinition};
     use std::io::Write;
     use wiremock::matchers::{body_partial_json, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -1399,7 +1783,7 @@ mod tests {
             tokio::time::sleep(self.delay).await;
             let fail = self
                 .failing
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
                 .is_ok();
             // An archive's files are staged under `jobs/<file job>/input/`.
             let file = location.as_ref().contains("/input/");
@@ -1531,7 +1915,8 @@ mod tests {
             2 * MIB as u64,
         ));
         // Another expansion is running.
-        let running = Arc::clone(&a.expansions).acquire_owned().await.unwrap();
+        let other = Some("other".to_string());
+        let running = a.walks.try_enter(&other, Duration::ZERO).unwrap();
         let waiting = tokio::spawn({
             let a = Arc::clone(&a);
             async move { a.expand(&mib_files_input(mib_files_zip(1))).await }
@@ -1635,5 +2020,295 @@ mod tests {
             })
             .await
             .unwrap();
+    }
+
+    // ----- one tenant cannot stall the others -----
+
+    fn tenant(name: &str) -> Option<String> {
+        Some(name.to_string())
+    }
+
+    #[test]
+    fn a_gate_lets_tenants_take_turns() {
+        let soon = Duration::from_secs(1);
+        let gate = Gate::new(1);
+        let [a, b, c] = ["a", "b", "c"].map(tenant);
+        let running = gate.try_enter(&a, soon).unwrap();
+        // Another archive of the running tenant gets no turn ahead of the others.
+        assert!(gate.try_enter(&a, soon).is_none());
+        assert!(gate.try_enter(&b, soon).is_none());
+        assert!(gate.try_enter(&c, soon).is_none());
+        drop(running);
+        assert!(gate.try_enter(&a, soon).is_none(), "b is ahead");
+        assert!(gate.try_enter(&c, soon).is_none(), "b is ahead");
+        let running = gate.try_enter(&b, soon).unwrap();
+        assert!(gate.try_enter(&b, soon).is_none());
+        drop(running);
+        let running = gate.try_enter(&c, soon).unwrap();
+        drop(running);
+        assert!(gate.try_enter(&a, soon).is_some());
+    }
+
+    #[test]
+    fn a_gate_forgets_a_tenant_that_does_not_come_back() {
+        let gate = Gate::new(1);
+        let running = gate.try_enter(&tenant("a"), Duration::ZERO).unwrap();
+        assert!(gate.try_enter(&tenant("b"), Duration::ZERO).is_none());
+        drop(running);
+        // Its turn has passed.
+        gate.state().waiting[0].1 = Instant::now();
+        assert!(gate.try_enter(&tenant("a"), Duration::ZERO).is_some());
+    }
+
+    #[test]
+    fn one_tenant_holds_one_place_of_a_gate() {
+        let gate = Gate::new(3);
+        let _a = gate.try_enter(&tenant("a"), Duration::ZERO).unwrap();
+        assert!(gate.try_enter(&tenant("a"), Duration::ZERO).is_none());
+        let _b = gate.try_enter(&tenant("b"), Duration::ZERO).unwrap();
+        let _c = gate.try_enter(&tenant("c"), Duration::ZERO).unwrap();
+        assert!(gate.try_enter(&tenant("d"), Duration::ZERO).is_none());
+    }
+
+    #[test]
+    fn a_busy_worker_is_asked_again_later_and_later() {
+        let job = Uuid::new_v4();
+        for (attempt, base) in [(1, 1), (2, 2), (3, 4), (6, 8), (u32::MAX, 8)] {
+            let delay = busy_delay(job, attempt);
+            let base = Duration::from_secs(base);
+            assert!(delay >= base / 2 && delay <= base * 3 / 2, "{delay:?}");
+        }
+    }
+
+    /// A server that announces an archive, sends a little of it and stalls.
+    async fn stalled_server() -> String {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut open = Vec::new();
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let head = b"HTTP/1.1 200 OK\r\ncontent-length: 1000000\r\n\r\nPK";
+                let _ = socket.write_all(head).await;
+                open.push(socket);
+            }
+        });
+        base
+    }
+
+    fn url_input(url: String, tenant_id: Option<String>) -> ExpandArchiveInput {
+        ExpandArchiveInput {
+            job_id: Uuid::new_v4(),
+            input: PluginInput::Ref(ContentRef::Url {
+                url,
+                mime: None,
+                filename: None,
+            }),
+            tenant_id,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stalled_download_does_not_stop_another_tenants_archive() {
+        let a = Arc::new(activities("http://unused"));
+        let base = stalled_server().await;
+        let slow = tokio::spawn({
+            let a = Arc::clone(&a);
+            async move {
+                a.expand(&url_input(format!("{base}/a.zip"), tenant("slow")))
+                    .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while a.downloads.state().running.is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the slow download starts");
+
+        let job_id = Uuid::new_v4();
+        let input = ExpandArchiveInput {
+            job_id,
+            input: staged_archive(&a, job_id, zip_of(&[("a.txt", b"a")])).await,
+            tenant_id: tenant("other"),
+        };
+        let out = tokio::time::timeout(Duration::from_secs(10), a.expand(&input))
+            .await
+            .expect("not held up by the download")
+            .unwrap();
+        assert_eq!(out.files, 1);
+        assert!(!slow.is_finished());
+        slow.abort();
+    }
+
+    #[tokio::test]
+    async fn a_download_has_a_deadline() {
+        let mut a = activities("http://unused");
+        a.download_deadline = Duration::from_millis(200);
+        let input = url_input(stalled_server().await, None);
+        let err = tokio::time::timeout(Duration::from_secs(10), a.expand(&input))
+            .await
+            .expect("given up")
+            .unwrap_err();
+        assert!(err.is_retryable(), "{err}");
+        assert!(err.to_string().contains("not finished after"), "{err}");
+        assert!(a.downloads.state().running.is_empty(), "the place is free");
+    }
+
+    #[tokio::test]
+    async fn an_archive_waiting_to_be_walked_is_downloaded_once() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/q3.zip"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_bytes(zip_of(&[("a.txt", b"a".as_slice())])),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let a = activities("http://unused");
+        let input = url_input(format!("{}/q3.zip?sig=1", server.uri()), tenant("t"));
+        let walking = a.walks.try_enter(&tenant("other"), Duration::ZERO).unwrap();
+        for _ in 0..2 {
+            let busy = a.try_expand(&input, Duration::ZERO).await;
+            assert!(matches!(busy, Err(ExpandError::Busy(_))), "{busy:?}");
+        }
+        drop(walking);
+        let out = a.try_expand(&input, Duration::ZERO).await.unwrap();
+        assert_eq!(out.files, 1);
+        // The files keep the archive's origin, and its copy is gone.
+        let manifest = a.blob().get(&out.manifest).await.unwrap();
+        let entries: Vec<ManifestEntry> = serde_json::from_slice(&manifest).unwrap();
+        let PluginInput::Ref(ContentRef::Staged { origin, .. }) = &entries[0].input else {
+            panic!("{entries:?}");
+        };
+        assert_eq!(origin, &Some(format!("{}/q3.zip", server.uri())));
+        for key in download_keys(input.job_id) {
+            assert!(a.blob().get(&key).await.is_err(), "{key}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_archive_is_counted_in_the_worker_memory_until_it_is_walked() {
+        let pool = MemoryPool::with_wait(10_000, Duration::from_millis(50));
+        let mut a = activities("http://unused");
+        a.base.memory = pool.clone();
+        let job_id = Uuid::new_v4();
+        let mut data = zip_of(&[("a.txt", b"a")]);
+        // A zip may start with anything: make it 6,000 bytes.
+        data.splice(0..0, vec![0u8; 6000 - data.len()]);
+        let input = ExpandArchiveInput {
+            job_id,
+            input: staged_archive(&a, job_id, data).await,
+            tenant_id: None,
+        };
+        // A step holds half the worker's budget.
+        let step = pool.lease(Arc::default());
+        step.grow(5_000).await.unwrap();
+        let full = a.try_expand(&input, Duration::ZERO).await;
+        assert!(matches!(full, Err(ExpandError::Busy(_))), "{full:?}");
+        assert!(a.walks.state().running.is_empty(), "the place is free");
+        drop(step);
+        a.try_expand(&input, Duration::ZERO).await.unwrap();
+        assert_eq!(pool.used(), 0);
+    }
+
+    // ----- attempts -----
+
+    /// One attempt of `expand_archive`: its result and the tries it heartbeated.
+    async fn attempt(
+        a: ArchiveActivities,
+        input: ExpandArchiveInput,
+        details: Option<serde_json::Value>,
+        maximum_attempts: u32,
+    ) -> (Result<ExpandArchiveOutput, ApplicationFailure>, Vec<u32>) {
+        use temporalio_sdk::testing::{
+            ActivityEnvironment, ActivityEnvironmentError, TestActivityInfoOptions,
+        };
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&sent);
+        let mut env = ActivityEnvironment::builder_with_default();
+        if let Some(details) = details {
+            env = env.heartbeat_details(details).unwrap();
+        }
+        let policy = temporalio_common::RetryPolicy::builder()
+            .maximum_attempts(maximum_attempts)
+            .build();
+        let env = env
+            .info(
+                TestActivityInfoOptions::builder()
+                    .deadline(None)
+                    .retry_policy(policy)
+                    .build(),
+            )
+            .on_heartbeat(move |d| {
+                let d = d.downcast::<ExpandProgress>().unwrap();
+                sink.lock().unwrap().push(d.tries);
+            })
+            .register_activities(a)
+            .build();
+        let result = match env.run(ArchiveActivities::expand_archive, input).await {
+            Ok(out) => Ok(out),
+            Err(ActivityEnvironmentError::Activity(ActivityError::Application(f))) => Err(*f),
+            Err(other) => panic!("{other:?}"),
+        };
+        let sent = sent.lock().unwrap().clone();
+        (result, sent)
+    }
+
+    fn tries(n: u32) -> Option<serde_json::Value> {
+        Some(serde_json::json!({ "tries": n }))
+    }
+
+    #[tokio::test]
+    async fn an_archive_that_finds_the_worker_busy_gives_its_slot_back() {
+        let a = activities("http://unused");
+        let _walking = a.walks.try_enter(&tenant("other"), Duration::ZERO).unwrap();
+        let run = attempt(a, mib_files_input(zip_of(&[("a.txt", b"a")])), tries(2), 0);
+        let (result, sent) = tokio::time::timeout(Duration::from_secs(10), run)
+            .await
+            .expect("it does not wait in the activity");
+        let failure = result.unwrap_err();
+        assert!(!failure.is_non_retryable());
+        let delay = failure.next_retry_delay().expect("it says when to retry");
+        assert!(delay >= BUSY_DELAY / 2, "{delay:?}");
+        // It is not one of the three tries.
+        assert_eq!(sent, [3, 2]);
+    }
+
+    #[tokio::test]
+    async fn an_archive_is_tried_three_times() {
+        let failing = || failing_activities(Duration::ZERO, mib_limits(), MIB as u64, 1);
+        let input = || mib_files_input(mib_files_zip(1));
+        // What a worker that did not count left behind.
+        let old = Some(serde_json::json!("expanding"));
+        for (before, details, delay) in [(0, None, 10), (0, old, 10), (1, tries(1), 30)] {
+            let (result, sent) = attempt(failing(), input(), details, 0).await;
+            let failure = result.unwrap_err();
+            assert!(!failure.is_non_retryable());
+            assert_eq!(failure.next_retry_delay(), Some(Duration::from_secs(delay)));
+            assert_eq!(sent, [before + 1]);
+        }
+        let (result, _) = attempt(failing(), input(), tries(2), 0).await;
+        assert!(result.unwrap_err().is_non_retryable());
+        // Three tries that never came to an end: the worker went down with each.
+        let (result, sent) = attempt(activities("http://unused"), input(), tries(3), 0).await;
+        assert!(result.unwrap_err().is_non_retryable());
+        assert!(sent.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_expansion_with_limited_attempts_waits_in_place() {
+        // Scheduled before attempts were unlimited: ending one here would burn it.
+        let a = activities("http://unused");
+        let walking = a.walks.try_enter(&tenant("other"), Duration::ZERO).unwrap();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            drop(walking);
+        });
+        let input = mib_files_input(zip_of(&[("a.txt", b"a")]));
+        let (result, _) = attempt(a, input, None, 3).await;
+        assert_eq!(result.unwrap().files, 1);
     }
 }

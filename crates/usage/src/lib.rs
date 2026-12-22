@@ -83,8 +83,11 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod bound;
 pub mod clickhouse;
 pub mod lab;
+
+pub use bound::{MAX_REPORT_BYTES, bound_steps, short_name};
 
 use std::fmt;
 use std::sync::Arc;
@@ -119,6 +122,9 @@ pub const ENV_TIMEOUT_SECS: &str = "TINYBIRD_TIMEOUT_SECS";
 
 /// Maximum number of characters kept from an error message or a response body.
 pub const MAX_ERROR_CHARS: usize = 512;
+
+/// Maximum number of characters [`clean_error`] keeps.
+pub const MAX_JOB_ERROR_CHARS: usize = 1000;
 
 /// Attempt number stamped on step rows.
 ///
@@ -393,6 +399,39 @@ pub struct JobUsageInput {
     pub group: Option<JobGroup>,
 }
 
+impl JobUsageInput {
+    /// The same job with every error text passed through [`clean_error`].
+    pub fn with_clean_errors(mut self) -> Self {
+        self.error = self.error.as_deref().map(clean_error);
+        for step in &mut self.steps {
+            step.error = step.error.as_deref().map(clean_error);
+        }
+        self
+    }
+}
+
+/// An error text safe to record: without U+0000, which Postgres stores neither in
+/// `text` nor in `jsonb`, and at most [`MAX_JOB_ERROR_CHARS`] characters.
+///
+/// The text can come from a tenant (a script's `throw`) and be as large as a document,
+/// while a job's usage report carries one per step in one Temporal payload, capped at
+/// 2 MB ([`JobUsageInput::bounded`] bounds the whole). A long text loses its middle, not its end: some errors end with what the
+/// `reason` codes are read from (`GET <long signed URL>: status 403`). Pure and
+/// idempotent, so workflow code can call it.
+pub fn clean_error(text: &str) -> String {
+    const CUT: &str = " [...] ";
+    const TAIL: usize = 200;
+    const HEAD: usize = MAX_JOB_ERROR_CHARS - TAIL - CUT.len();
+    let text = text.replace('\0', "");
+    let chars = text.chars().count();
+    if chars <= MAX_JOB_ERROR_CHARS {
+        return text;
+    }
+    let head = truncate_chars(&text, HEAD);
+    let tail: String = text.chars().skip(chars - TAIL).collect();
+    format!("{head}{CUT}{tail}")
+}
+
 /// Build every usage row for one finished job: one row per step (in execution order)
 /// followed by one job row.
 ///
@@ -449,9 +488,10 @@ pub fn events_for_job(input: &JobUsageInput) -> Vec<UsageEvent> {
 /// The documents of a job that reached Meilisearch: the job row's `documents_out`
 /// (rolled up as `documents_indexed`) and the Lab's `documents` unit.
 ///
-/// It is the sum over the succeeded [`INDEXER_PLUGIN`] steps, whatever the job status:
-/// a job cancelled before its indexer ran wrote nothing, and one cancelled (or failed)
-/// after it did write those documents. Only when no indexer step ran at all and the
+/// It is the sum over the [`INDEXER_PLUGIN`] steps, whatever the status of the job or of
+/// the step: a job cancelled before its indexer ran wrote nothing, and one cancelled (or
+/// failed) after it did write those documents. The row of an indexer step that failed
+/// half way counts the documents Meilisearch had accepted by then. Only when no indexer step ran at all and the
 /// job succeeded is it the final step's output, for a pipeline that does not index.
 /// `steps` holds only the steps that ran, so a cancelled or failed job without an
 /// indexer step reports 0 rather than an intermediate step's count.
@@ -463,7 +503,6 @@ pub fn documents_indexed(input: &JobUsageInput) -> u64 {
         .peekable();
     if indexers.peek().is_some() {
         return indexers
-            .filter(|s| s.status == JobStatus::Succeeded)
             .map(|s| s.document_count as u64)
             .fold(0, u64::saturating_add);
     }
@@ -1628,6 +1667,47 @@ mod tests {
         second.document_count = 7;
         input.steps.push(second);
         assert_eq!(events_for_job(&input).last().unwrap().documents_out, 12);
+    }
+
+    /// Meilisearch accepted 40 documents, then the step failed (a rejected batch, a task
+    /// past its timeout): they are in the index, so they are counted.
+    #[test]
+    fn a_failed_indexer_step_still_counts_what_it_wrote() {
+        let mut input = job_input();
+        input.status = JobStatus::Failed;
+        let mut index = step(
+            "index",
+            INDEXER_PLUGIN,
+            JobStatus::Failed,
+            UsageUnits::none(),
+        );
+        index.document_count = 40;
+        input.steps.push(index);
+        assert_eq!(documents_indexed(&input), 40);
+        assert_eq!(events_for_job(&input).last().unwrap().documents_out, 40);
+        input.steps[2].status = JobStatus::Cancelled;
+        assert_eq!(documents_indexed(&input), 40);
+    }
+
+    #[test]
+    fn an_error_is_cleaned_of_what_cannot_be_stored() {
+        assert_eq!(clean_error("boom"), "boom");
+        assert_eq!(clean_error("a\0b\0"), "ab");
+        // Two bytes per character: the cap counts characters and never splits one.
+        let long = format!("GET {}: status 403", "é".repeat(2_000_000));
+        let cleaned = clean_error(&long);
+        assert_eq!(cleaned.chars().count(), MAX_JOB_ERROR_CHARS);
+        assert!(cleaned.starts_with("GET é"), "{cleaned}");
+        assert!(cleaned.ends_with("é: status 403"), "{cleaned}");
+        assert_eq!(clean_error(&cleaned), cleaned, "idempotent");
+
+        let mut input = job_input();
+        input.error = Some("job\0".into());
+        input.steps[1].error = Some("step\0".into());
+        let clean = input.with_clean_errors();
+        assert_eq!(clean.error.as_deref(), Some("job"));
+        assert_eq!(clean.steps[0].error, None);
+        assert_eq!(clean.steps[1].error.as_deref(), Some("step"));
     }
 
     #[test]

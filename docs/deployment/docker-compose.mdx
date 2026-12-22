@@ -117,7 +117,8 @@ under `/usr/local/bin/`.
 
 - **`gateway` restarts with connection refused** — the control plane is still
   compiling. `docker compose logs -f control-plane`.
-- **Uploads fail with 413** — raise `MAX_UPLOAD_MB` on the gateway.
+- **Uploads fail with 413** — raise `MAX_UPLOAD_MB` on the gateway, or
+  `MAX_JSON_DECODED_MB` when the error names it.
 - **LLM steps fail with `plugin llm_enricher unavailable`** — `LLM_API_KEY`
   is not set in the `worker-general` environment.
 - **Reset everything** — `docker compose down -v` also deletes the Postgres,

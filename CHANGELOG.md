@@ -6,7 +6,54 @@ Releases are tagged `vX.Y.Z` and build `ghcr.io/qdequele/glutony:X.Y.Z`.
 
 ## [Unreleased]
 
+### Security
+- One small or malformed file no longer exhausts a worker or the gateway that easily. PDF,
+  Word, PowerPoint, spreadsheet, HTML, Markdown, CSV, JSON, Avro, Parquet, MessagePack
+  and media files are measured before and while they are decoded, against
+  `PARSER_MAX_ROWS` and `PARSER_MAX_DECODED_MB`, and a file past a limit fails its own
+  step, without a retry, with an error that names the limit.
+- `document_script` bounds the memory of a script (64 MiB plus four times its document)
+  and its nesting, and frees what its anonymous functions read once the document is done.
+  A script with too many `switch`es inside each other, in cases with several values, is
+  refused as an invalid config instead of taking minutes to compile.
+- The ingest routes refuse a request that has no Meilisearch destination, and that no
+  pinned pipeline can take, before they read its body.
+
 ### Changed
+- **Upgrade note.** Parsing limits now cover every format, not only Parquet, Avro and
+  MessagePack, and `PARSER_MAX_DECODED_MB` defaults to 704 (was 512). The real memory of
+  one step is limited to 2.5 times that value. With the defaults and a 2 GiB worker, a CSV
+  of 1,000,000 rows and 3 columns, 94 MiB and 5 columns, or 48 MiB and 30 numeric columns
+  is read; split larger files, or raise the limits. See
+  [Limits](docs/plugins/built-in.mdx).
+- **Upgrade note.** `eval`, `curry` and `sleep` are no longer available in
+  `document_script`, and a script may be at most 256 KiB long. Search your saved pipelines
+  for them before you upgrade. A script that nests arrays or maps tens of thousands of
+  levels deep now fails its document, which `on_error` handles.
+- Saving a pipeline refuses more than 500 steps, and a step `id` or `plugin` longer than
+  256 characters. Stored pipelines keep running; they are only refused on their next save.
+- `MAX_INFLIGHT_UPLOAD_MB` (default: twice `MAX_UPLOAD_MB` or `MAX_JSON_DECODED_MB`,
+  whichever is larger, plus 64) counts the bytes received as they arrive, and what their
+  JSON takes once parsed. A request that finds no room waits 30 s before its `503`. The
+  Kubernetes manifest now gives the gateway 2Gi instead of 1Gi.
+- Multipart text fields other than `file` and `documents` are limited to 1 MiB.
+- A cancelled job waits for its running steps to stop before it ends, usually a few
+  seconds, and is billed for the documents Meilisearch had accepted.
+- A failed or cancelled step reports in `document_count` the documents it produced before
+  it stopped, instead of 0, and `documents_indexed` counts them.
+- `retry.max_attempts` counts only the attempts that did work: waiting for the worker's
+  memory and worker restarts do not use one up. A step that passes its `timeout_secs`
+  fails with a message that names the setting.
+- An archive waiting for its turn no longer occupies an activity slot or uses up its
+  tries, for up to 24 hours. Copying an archive named by URL must finish within 45
+  minutes and, after its first 8 MiB, receive at least 1 MiB per minute.
+- `docx_extractor` reads only the document's text part, so damaged images, headers or
+  styles no longer fail the step.
+- `chunker` leaves the long fields that `content` already contains out of the chunks when
+  their copies would be too large (over 16 MiB for one document, or more than the step may
+  hold). Other chunks keep every field.
+- The worker and the gateway limit glibc to two malloc arenas, unless `MALLOC_ARENA_MAX`
+  is set.
 - Behind the Meilisearch Lab the tenant is now the Lab **project** (a UUID), not the
   team: the Lab sends the project id in `X-Glutony-Tenant-Id` (management) and
   `X-Meili-Tenant-Id` (ingest), unchanged header names. The credit pre-check asks
@@ -27,6 +74,15 @@ Releases are tagged `vX.Y.Z` and build `ghcr.io/qdequele/glutony:X.Y.Z`.
   internal routes, metrics and Tinybird columns keep their names.
 
 ### Added
+- `WORKER_MEMORY_BUDGET_MB` (default `1024`): the memory all steps running on one worker
+  may take together. A large step that finds it full gives its slot back and runs again
+  when there is room, so one tenant's large files no longer fail or delay the others'.
+  All steps together stay under five thirds of it, unless one file alone needs more.
+- `MAX_JSON_DECODED_MB` (default `768`): the memory one JSON body may take in the gateway
+  once parsed; past it the request is a `413`. Send larger imports as a file.
+- `UPLOAD_IDLE_TIMEOUT_SECS` (default `30`) and `UPLOAD_MIN_RATE_KB` (default `16`) end an
+  upload that stalls or drips with `408` and `code: request_timeout`. They apply once
+  8 MiB was received, so small files on slow links are left alone.
 - `GET /health` reports `workers.fetch` (`ok`, `failing` or `unknown`): whether the
   workers can resolve the hosts they fetch. Each worker resolves `FETCH_PROBE_HOST`
   (default `example.com`, `off` to disable) every minute, logs an error when lookups
@@ -36,11 +92,32 @@ Releases are tagged `vX.Y.Z` and build `ghcr.io/qdequele/glutony:X.Y.Z`.
   `{"url": …}` job failed.
 
 ### Fixed
+- A job whose step failed with a very long message, or one containing a NUL character, no
+  longer stays `running` and unbilled. Messages are cut to 1000 characters, keeping their
+  start and end. A NUL character in a pipeline, source or connection is a `422`.
+- A job status that cannot be saved no longer holds back the job's usage event, and the
+  usage report of a job with hundreds of steps stays under Temporal's payload limit.
+- An indexer step that fails, times out or is cancelled is billed for the documents
+  Meilisearch accepted, over all its attempts and without the batches known to have failed.
+- Large files take about half the worker memory from upload to index: a finished step gives
+  its memory back to the system, large step outputs are written to the blob store in parts,
+  and `meili_indexer` builds and sends one batch at a time.
+- Large files from slow URLs are copied to the blob store as they arrive instead of being
+  held in memory, and are not downloaded again when the step is retried.
+- An archive on a slow or stalled host no longer blocks the other archives of the worker.
+- A raw or multipart upload is held once in the gateway's memory instead of twice, and a
+  client that does not send `Expect: 100-continue` can read why its upload was refused.
+- `pdf_extractor` decodes the text of a form with the form's own font when the page uses
+  the same name for another one.
+- `xlsx_extractor` says why an `.xls` or `.ods` file cannot be opened (for example,
+  password protected) instead of `Cannot detect file format`.
+- Large documents no longer hold up the other steps of a worker, and cancelling a job stops
+  PDF, spreadsheet, HTML and Markdown steps in the middle of a file.
 - `meili_indexer` no longer follows HTTP redirects from the Meilisearch host: the step
   fails, without a retry, and says to set the host to the address Meilisearch answers
   on. A connection whose host redirects (for example `http://` to `https://`) must be
-  saved with the final address. Its requests now also time out (60 s, plus time for the
-  upload of a batch) and are retried.
+  saved with the final address. Its requests now also time out (60 s; 5 minutes plus time
+  for the upload for a batch) and are retried.
 - A `{"url": …}` ref whose host does not resolve on the worker (resolver unreachable,
   transient DNS error) is no longer reported as `blocked url … (URL refs obey
   SOURCE_FETCH_HOSTS)` and is no longer non-retryable: the step fails with `could not

@@ -9,6 +9,7 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::ai::AiTarget;
+use crate::memory::MemoryLease;
 use crate::types::UsageUnits;
 
 /// Handle a plugin uses to heartbeat, observe cancellation, record usage and, for AI plugins,
@@ -32,6 +33,11 @@ pub struct ActivityContext {
     previous_progress: Option<Arc<serde_json::Value>>,
     /// The latest checkpoint, repeated in every heartbeat of this attempt.
     progress: Arc<Mutex<Option<serde_json::Value>>>,
+    /// The step's share of the worker's memory.
+    memory: MemoryLease,
+    /// Documents the destination accepted, whatever the step's outcome. `None` until
+    /// this attempt counts them.
+    documents_written: Arc<Mutex<Option<u64>>>,
 }
 
 /// Key under which [`ActivityContext::heartbeat_details`] nests a checkpoint.
@@ -59,6 +65,8 @@ impl ActivityContext {
             ai_target: Arc::new(OnceLock::new()),
             previous_progress: None,
             progress: Arc::new(Mutex::new(None)),
+            memory: MemoryLease::unlimited(),
+            documents_written: Arc::default(),
         }
     }
 
@@ -80,6 +88,8 @@ impl ActivityContext {
             ai_target: Arc::new(OnceLock::new()),
             previous_progress: None,
             progress: Arc::new(Mutex::new(None)),
+            memory: MemoryLease::unlimited(),
+            documents_written: Arc::default(),
         }
     }
 
@@ -97,6 +107,38 @@ impl ActivityContext {
             self.previous_progress = Some(Arc::new(previous));
         }
         self
+    }
+
+    /// Hold the step's memory through `memory`. The worker sets it; without it nothing
+    /// is counted.
+    pub fn with_memory(mut self, memory: MemoryLease) -> Self {
+        self.memory = memory;
+        self
+    }
+
+    /// The step's share of the worker's memory. Grow it before loading or building
+    /// something large; it is given back when the step ends.
+    pub fn memory(&self) -> &MemoryLease {
+        &self.memory
+    }
+
+    /// Set how many documents of this step the destination has accepted so far, over
+    /// every attempt. They are billed even when the step then fails, so call it as
+    /// batches are accepted rather than at the end.
+    ///
+    /// The value replaces what the previous attempt counted, even when it is lower: a
+    /// retry may learn that what was accepted then failed. Leave it unset until this
+    /// attempt knows; the worker then keeps the previous attempt's count.
+    pub fn set_documents_written(&self, total: u64) {
+        if let Ok(mut written) = self.documents_written.lock() {
+            *written = Some(total);
+        }
+    }
+
+    /// The last value given to [`ActivityContext::set_documents_written`], or `None`
+    /// when this attempt never set one.
+    pub fn documents_written(&self) -> Option<u64> {
+        self.documents_written.lock().ok().and_then(|w| *w)
     }
 
     /// The job (workflow) this activity belongs to.
@@ -312,6 +354,16 @@ mod tests {
         // None changes nothing.
         let first = ActivityContext::noop().with_previous_progress(None);
         assert!(first.previous_progress().is_none() && first.progress().is_none());
+    }
+
+    #[test]
+    fn documents_written_are_unknown_until_set_and_may_go_down() {
+        let ctx = ActivityContext::noop();
+        assert_eq!(ctx.documents_written(), None);
+        ctx.clone().set_documents_written(50);
+        assert_eq!(ctx.documents_written(), Some(50));
+        ctx.set_documents_written(0);
+        assert_eq!(ctx.documents_written(), Some(0));
     }
 
     #[test]

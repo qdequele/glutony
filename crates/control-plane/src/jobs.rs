@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::db::without_nul;
 use crate::error::CpError;
 use crate::{AppState, JsonBody};
 
@@ -169,13 +170,13 @@ pub async fn insert_job(pool: &PgPool, job: &JobRecord) -> Result<JobRecord, CpE
                    current_step, error, started_at, updated_at, source_id, parent_job_id",
     )
     .bind(job.job_id)
-    .bind(&job.workflow_id)
-    .bind(&job.pipeline_uid)
+    .bind(without_nul(&job.workflow_id))
+    .bind(without_nul(&job.pipeline_uid))
     .bind(job.tenant_id.as_deref())
-    .bind(job.index_name.as_deref())
+    .bind(job.index_name.as_deref().map(without_nul))
     .bind(job.status.as_str())
-    .bind(job.current_step.as_deref())
-    .bind(job.error.as_deref())
+    .bind(job.current_step.as_deref().map(without_nul))
+    .bind(job.error.as_deref().map(without_nul))
     .bind(job.started_at)
     .bind(job.updated_at)
     .bind(job.source_id)
@@ -223,9 +224,9 @@ pub async fn update_job_row(
     )
     .bind(job_id)
     .bind(upd.status.map(|s| s.as_str()))
-    .bind(upd.current_step.as_deref())
-    .bind(upd.error.as_deref())
-    .bind(upd.index_name.as_deref())
+    .bind(upd.current_step.as_deref().map(without_nul))
+    .bind(upd.error.as_deref().map(without_nul))
+    .bind(upd.index_name.as_deref().map(without_nul))
     .bind(clear_step)
     // NULL without a status: the comparison is then NULL and nothing is refused.
     .bind(upd.status.map(status_rank))

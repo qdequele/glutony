@@ -33,6 +33,7 @@ fn step_in(job: Uuid, step: &str, plugin: &str, input: PluginInput) -> StepActiv
         branch_total: None,
         merge_total: None,
         tenant_id: None,
+        tries: None,
     }
 }
 

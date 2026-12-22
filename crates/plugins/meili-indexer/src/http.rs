@@ -13,15 +13,19 @@ use async_trait::async_trait;
 use futures::io::{AsyncRead, AsyncReadExt};
 use meilisearch_sdk::errors::{Error, MeilisearchCommunicationError};
 use meilisearch_sdk::request::{HttpClient, Method, parse_response};
+use meilisearch_sdk::task_info::TaskInfo;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue, USER_AGENT};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 /// How long opening a connection may take.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long a request without a body may take, and what a batch gets on top of the time
-/// its upload needs. Meilisearch only enqueues, so it answers in well under a second.
+/// How long a request without a body may take.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long Meilisearch may take to accept a body once it is uploaded. It only enqueues,
+/// normally in well under a second, but an overloaded one may need minutes, and giving up
+/// would send it the same batch again.
+const ACCEPT_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// The slowest upload a batch is given time for (2 Mbit/s): the default 50 MiB batch
 /// may take over four minutes.
 const MIN_UPLOAD_BYTES_PER_SEC: u64 = 256 * 1024;
@@ -34,6 +38,7 @@ const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 pub(crate) struct TenantHttpClient {
     client: reqwest::Client,
     request_timeout: Duration,
+    accept_timeout: Duration,
 }
 
 impl TenantHttpClient {
@@ -55,7 +60,16 @@ impl TenantHttpClient {
         Ok(Self {
             client,
             request_timeout: REQUEST_TIMEOUT,
+            accept_timeout: ACCEPT_TIMEOUT,
         })
+    }
+
+    /// Send `body`, a JSON array of documents already serialized, to the documents route
+    /// `url`. The SDK's `add_or_replace` sends the same request but serializes documents
+    /// that must all be in memory.
+    pub(crate) async fn add_documents(&self, url: &str, body: Vec<u8>) -> Result<TaskInfo, Error> {
+        let body = Some((body, "application/json"));
+        self.send(url, reqwest::Method::POST, &(), body, 202).await
     }
 
     async fn send<Query: Serialize, Output: DeserializeOwned>(
@@ -69,7 +83,7 @@ impl TenantHttpClient {
         let mut request = self.client.request(method, url).query(query);
         let mut timeout = self.request_timeout;
         if let Some((body, content_type)) = body {
-            timeout += upload_time(body.len());
+            timeout = self.accept_timeout + upload_time(body.len());
             request = request.header(CONTENT_TYPE, content_type).body(body);
         }
         let response = request.timeout(timeout).send().await?;
@@ -249,6 +263,35 @@ mod tests {
         assert!(
             matches!(&err, Error::HttpError(e) if e.is_timeout()),
             "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_slow_host_has_longer_to_accept_a_batch() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(202)
+                    .set_body_json(json!({"ok": true}))
+                    .set_delay(Duration::from_millis(400)),
+            )
+            .mount(&server)
+            .await;
+        let mut client = TenantHttpClient::new("key").unwrap();
+        client.request_timeout = Duration::from_millis(50);
+        let post = || Method::Post {
+            query: (),
+            body: json!([{"id": "a"}]),
+        };
+        let out: Value = client.request(&server.uri(), post(), 202).await.unwrap();
+        assert_eq!(out, json!({"ok": true}));
+
+        // Still bounded.
+        client.accept_timeout = Duration::from_millis(50);
+        let out: Result<Value, _> = client.request(&server.uri(), post(), 202).await;
+        assert!(
+            matches!(&out, Err(Error::HttpError(e)) if e.is_timeout()),
+            "{out:?}"
         );
     }
 

@@ -34,14 +34,24 @@
 //! | `flatten_arrays` | `false` | flatten arrays of objects into `a.0.b` keys instead of keeping them as JSON arrays |
 //! | `max_depth`      | `8`     | nesting depth beyond which objects are kept as-is |
 //! | `root`           | wrapper keys | `none`, or a JSON Pointer to the record array (see above) |
+//!
+//! Whatever the step says, the worker's [`DecodeLimits`] (`PARSER_MAX_ROWS`,
+//! `PARSER_MAX_DECODED_MB`) bound what one payload may turn into: the values are
+//! counted while they are parsed, then each document (its texts and its flattened
+//! keys) before it is built. A payload over either fails the step as invalid input.
+
+mod parse;
 
 use meili_ingest_plugin_sdk::prelude::*;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 
-pub mod limits;
-pub use limits::{DecodeBudget, DecodeLimits, decoded_size};
+use meili_ingest_plugin_sdk::limits::{DOCUMENT_BYTES, NODE_BYTES, document_memory, document_size};
+use meili_ingest_plugin_sdk::limits::{text_memory, value_memory};
+use parse::{ParseError, parse_value};
+
+pub use meili_ingest_plugin_sdk::limits::{self, DecodeBudget, DecodeLimits, decoded_size};
 
 /// Plugin name referenced by `steps[].plugin`.
 pub const NAME: &str = "json_flattener";
@@ -49,17 +59,28 @@ pub const NAME: &str = "json_flattener";
 /// Documents between two heartbeats.
 const HEARTBEAT_EVERY: usize = 100;
 
-/// Wrapper keys that may hold the document array, in lookup order.
-const WRAPPER_KEYS: [&str; 5] = ["documents", "items", "data", "results", "hits"];
+/// Memory one entry of a large object takes in the nodes of its map.
+const ENTRY_BYTES: u64 = 96;
+
+/// Wrapper keys that may hold the document array, in lookup order. Public so a format
+/// that reads its records one by one finds them where [`select_roots`] would.
+pub const WRAPPER_KEYS: [&str; 5] = ["documents", "items", "data", "results", "hits"];
 
 /// The JSON flattener plugin. Stateless; construct with [`JsonFlattenerPlugin::new`].
 #[derive(Debug, Clone, Default)]
-pub struct JsonFlattenerPlugin;
+pub struct JsonFlattenerPlugin {
+    limits: DecodeLimits,
+}
 
 impl JsonFlattenerPlugin {
     /// Create the plugin.
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    /// Create the plugin with the worker's [`DecodeLimits`].
+    pub fn with_limits(limits: DecodeLimits) -> Self {
+        Self { limits }
     }
 }
 
@@ -68,7 +89,7 @@ impl JsonFlattenerPlugin {
 /// Public because every format that decodes to JSON values — MessagePack, Avro,
 /// Parquet — flattens by exactly these rules. Those plugins declare their own
 /// serde config (so each keeps `deny_unknown_fields` and its own JSON Schema) and
-/// build a `FlattenConfig` from it before calling [`documents_from_values`].
+/// build a `FlattenConfig` from it for their [`DocumentBuilder`].
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct FlattenConfig {
@@ -187,15 +208,39 @@ fn kind(v: &Value) -> &'static str {
 ///
 /// Synchronous and CPU-bound: call it from [`run_blocking`]. The NDJSON pass polls
 /// cancellation, since a blocking task cannot be aborted from outside.
+///
+/// Returns the budget the records were counted against, for the documents to come: it
+/// holds the payload and the records.
 fn parse_payload(
     ctx: &ActivityContext,
     data: &[u8],
     root: &Root,
-) -> Result<Vec<Value>, PluginError> {
-    match serde_json::from_slice::<Value>(data) {
-        Ok(v) => root.select(v, false),
-        Err(single_err) => {
+    limits: DecodeLimits,
+) -> Result<(Vec<Value>, DecodeBudget), PluginError> {
+    // The payload is held next to its values, and is already in the step's lease.
+    let new_budget = || {
+        let mut budget = DecodeBudget::new(limits, NAME).with_memory(ctx.memory().clone());
+        budget.hold_leased(data.len() as u64).map(|()| budget)
+    };
+    let held = ctx.memory().held();
+    let mut budget = new_budget()?;
+    match parse_value(data, &mut budget) {
+        Ok(v) => {
+            let whole = value_memory(&v);
+            let roots = root.select(v, false)?;
+            budget.add_rows(roots.len() as u64)?;
+            // What was not selected is freed.
+            budget.release(whole);
+            budget.hold(roots.iter().map(|v| NODE_BYTES + value_memory(v)).sum())?;
+            Ok((roots, budget))
+        }
+        Err(ParseError::Refused(e)) => Err(e),
+        Err(ParseError::Syntax(single_err)) => {
             ctx.check_cancelled()?;
+            // What the failed attempt built is freed: start counting again.
+            ctx.memory()
+                .shrink(ctx.memory().held().saturating_sub(held));
+            let mut budget = new_budget()?;
             let text = std::str::from_utf8(data).map_err(|e| {
                 PluginError::InvalidInput(format!("{NAME}: payload is not UTF-8: {e}"))
             })?;
@@ -208,13 +253,17 @@ fn parse_payload(
                 if line.trim().is_empty() {
                     continue;
                 }
-                let v: Value = serde_json::from_str(line).map_err(|e| {
-                    PluginError::InvalidInput(format!(
+                let v = parse_value(line.as_bytes(), &mut budget).map_err(|e| match e {
+                    ParseError::Refused(e) => e,
+                    ParseError::Syntax(e) => PluginError::InvalidInput(format!(
                         "{NAME}: payload is neither JSON ({single_err}) nor NDJSON (line {}: {e})",
                         i + 1
-                    ))
+                    )),
                 })?;
-                roots.extend(root.select(v, true)?);
+                let records = root.select(v, true)?;
+                budget.add_rows(records.len() as u64)?;
+                budget.hold(records.len() as u64 * NODE_BYTES)?;
+                roots.extend(records);
                 lines += 1;
             }
             if lines == 0 {
@@ -222,7 +271,7 @@ fn parse_payload(
                     "{NAME}: invalid JSON: {single_err}"
                 )));
             }
-            Ok(roots)
+            Ok((roots, budget))
         }
     }
 }
@@ -293,13 +342,24 @@ fn is_scalar(v: &Value) -> bool {
 }
 
 /// Recursively flatten `value` under `prefix` into `out`.
+///
+/// Every leaf carries its whole path, so one long key over many leaves is multiplied:
+/// what a flattened key takes beyond `counted`, the memory `budget` already holds for the
+/// value's own key, is counted before the key is stored.
 fn flatten_into(
     prefix: &str,
+    counted: u64,
     value: Value,
     depth: usize,
     cfg: &FlattenConfig,
     out: &mut Map<String, Value>,
-) {
+    budget: &mut DecodeBudget,
+) -> Result<(), PluginError> {
+    let mut store = |value| {
+        budget.hold(own_key(prefix).saturating_sub(counted))?;
+        insert_unique(out, prefix.to_owned(), value);
+        Ok(())
+    };
     let key = |k: &str| {
         if prefix.is_empty() {
             k.to_owned()
@@ -310,39 +370,50 @@ fn flatten_into(
     match value {
         Value::Object(obj) => {
             if depth >= cfg.max_depth || obj.is_empty() {
-                insert_unique(out, prefix.to_owned(), Value::Object(obj));
-                return;
+                return store(Value::Object(obj));
             }
             for (k, v) in obj {
-                flatten_into(&key(&k), v, depth + 1, cfg, out);
+                let counted = own_key(&k);
+                flatten_into(&key(&k), counted, v, depth + 1, cfg, out, budget)?;
             }
+            Ok(())
         }
         Value::Array(items) => {
             let all_scalars = items.iter().all(is_scalar);
             if all_scalars || !cfg.flatten_arrays || depth >= cfg.max_depth {
-                insert_unique(out, prefix.to_owned(), Value::Array(items));
-            } else {
-                for (i, v) in items.into_iter().enumerate() {
-                    flatten_into(&key(&i.to_string()), v, depth + 1, cfg, out);
-                }
+                return store(Value::Array(items));
             }
+            for (i, v) in items.into_iter().enumerate() {
+                // An array element had no key of its own.
+                flatten_into(&key(&i.to_string()), 0, v, depth + 1, cfg, out, budget)?;
+            }
+            Ok(())
         }
-        scalar => insert_unique(out, prefix.to_owned(), scalar),
+        scalar => store(scalar),
     }
 }
 
+/// Memory an object's key takes.
+fn own_key(k: &str) -> u64 {
+    ENTRY_BYTES + text_memory(k.len())
+}
+
 /// Flatten one root value into a fields map. Non-object roots land under `value`.
-fn flatten_root(root: Value, cfg: &FlattenConfig) -> Map<String, Value> {
+fn flatten_root(
+    root: Value,
+    cfg: &FlattenConfig,
+    budget: &mut DecodeBudget,
+) -> Result<Map<String, Value>, PluginError> {
     let mut out = Map::new();
     match root {
         Value::Object(obj) => {
             for (k, v) in obj {
-                flatten_into(&k, v, 1, cfg, &mut out);
+                flatten_into(&k, own_key(&k), v, 1, cfg, &mut out, budget)?;
             }
         }
-        other => flatten_into("value", other, 1, cfg, &mut out),
+        other => flatten_into("value", 0, other, 1, cfg, &mut out, budget)?,
     }
-    out
+    Ok(out)
 }
 
 /// Textual form of a value used for `id`, `title` and `content`.
@@ -363,17 +434,16 @@ fn value_text(v: &Value) -> String {
 }
 
 /// Collect every string leaf (including strings inside scalar arrays), in key order.
-fn string_leaves(fields: &Map<String, Value>) -> Vec<String> {
+fn string_leaves(fields: &Map<String, Value>) -> Vec<&str> {
     let mut out = Vec::new();
     for v in fields.values() {
         match v {
-            Value::String(s) if !s.is_empty() => out.push(s.clone()),
+            Value::String(s) if !s.is_empty() => out.push(s.as_str()),
             Value::Array(items) => out.extend(
                 items
                     .iter()
                     .filter_map(|i| i.as_str())
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned),
+                    .filter(|s| !s.is_empty()),
             ),
             _ => {}
         }
@@ -395,8 +465,9 @@ fn build_document(
     cfg: &FlattenConfig,
     generated_id: String,
     fallback: Fallback,
-) -> Document {
-    let mut fields = flatten_root(root, cfg);
+    budget: &mut DecodeBudget,
+) -> Result<Document, PluginError> {
+    let mut fields = flatten_root(root, cfg, budget)?;
 
     let id = fields
         .remove(&cfg.id_field)
@@ -433,43 +504,134 @@ fn build_document(
             }
         }
         (None, Some(upstream)) => upstream,
-        (None, None) => string_leaves(&fields).join(" "),
+        (None, None) => {
+            let leaves = string_leaves(&fields);
+            // A second copy of every text, next to the fields.
+            budget.hold(leaves.iter().map(|s| s.len() as u64 + 1).sum())?;
+            leaves.join(" ")
+        }
     };
 
-    Document {
+    Ok(Document {
         id,
         title,
         content,
         fields,
         meta: fallback.meta,
-    }
+    })
 }
 
-/// Build documents from `(root, generated id, fallback)` triples.
-fn build_documents(
-    ctx: &ActivityContext,
-    items: Vec<(Value, String, Fallback)>,
-    cfg: &FlattenConfig,
-    label: &str,
-) -> Result<Vec<Document>, PluginError> {
-    let mut docs = Vec::with_capacity(items.len());
-    for (i, (root, generated_id, fallback)) in items.into_iter().enumerate() {
-        ctx.check_cancelled()?;
-        if i > 0 && i.is_multiple_of(HEARTBEAT_EVERY) {
-            ctx.heartbeat(format!("{label}: {i} documents"));
-        }
-        docs.push(build_document(root, cfg, generated_id, fallback));
-    }
-    Ok(docs)
-}
-
-/// Flatten already-decoded values into documents using the `json_flattener` rules.
+/// Turns decoded records into documents one by one, using the `json_flattener` rules.
 ///
-/// This is the seam the binary-format plugins hang off: decode your payload to
-/// [`Value`]s, pair each with the id to fall back on when it carries no `id_field`,
-/// and this applies the same flattening, id/title/content selection and
-/// cancellation/heartbeat behaviour as `json_flattener` itself. `label` prefixes
-/// heartbeat messages so the calling plugin's name shows up in worker logs.
+/// This is the seam the binary-format plugins hang off: decode a record to a [`Value`],
+/// count it, and push it with the id to fall back on when it carries no `id_field`. It
+/// applies the same flattening, id/title/content selection and cancellation/heartbeat
+/// behaviour as `json_flattener` itself. Pushing each record as soon as it is decoded
+/// keeps one of them in memory instead of all, which matters for small nested records:
+/// their values take several times the memory of their documents.
+#[derive(Debug)]
+pub struct DocumentBuilder<'a> {
+    ctx: &'a ActivityContext,
+    cfg: &'a FlattenConfig,
+    meta: &'a DocumentMeta,
+    label: &'a str,
+    docs: Vec<Document>,
+    /// Documents to come whose own size is already counted.
+    reserved: usize,
+}
+
+impl<'a> DocumentBuilder<'a> {
+    /// A builder of documents carrying `meta`. `label` prefixes heartbeat messages so the
+    /// calling plugin's name shows up in worker logs.
+    pub fn new(
+        ctx: &'a ActivityContext,
+        cfg: &'a FlattenConfig,
+        meta: &'a DocumentMeta,
+        label: &'a str,
+    ) -> Self {
+        Self {
+            ctx,
+            cfg,
+            meta,
+            label,
+            docs: Vec::new(),
+            reserved: 0,
+        }
+    }
+
+    /// Make room for the documents of `records` values that are all in memory. The room
+    /// comes on top of them: what freeing small values one by one leaves is only good for
+    /// other small values.
+    fn reserve(&mut self, records: usize, budget: &mut DecodeBudget) -> Result<(), PluginError> {
+        budget.hold(records as u64 * DOCUMENT_BYTES)?;
+        self.reserved += records;
+        self.docs.reserve_exact(records);
+        Ok(())
+    }
+
+    /// Documents built so far.
+    pub fn len(&self) -> usize {
+        self.docs.len()
+    }
+
+    /// Whether no document was built yet.
+    pub fn is_empty(&self) -> bool {
+        self.docs.is_empty()
+    }
+
+    /// Build the document of `root`, whose heap memory
+    /// ([`value_memory`]) `budget` holds: it is replaced by the document's.
+    pub fn push(
+        &mut self,
+        root: Value,
+        generated_id: String,
+        budget: &mut DecodeBudget,
+    ) -> Result<(), PluginError> {
+        let fallback = Fallback {
+            meta: self.meta.clone(),
+            ..Default::default()
+        };
+        let freed = value_memory(&root);
+        self.add(root, generated_id, fallback, freed, budget)
+    }
+
+    /// Build one document from values that free `freed` bytes held by `budget`.
+    fn add(
+        &mut self,
+        root: Value,
+        generated_id: String,
+        fallback: Fallback,
+        freed: u64,
+        budget: &mut DecodeBudget,
+    ) -> Result<(), PluginError> {
+        self.ctx.check_cancelled()?;
+        let built = self.docs.len();
+        if built > 0 && built.is_multiple_of(HEARTBEAT_EVERY) {
+            self.ctx
+                .heartbeat(format!("{}: {built} documents", self.label));
+        }
+        let held = budget.held();
+        let doc = build_document(root, self.cfg, generated_id, fallback, budget)?;
+        // Counted while it was built, and now as a whole.
+        budget.release(budget.held() - held + freed);
+        if self.reserved > 0 {
+            self.reserved -= 1;
+            budget.release(DOCUMENT_BYTES);
+        }
+        budget.hold_document(&doc)?;
+        self.docs.push(doc);
+        Ok(())
+    }
+
+    /// The documents, in the order of the records.
+    pub fn finish(self) -> Vec<Document> {
+        self.docs
+    }
+}
+
+/// Flatten already-decoded values into documents: a [`DocumentBuilder`] for values that
+/// are all in memory. They are counted, with the documents, against the default
+/// [`DecodeLimits`].
 pub fn documents_from_values(
     ctx: &ActivityContext,
     items: Vec<(Value, String)>,
@@ -477,17 +639,15 @@ pub fn documents_from_values(
     meta: &DocumentMeta,
     label: &str,
 ) -> Result<Vec<Document>, PluginError> {
-    let items = items
-        .into_iter()
-        .map(|(root, generated_id)| {
-            let fallback = Fallback {
-                meta: meta.clone(),
-                ..Default::default()
-            };
-            (root, generated_id, fallback)
-        })
-        .collect();
-    build_documents(ctx, items, cfg, label)
+    let mut budget =
+        DecodeBudget::new(DecodeLimits::default(), NAME).with_memory(ctx.memory().clone());
+    budget.hold(items.iter().map(|(v, _)| value_memory(v)).sum())?;
+    let mut docs = DocumentBuilder::new(ctx, cfg, meta, label);
+    docs.reserve(items.len(), &mut budget)?;
+    for (root, generated_id) in items {
+        docs.push(root, generated_id, &mut budget)?;
+    }
+    Ok(docs.finish())
 }
 
 /// Stem used to build generated ids (`<stem>_<index>`): [`Blob::id_stem`].
@@ -563,7 +723,8 @@ impl Plugin for JsonFlattenerPlugin {
         let cfg = FlattenConfig::parse(config)?;
         // Parsing and flattening are CPU-bound: keep them off the async runtime.
         let ctx = ctx.clone();
-        let docs = run_blocking(move || flatten_input(&ctx, input, &cfg, &root)).await??;
+        let limits = self.limits;
+        let docs = run_blocking(move || flatten_input(&ctx, input, &cfg, &root, limits)).await??;
         Ok(PluginOutput::Documents(docs))
     }
 }
@@ -574,9 +735,9 @@ fn flatten_input(
     input: PluginInput,
     cfg: &FlattenConfig,
     root: &Root,
+    limits: DecodeLimits,
 ) -> Result<Vec<Document>, PluginError> {
-    // (root value, generated id, fallbacks)
-    let items: Vec<(Value, String, Fallback)> = match input {
+    match input {
         PluginInput::Bytes(blob) => {
             let stem = id_stem(&blob, "json");
             let meta = DocumentMeta {
@@ -585,41 +746,49 @@ fn flatten_input(
                 mime: Some(blob.mime.clone()),
                 ..Default::default()
             };
-            parse_payload(ctx, &blob.data, root)?
-                .into_iter()
-                .enumerate()
-                .map(|(i, v)| {
-                    (
-                        v,
-                        format!("{stem}_{i}"),
-                        Fallback {
-                            meta: meta.clone(),
-                            ..Default::default()
-                        },
-                    )
-                })
-                .collect()
+            let (roots, mut budget) = parse_payload(ctx, &blob.data, root, limits)?;
+            budget.release(blob.data.len() as u64);
+            drop(blob);
+            let mut docs = DocumentBuilder::new(ctx, cfg, &meta, NAME);
+            docs.reserve(roots.len(), &mut budget)?;
+            for (i, v) in roots.into_iter().enumerate() {
+                docs.push(v, format!("{stem}_{i}"), &mut budget)?;
+            }
+            Ok(docs.finish())
         }
-        other => other
-            .into_documents()?
-            .into_iter()
-            .enumerate()
-            .map(|(i, d)| {
+        other => {
+            let input = other.into_documents()?;
+            let mut budget = DecodeBudget::new(limits, NAME).with_memory(ctx.memory().clone());
+            // The worker counted the documents when it loaded them, but not the spare room
+            // of their arrays.
+            let counted = input.iter().map(document_size).sum::<u64>();
+            budget.hold_leased(counted)?;
+            let memory = input.iter().map(document_memory).sum::<u64>();
+            budget.hold(memory.saturating_sub(counted))?;
+            let meta = DocumentMeta::default();
+            let mut docs = DocumentBuilder::new(ctx, cfg, &meta, NAME);
+            docs.reserve(input.len(), &mut budget)?;
+            for (i, d) in input.into_iter().enumerate() {
                 let generated = format!("{}_{i}", d.id);
-                (
+                // Its struct stays in the input until the last one is taken out.
+                let freed = document_memory(&d) - DOCUMENT_BYTES;
+                let fallback = Fallback {
+                    id: Some(d.id),
+                    title: d.title,
+                    content: Some(d.content),
+                    meta: d.meta,
+                };
+                docs.add(
                     Value::Object(d.fields),
                     generated,
-                    Fallback {
-                        id: Some(d.id),
-                        title: d.title,
-                        content: Some(d.content),
-                        meta: d.meta,
-                    },
-                )
-            })
-            .collect(),
-    };
-    build_documents(ctx, items, cfg, NAME)
+                    fallback,
+                    freed,
+                    &mut budget,
+                )?;
+            }
+            Ok(docs.finish())
+        }
+    }
 }
 
 #[cfg(test)]
@@ -723,7 +892,7 @@ mod tests {
 
     #[test]
     fn manifest_is_correct() {
-        let m = JsonFlattenerPlugin.manifest();
+        let m = JsonFlattenerPlugin::new().manifest();
         assert_eq!(m.name, NAME);
         assert_eq!(
             m.accepts,
@@ -1116,5 +1285,164 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, PluginError::Cancelled));
+    }
+
+    fn capped(max_rows: u64, max_decoded_bytes: u64) -> DecodeLimits {
+        DecodeLimits {
+            max_rows,
+            max_decoded_bytes,
+        }
+    }
+
+    async fn refusal(limits: DecodeLimits, input: PluginInput, cfg: Value) -> String {
+        match JsonFlattenerPlugin::with_limits(limits)
+            .execute(&ActivityContext::noop(), input, cfg)
+            .await
+        {
+            Err(PluginError::InvalidInput(m)) => m,
+            other => panic!("expected InvalidInput, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn records_over_the_row_limit_are_refused_in_an_array_and_in_ndjson() {
+        let limits = capped(3, u64::MAX);
+        for payload in ["[1,1,1,1]", "1\n1\n1\n1\n", "[{\"a\":1},2,3,4]"] {
+            let m = refusal(limits, bytes(payload, None), json!({})).await;
+            assert!(m.contains("PARSER_MAX_ROWS"), "{payload}: {m}");
+        }
+        let lines = "{\"r\":[1,2]}\n{\"r\":[3,4]}";
+        let m = refusal(limits, bytes(lines, None), json!({"root": "/r"})).await;
+        assert!(m.contains("PARSER_MAX_ROWS"), "{m}");
+        let out = JsonFlattenerPlugin::with_limits(limits)
+            .execute(&ActivityContext::noop(), bytes("[1,2,3]", None), json!({}))
+            .await
+            .unwrap();
+        assert!(matches!(out, PluginOutput::Documents(d) if d.len() == 3));
+    }
+
+    #[test]
+    fn values_are_refused_while_they_are_parsed() {
+        // 20 KB of `1,` would be 320 KB of nodes; 80 KB of `{"a":1},`, ten thousand maps.
+        let ones = format!("[{}1]", "1,".repeat(10_000));
+        let maps = format!("[{}1]", "{\"a\":1},".repeat(10_000));
+        for payload in [&ones, &maps] {
+            let limits = capped(u64::MAX, 64 * 1024);
+            let mut budget = DecodeBudget::new(limits, NAME);
+            let refused = parse_value(payload.as_bytes(), &mut budget);
+            assert!(matches!(
+                refused,
+                Err(ParseError::Refused(PluginError::InvalidInput(m)))
+                    if m.contains("PARSER_MAX_DECODED_MB")
+            ));
+            // It stopped at the limit instead of counting a finished value.
+            assert!(budget.held() <= limits.max_memory(), "{}", budget.held());
+        }
+        // An object of one key takes a whole map node.
+        let mut budget = DecodeBudget::new(DecodeLimits::default(), NAME);
+        assert!(parse_value(maps.as_bytes(), &mut budget).is_ok());
+        assert!(budget.held() > 10_000 * limits::map_memory(1));
+    }
+
+    #[test]
+    fn the_counted_parser_reads_what_serde_json_reads() {
+        for text in [
+            r#"{"a":[1,-2,3.5,1e300,18446744073709551615,99999999999999999999],"b":{"c":null},"a":true}"#,
+            r#" "\u00e9\n\ud83d\ude00" "#,
+            "[]",
+            "{}",
+            "nul",
+            "[1,]",
+            "1 2",
+            "",
+            "\"\\ud800\"",
+        ] {
+            let mut budget = DecodeBudget::new(DecodeLimits::default(), NAME);
+            match (
+                parse_value(text.as_bytes(), &mut budget),
+                serde_json::from_str::<Value>(text),
+            ) {
+                (Ok(a), Ok(b)) => assert_eq!(a, b),
+                (Err(ParseError::Syntax(a)), Err(b)) => assert_eq!(a.to_string(), b.to_string()),
+                _ => panic!("{text}: one parser accepts what the other refuses"),
+            }
+        }
+        // Nesting stays bounded by serde_json's own recursion limit.
+        let deep = "[".repeat(200);
+        let mut budget = DecodeBudget::new(DecodeLimits::default(), NAME);
+        assert!(matches!(
+            parse_value(deep.as_bytes(), &mut budget),
+            Err(ParseError::Syntax(e)) if e.to_string().contains("recursion")
+        ));
+    }
+
+    /// One 1,000-byte key over 1,000 leaves: 10 KB of values, 1 MB of flattened keys.
+    fn long_key() -> Value {
+        let leaves: Map<String, Value> = (0..1_000).map(|i| (i.to_string(), json!(1))).collect();
+        json!({ "k".repeat(1_000): leaves })
+    }
+
+    #[tokio::test]
+    async fn a_long_key_repeated_over_many_leaves_is_refused() {
+        let limits = capped(u64::MAX, 512 * 1024);
+        let text = long_key().to_string();
+        let m = refusal(limits, bytes(&text, None), json!({})).await;
+        assert!(m.contains("PARSER_MAX_DECODED_MB"), "{m}");
+        // Same through array indexes, and for the fields of an upstream document.
+        let items: Vec<Value> = (0..1_000).map(|_| json!({"a": 1})).collect();
+        let arrays = json!({ "k".repeat(1_000): items }).to_string();
+        let flat = json!({"flatten_arrays": true});
+        let m = refusal(limits, bytes(&arrays, None), flat).await;
+        assert!(m.contains("PARSER_MAX_DECODED_MB"), "{m}");
+        let doc = Document {
+            fields: long_key().as_object().unwrap().clone(),
+            ..Document::new("")
+        };
+        let m = refusal(limits, PluginInput::Documents(vec![doc]), json!({})).await;
+        assert!(m.contains("PARSER_MAX_DECODED_MB"), "{m}");
+    }
+
+    #[test]
+    fn values_of_other_formats_count_their_flattened_keys_on_the_callers_budget() {
+        let mut budget = DecodeBudget::new(capped(u64::MAX, 256 * 1024), "x");
+        let value = long_key();
+        budget.hold(value_memory(&value)).unwrap();
+        let (ctx, cfg) = (ActivityContext::noop(), FlattenConfig::default());
+        let meta = DocumentMeta::default();
+        let mut docs = DocumentBuilder::new(&ctx, &cfg, &meta, "x");
+        let err = docs.push(value, "x_0".into(), &mut budget).unwrap_err();
+        assert!(matches!(err, PluginError::InvalidInput(_)), "{err}");
+    }
+
+    #[tokio::test]
+    async fn every_document_counts_even_when_its_value_is_tiny() {
+        // 1,000 numbers are 32 KB of values, but 1,000 documents.
+        let payload = format!("[{}1]", "1,".repeat(999));
+        let limits = capped(u64::MAX, 100 * 1024);
+        let m = refusal(limits, bytes(&payload, None), json!({})).await;
+        assert!(m.contains("PARSER_MAX_DECODED_MB"), "{m}");
+    }
+
+    #[test]
+    fn what_a_payload_takes_is_drawn_from_the_shared_memory_once() {
+        use meili_ingest_plugin_sdk::memory::MemoryPool;
+        let pool = MemoryPool::new(1 << 30);
+        let ctx = ActivityContext::noop().with_memory(pool.lease(Default::default()));
+        // The first line alone is 2 MB: parsed as a whole payload, then as a line.
+        let line = format!("\"{}\"\n", "x".repeat(2 << 20));
+        let data = line.repeat(2);
+        let (roots, budget) = parse_payload(
+            &ctx,
+            data.as_bytes(),
+            &Root::WrapperKeys,
+            DecodeLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(roots.len(), 2);
+        // The two texts, without the payload, which the worker already counted.
+        assert!(budget.held() >= 2 * data.len() as u64);
+        let texts = budget.held() - data.len() as u64;
+        assert!(pool.used() >= texts);
+        assert!(pool.used() < texts + (2 << 20), "{}", pool.used());
     }
 }

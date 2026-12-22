@@ -47,6 +47,8 @@ pub mod context;
 pub mod cost;
 pub mod env;
 pub mod error;
+pub mod limits;
+pub mod memory;
 pub mod tenant;
 pub mod types;
 pub mod vendor;
@@ -57,6 +59,8 @@ pub use ai::AiTarget;
 pub use async_trait::async_trait;
 pub use context::ActivityContext;
 pub use error::PluginError;
+pub use limits::{DecodeBudget, DecodeLimits};
+pub use memory::{MemoryLease, MemoryPool};
 pub use tenant::{MAX_TENANT_ID_LEN, RowScope, validate_tenant_id};
 pub use types::*;
 

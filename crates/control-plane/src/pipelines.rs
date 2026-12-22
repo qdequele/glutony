@@ -587,6 +587,24 @@ mod tests {
     }
 
     #[test]
+    fn prepare_bounds_the_steps() {
+        use meili_ingest_plugin_sdk::{MAX_PIPELINE_STEPS, MAX_STEP_NAME_LEN};
+        let reject = |d: &mut PipelineDefinition| {
+            let e = prepare_definition(d).expect_err("rejected");
+            (e.code(), e.to_string())
+        };
+        let mut d = def("wide", &vec!["chunker"; MAX_PIPELINE_STEPS + 1]);
+        let too_many = "pipeline has 501 steps, the maximum is 500";
+        assert_eq!(reject(&mut d), ("validation", too_many.to_string()));
+        d.steps.truncate(MAX_PIPELINE_STEPS);
+        prepare_definition(&mut d).unwrap();
+        d.steps[1].id = "x".repeat(MAX_STEP_NAME_LEN + 1);
+        d.steps.truncate(2);
+        let too_long = "steps[1].id is 257 characters long, the maximum is 256";
+        assert_eq!(reject(&mut d), ("validation", too_long.to_string()));
+    }
+
+    #[test]
     fn prepare_normalizes_and_validates() {
         let mut d = def("ok", &["pdf_extractor", "chunker", "meili_indexer"]);
         d.builtin = true; // clients cannot claim builtin status

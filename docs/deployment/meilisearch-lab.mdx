@@ -191,7 +191,8 @@ balance check), the failed job's reason when the run's jobs failed, or `internal
   ever fails to load later, every call is flagged unpriced (never priced at the
   bundled rates).
 - Jobs without a canonical-UUID tenant (standalone, Cloud projects) are never sent.
-  Failed and cancelled jobs are: provider cost already spent is real.
+  Failed and cancelled jobs are: provider cost already spent is real, and so are the
+  documents Meilisearch had accepted before the job stopped.
 
 ### Delivery
 

@@ -53,6 +53,16 @@ token. Activities inherit workflow cancellation, so without that a cancelled job
 be killed before it could report anything.
 </Note>
 
+A cancelled job waits for its running steps to stop before it reports, because only they
+know how many documents they had written. Steps learn about the cancellation from their
+next heartbeat, so this takes a few seconds, and up to about a minute when a worker is
+unresponsive. Once a batch of an indexer step has failed, only the batches known to have
+succeeded count.
+
+The report is kept under 1 MB. In a job with very many steps, or very long names and
+errors, those are shortened and the steps that still do not fit are added up into a few
+rows. The totals, and what is billed, do not change.
+
 Temporal retries the activity until it succeeds, which makes delivery at-least-once and
 survives a worker crash. There is no attempt limit: the activity retries with a
 5-minute maximum interval for up to 7 days, in every deployment. During an outage of
@@ -75,7 +85,8 @@ sorting key.
 extracts then chunks then indexes reports it three times. That measures work done,
 not corpus size. The rollups expose `documents_indexed` for the number that actually
 reached Meilisearch, taken from the job row: the documents its `meili_indexer` steps
-wrote (0 for a job cancelled before indexing), or the final step's count for a
+wrote, including those Meilisearch accepted before a step failed or was cancelled (0 for a
+job cancelled before indexing), or the final step's count for a
 succeeded pipeline with no indexer. That is the figure to report.
 </Note>
 

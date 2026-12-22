@@ -7,6 +7,7 @@ use meili_ingest_plugin_sdk::{
     Backoff, INDEXER_PLUGIN, IndexReport, JobStatus, PipelineDefinition, PluginInput, PluginOutput,
     RetryConfig, StepActivityOutput, StepDefinition, StepResult, UsageUnits,
 };
+use meili_ingest_usage::{clean_error, short_name};
 
 /// Steps whose dependencies are all in `done` and that are not yet done themselves,
 /// in `order` (topological) order.
@@ -133,6 +134,11 @@ pub struct StepMetering {
     pub input_bytes: u64,
     /// Billable units the plugin reported, summed across the branches that completed.
     pub usage: UsageUnits,
+    /// Documents the step produced, summed across the branches that completed and
+    /// counted by the activity before it spilled its output (a spilled output reaches
+    /// the workflow as a `Ref`, which counts none), plus the ones the branches that
+    /// stopped had written to the destination.
+    pub documents: usize,
 }
 
 impl StepMetering {
@@ -143,6 +149,7 @@ impl StepMetering {
             duration_ms: 0,
             input_bytes: 0,
             usage: UsageUnits::none(),
+            documents: 0,
         }
     }
 }
@@ -152,10 +159,7 @@ impl StepMetering {
 pub struct StepOutcome {
     /// The step's output (`Many` of the branch outputs when fanned out).
     pub output: PluginOutput,
-    /// Documents the step produced, counted by the activity before it spilled its
-    /// output: a spilled output reaches the workflow as a `Ref`, which counts none.
-    pub documents: usize,
-    /// What it consumed.
+    /// What it consumed and how many documents it produced.
     pub metering: StepMetering,
 }
 
@@ -163,14 +167,15 @@ pub struct StepOutcome {
 /// branches that finished spent tokens and CPU whatever happened to their siblings.
 #[derive(Debug, Clone, PartialEq)]
 pub enum StepFailure {
-    /// Cancelled. `Some` when branches had already completed.
+    /// Cancelled. `Some` when branches had already completed or documents were written.
     Cancelled(Option<StepMetering>),
     /// Failed, with the reason.
     Failed {
         /// Why.
         message: String,
-        /// What the branches that completed consumed.
-        metering: StepMetering,
+        /// What the branches that completed consumed, and every document written. Boxed
+        /// to keep the error small.
+        metering: Box<StepMetering>,
     },
 }
 
@@ -178,9 +183,17 @@ pub enum StepFailure {
 #[derive(Debug, Clone, PartialEq)]
 pub enum BranchError {
     /// The activity was cancelled.
-    Cancelled,
-    /// The activity failed, with the reason.
-    Failed(String),
+    Cancelled {
+        /// Documents the destination had accepted, over every attempt.
+        documents: usize,
+    },
+    /// The activity failed.
+    Failed {
+        /// Why.
+        message: String,
+        /// Documents the destination had accepted, over every attempt.
+        documents: usize,
+    },
 }
 
 /// Fold the results of a fanned-out step's branches into the step's outcome.
@@ -188,14 +201,13 @@ pub enum BranchError {
 /// Metering is summed across branches: one fanned-out step is one billable line,
 /// however many activities carried it out. A failed branch fails the step and takes
 /// precedence over a cancelled one; either way the sums of the branches that did
-/// complete are kept.
+/// complete are kept, and the documents the others had written are added to them.
 pub fn merge_branches(
     results: Vec<Result<StepActivityOutput, BranchError>>,
 ) -> Result<StepOutcome, StepFailure> {
     let total = results.len();
     let mut outputs = Vec::with_capacity(total);
     let mut metering = StepMetering::none(total);
-    let mut documents = 0;
     let mut cancelled = false;
     let mut first_error: Option<String> = None;
     for result in results {
@@ -204,12 +216,16 @@ pub fn merge_branches(
                 metering.duration_ms += o.duration_ms;
                 metering.input_bytes += o.input_bytes;
                 metering.usage.merge(o.usage);
-                documents += o.documents_out as usize;
+                metering.documents += o.documents_out as usize;
                 outputs.push(o.output);
             }
-            Err(BranchError::Cancelled) => cancelled = true,
-            Err(BranchError::Failed(msg)) => {
-                first_error.get_or_insert(msg);
+            Err(BranchError::Cancelled { documents }) => {
+                metering.documents += documents;
+                cancelled = true;
+            }
+            Err(BranchError::Failed { message, documents }) => {
+                metering.documents += documents;
+                first_error.get_or_insert(message);
             }
         }
     }
@@ -219,17 +235,16 @@ pub fn merge_branches(
                 "{} of {total} branches failed; first error: {msg}",
                 total - outputs.len()
             ),
-            metering,
+            metering: Box::new(metering),
         });
     }
     if cancelled {
         return Err(StepFailure::Cancelled(
-            (!outputs.is_empty()).then_some(metering),
+            (!outputs.is_empty() || metering.documents > 0).then_some(metering),
         ));
     }
     Ok(StepOutcome {
         output: PluginOutput::Many(outputs),
-        documents,
         metering,
     })
 }
@@ -247,8 +262,7 @@ pub enum RoundEnd {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Round {
     /// One row per step to record, the steps that completed first: a job that stops
-    /// here must end on the row of a step that did not complete (the usage event
-    /// reads the job's document count off the last row).
+    /// here ends on the row of a step that did not complete.
     pub rows: Vec<StepResult>,
     /// Outputs of the steps that completed, by step id.
     pub outputs: Vec<(String, PluginOutput)>,
@@ -262,7 +276,6 @@ pub struct Round {
 fn step_row(
     step: &StepDefinition,
     status: JobStatus,
-    document_count: usize,
     error: Option<String>,
     metering: StepMetering,
 ) -> StepResult {
@@ -270,7 +283,7 @@ fn step_row(
         step_id: step.id.clone(),
         plugin: step.plugin.clone(),
         status,
-        document_count,
+        document_count: metering.documents,
         branches: metering.branches,
         error,
         duration_ms: metering.duration_ms,
@@ -298,35 +311,29 @@ pub fn settle_round(
                 {
                     round.index_report = Some(r.clone());
                 }
-                round.rows.push(step_row(
-                    step,
-                    JobStatus::Succeeded,
-                    outcome.documents,
-                    None,
-                    outcome.metering,
-                ));
+                round
+                    .rows
+                    .push(step_row(step, JobStatus::Succeeded, None, outcome.metering));
                 round.outputs.push((step.id.clone(), outcome.output));
             }
             Err(StepFailure::Cancelled(partial)) => {
                 round.end.get_or_insert(RoundEnd::Cancelled);
                 if let Some(metering) = partial {
-                    stopped.push(step_row(step, JobStatus::Cancelled, 0, None, metering));
+                    stopped.push(step_row(step, JobStatus::Cancelled, None, metering));
                 }
             }
             Err(StepFailure::Failed { message, metering }) => {
+                // Cleaned once assembled: the prefixes added on the way (branches, ids)
+                // count too. The job's error travels in payloads of its own.
+                let message = clean_error(&message);
                 round.end.get_or_insert_with(|| {
-                    RoundEnd::Failed(format!(
+                    RoundEnd::Failed(clean_error(&format!(
                         "step {} ({}) failed: {message}",
-                        step.id, step.plugin
-                    ))
+                        short_name(&step.id),
+                        short_name(&step.plugin)
+                    )))
                 });
-                stopped.push(step_row(
-                    step,
-                    JobStatus::Failed,
-                    0,
-                    Some(message),
-                    metering,
-                ));
+                stopped.push(step_row(step, JobStatus::Failed, Some(message), *metering));
             }
         }
     }
@@ -599,12 +606,45 @@ mod tests {
         }
     }
 
+    fn branch_failed(message: &str) -> BranchError {
+        BranchError::Failed {
+            message: message.into(),
+            documents: 0,
+        }
+    }
+
+    /// A fanned-out indexer: one branch done (1 document), one failed after 40, one
+    /// cancelled after 2. All 43 are in Meilisearch.
+    #[test]
+    fn a_step_that_stopped_counts_every_document_it_wrote() {
+        let err = merge_branches(vec![
+            Ok(branch_ok(1, 1, 1)),
+            Err(BranchError::Failed {
+                message: "task failed".into(),
+                documents: 40,
+            }),
+            Err(BranchError::Cancelled { documents: 2 }),
+        ])
+        .expect_err("a branch failed");
+        let round = settle_round(&steps(&["index"]), vec![Err(err)]);
+        assert_eq!(round.rows[0].status, JobStatus::Failed);
+        assert_eq!(round.rows[0].document_count, 43);
+
+        // Cancelled with documents written but no branch done: still a row.
+        let err = merge_branches(vec![Err(BranchError::Cancelled { documents: 5 })])
+            .expect_err("cancelled");
+        let round = settle_round(&steps(&["index"]), vec![Err(err)]);
+        assert_eq!(round.end, Some(RoundEnd::Cancelled));
+        assert_eq!(round.rows[0].status, JobStatus::Cancelled);
+        assert_eq!(round.rows[0].document_count, 5);
+    }
+
     #[test]
     fn merged_branches_sum_their_metering() {
         let out = merge_branches(vec![Ok(branch_ok(10, 5, 100)), Ok(branch_ok(20, 7, 200))])
             .expect("both branches completed");
         assert_eq!(out.output.document_count(), 2);
-        assert_eq!(out.documents, 2);
+        assert_eq!(out.metering.documents, 2);
         assert!(matches!(&out.output, PluginOutput::Many(o) if o.len() == 2));
         assert_eq!(out.metering.branches, 2);
         assert_eq!(out.metering.duration_ms, 12);
@@ -633,9 +673,9 @@ mod tests {
     fn a_failed_branch_keeps_what_its_siblings_consumed() {
         let err = merge_branches(vec![
             Ok(branch_ok(10, 5, 100)),
-            Err(BranchError::Failed("provider said no".into())),
+            Err(branch_failed("provider said no")),
             Ok(branch_ok(20, 7, 200)),
-            Err(BranchError::Failed("second error".into())),
+            Err(branch_failed("second error")),
         ])
         .expect_err("a branch failed");
         let StepFailure::Failed { message, metering } = err else {
@@ -654,8 +694,8 @@ mod tests {
     #[test]
     fn a_failed_branch_wins_over_a_cancelled_one() {
         let err = merge_branches(vec![
-            Err(BranchError::Cancelled),
-            Err(BranchError::Failed("boom".into())),
+            Err(BranchError::Cancelled { documents: 0 }),
+            Err(branch_failed("boom")),
         ])
         .expect_err("nothing completed");
         assert!(
@@ -666,8 +706,11 @@ mod tests {
 
     #[test]
     fn a_cancelled_fan_out_keeps_what_completed() {
-        let err = merge_branches(vec![Ok(branch_ok(10, 5, 100)), Err(BranchError::Cancelled)])
-            .expect_err("a branch was cancelled");
+        let err = merge_branches(vec![
+            Ok(branch_ok(10, 5, 100)),
+            Err(BranchError::Cancelled { documents: 0 }),
+        ])
+        .expect_err("a branch was cancelled");
         let StepFailure::Cancelled(Some(metering)) = err else {
             panic!("unexpected {err:?}");
         };
@@ -675,7 +718,7 @@ mod tests {
         assert_eq!(metering.usage.llm_input_tokens, 10);
         // Nothing completed: nothing to meter.
         assert_eq!(
-            merge_branches(vec![Err(BranchError::Cancelled)]),
+            merge_branches(vec![Err(BranchError::Cancelled { documents: 0 })]),
             Err(StepFailure::Cancelled(None))
         );
     }
@@ -693,12 +736,12 @@ mod tests {
                 Document::with_id("a", "x"),
                 Document::with_id("b", "y"),
             ]),
-            documents: 2,
             metering: StepMetering {
                 branches: 1,
                 duration_ms: 40,
                 input_bytes: 9,
                 usage: UsageUnits::llm(tokens, 1),
+                documents: 2,
             },
         }
     }
@@ -706,12 +749,28 @@ mod tests {
     fn failed(message: &str, metering: StepMetering) -> StepFailure {
         StepFailure::Failed {
             message: message.into(),
-            metering,
+            metering: Box::new(metering),
         }
     }
 
     fn steps(ids: &[&str]) -> Vec<StepDefinition> {
         ids.iter().map(|id| StepDefinition::new(*id, "x")).collect()
+    }
+
+    #[test]
+    fn the_job_error_stays_small_whatever_the_step_is_called() {
+        let ready = [StepDefinition::new("s".repeat(1_050_000), "p")];
+        let long = format!("{} (no_gateway)", "x".repeat(5_000));
+        let round = settle_round(&ready, vec![Err(failed(&long, StepMetering::none(1)))]);
+        let Some(RoundEnd::Failed(error)) = round.end else {
+            panic!("{:?}", round.end)
+        };
+        assert!(error.starts_with("step sss"), "{error}");
+        assert!(error.contains("(p) failed: x"), "{error}");
+        assert!(error.ends_with("(no_gateway)"), "{error}");
+        for text in [&error, round.rows[0].error.as_ref().unwrap()] {
+            assert!(text.chars().count() <= meili_ingest_usage::MAX_JOB_ERROR_CHARS);
+        }
     }
 
     #[test]
@@ -745,8 +804,7 @@ mod tests {
             Some(RoundEnd::Failed("step b (x) failed: boom".into()))
         );
         assert_eq!(round.outputs.len(), 1);
-        // The sibling's tokens are billed; the failed step comes last, so the job
-        // reports no documents.
+        // The sibling's tokens are billed; the failed step comes last.
         let rows: Vec<_> = round
             .rows
             .iter()
@@ -772,6 +830,7 @@ mod tests {
             duration_ms: 1_000,
             input_bytes: 2_000,
             usage: UsageUnits::llm(900, 90),
+            documents: 0,
         };
         let round = settle_round(
             &steps(&["enrich"]),
@@ -812,6 +871,7 @@ mod tests {
             duration_ms: 30,
             input_bytes: 3,
             usage: UsageUnits::llm(7, 1),
+            documents: 0,
         };
         let round = settle_round(
             &steps(&["b", "c", "d"]),
@@ -876,7 +936,6 @@ mod tests {
         };
         let indexed = |report: &IndexReport| StepOutcome {
             output: PluginOutput::Indexed(report.clone()),
-            documents: report.document_count,
             metering: StepMetering::none(1),
         };
         let ready = vec![

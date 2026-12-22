@@ -5,10 +5,14 @@ use std::io::Read as _;
 use futures::StreamExt as _;
 
 use crate::SourceError;
+use meili_ingest_plugin_sdk::MemoryLease;
+use serde::{Deserialize, Serialize};
+
 use crate::connector::{Resolution, ResolveRuntime, ResolvedItem, SourceConnector};
 use crate::guard::UrlGuard;
 use crate::host_policy::HostPolicy;
 use crate::model::{FetchAuth, IncrementalState, Location};
+use crate::spool::PART;
 use crate::template::render;
 
 /// Fetches one URL.
@@ -38,6 +42,16 @@ impl SourceConnector for UrlConnector {
             .map_err(|e| SourceError::Template(format!("{rendered:?} is not a url: {e}")))?;
 
         let max_bytes = rt.limits.max_bytes;
+        // An earlier attempt of this run may have it all, and found no memory to read it.
+        // Without room for what that attempt needed there is no use in asking the server.
+        rt.memory.book()?;
+        if let Some(spool) = &rt.spool
+            && let Some(about) = spool.finished().await?
+            && let Ok(fetched) = serde_json::from_str::<Fetched>(&about)
+        {
+            let body = spool.read(&rt.memory).await?;
+            return decode(body, fetched, &parsed, rt).await;
+        }
         let verb = method.as_deref().unwrap_or("GET");
         let mut method = reqwest::Method::from_bytes(verb.as_bytes())
             .map_err(|_| SourceError::Blocked(format!("invalid http method {verb:?}")))?;
@@ -140,6 +154,13 @@ impl SourceConnector for UrlConnector {
         // run at once. The cap is enforced DURING the stream, not after.
         let mut hasher = blake3::Hasher::new();
         let mut body: Vec<u8> = Vec::new();
+        let mut size = 0u64;
+        let mut spooled = None;
+        let most = if rt.spool.is_some() {
+            PART as u64
+        } else {
+            max_bytes
+        };
         let mut stream = response.bytes_stream();
         let idle = rt.limits.idle_timeout;
         loop {
@@ -154,7 +175,7 @@ impl SourceConnector for UrlConnector {
                     ))
                 })?;
             let Some(chunk) = next else { break };
-            let chunk = chunk.map_err(|e| {
+            let mut chunk = chunk.map_err(|e| {
                 SourceError::Fetch(if e.is_timeout() {
                     format!(
                         "reading {parsed}: the download did not finish within {} s",
@@ -164,13 +185,29 @@ impl SourceConnector for UrlConnector {
                     format!("reading {parsed}: {e}")
                 })
             })?;
-            if body.len() as u64 + chunk.len() as u64 > max_bytes {
+            size += chunk.len() as u64;
+            if size > max_bytes {
                 return Err(SourceError::TooLarge(format!(
                     "GET {parsed}: body exceeds the {max_bytes} byte cap"
                 )));
             }
             hasher.update(&chunk);
-            body.extend_from_slice(&chunk);
+            if let Some(spool) = &rt.spool {
+                while body.len() + chunk.len() >= PART {
+                    let piece = chunk.split_to(PART - body.len());
+                    append(&mut body, &piece, most, &rt.memory).await?;
+                    if spooled.is_none() {
+                        spooled = Some(spool.start().await?);
+                    }
+                    if let Some(spooled) = &mut spooled {
+                        let part = std::mem::take(&mut body);
+                        let held = part.capacity() as u64;
+                        spooled.write(part).await?;
+                        rt.memory.shrink(held);
+                    }
+                }
+            }
+            append(&mut body, &chunk, most, &rt.memory).await?;
         }
         let hash = hasher.finalize().to_hex().to_string();
 
@@ -180,33 +217,98 @@ impl SourceConnector for UrlConnector {
             return Ok(Resolution::Unchanged);
         }
 
-        // Inflating and sniffing up to `max_bytes` is seconds of CPU: off the async
-        // worker threads, which the worker's other activities share.
-        let filename = last_segment(parsed.path());
-        let (bytes, filename, mime) = tokio::task::spawn_blocking(move || {
-            let (bytes, filename) = maybe_gunzip(body, filename, max_bytes)?;
-            let mime = header_mime
-                .or_else(|| detect_mime(&bytes, filename.as_deref()))
-                .unwrap_or_else(|| "application/octet-stream".to_string());
-            Ok::<_, SourceError>((bytes, filename, mime))
-        })
-        .await
-        .map_err(|e| SourceError::Fetch(format!("decoding {parsed}: {e}")))??;
-
-        Ok(Resolution::Items {
-            items: vec![ResolvedItem {
-                bytes,
-                mime,
-                filename,
-                charset,
-            }],
+        let fetched = Fetched {
+            header_mime,
+            charset,
             state: IncrementalState {
                 etag,
                 last_modified,
                 hash: Some(hash),
             },
-        })
+        };
+        // An attempt that comes back for memory must not download the file a third time.
+        if spooled.is_none()
+            && rt.memory.need() > 0
+            && let Some(spool) = &rt.spool
+        {
+            spooled = Some(spool.start().await?);
+        }
+        if let (Some(mut writer), Some(spool)) = (spooled, &rt.spool) {
+            let held = body.capacity() as u64;
+            if !body.is_empty() {
+                writer.write(body).await?;
+            }
+            rt.memory.shrink(held);
+            let about = serde_json::to_string(&fetched)
+                .map_err(|e| SourceError::Fetch(format!("{parsed}: {e}")))?;
+            writer.finish(about).await?;
+            body = spool.read(&rt.memory).await?;
+        }
+        decode(body, fetched, &parsed, rt).await
     }
+}
+
+/// What the answer said about a body that was read to its end.
+#[derive(Debug, Serialize, Deserialize)]
+struct Fetched {
+    header_mime: Option<String>,
+    charset: Option<String>,
+    state: IncrementalState,
+}
+
+/// The item in `body`, as `url` answered it.
+async fn decode(
+    body: Vec<u8>,
+    fetched: Fetched,
+    url: &url::Url,
+    rt: &ResolveRuntime,
+) -> Result<Resolution, SourceError> {
+    // Inflating and sniffing up to `max_bytes` is seconds of CPU: off the async worker
+    // threads, which the worker's other activities share.
+    let filename = last_segment(url.path());
+    let memory = rt.memory.clone();
+    let max_bytes = rt.limits.max_bytes;
+    let header_mime = fetched.header_mime;
+    let (bytes, filename, mime) = tokio::task::spawn_blocking(move || {
+        let (bytes, filename) = maybe_gunzip(body, filename, max_bytes, &memory)?;
+        let mime = header_mime
+            .or_else(|| detect_mime(&bytes, filename.as_deref()))
+            .unwrap_or_else(|| "application/octet-stream".to_string());
+        Ok::<_, SourceError>((bytes, filename, mime))
+    })
+    .await
+    .map_err(|e| SourceError::Fetch(format!("decoding {url}: {e}")))??;
+
+    Ok(Resolution::Items {
+        items: vec![ResolvedItem {
+            bytes,
+            mime,
+            filename,
+            charset: fetched.charset,
+        }],
+        state: fetched.state,
+    })
+}
+
+/// Append `chunk` to `body`, which never gets larger than `most`: a larger buffer is
+/// counted before it is allocated, next to the one it is copied from.
+async fn append(
+    body: &mut Vec<u8>,
+    chunk: &[u8],
+    most: u64,
+    memory: &MemoryLease,
+) -> Result<(), SourceError> {
+    let needed = body.len() + chunk.len();
+    if needed > body.capacity() {
+        let capacity = grown(body.capacity(), needed, most);
+        memory.grow(capacity as u64).await?;
+        let mut bigger = Vec::with_capacity(capacity);
+        bigger.extend_from_slice(body);
+        let old = std::mem::replace(body, bigger);
+        memory.shrink(old.capacity() as u64);
+    }
+    body.extend_from_slice(chunk);
+    Ok(())
 }
 
 /// Learn the media type behind `url` without downloading it, for a URL whose name says
@@ -318,27 +420,59 @@ fn last_segment(path: &str) -> Option<String> {
 /// The output is capped at `max_bytes` like the download: gzip compresses repetitive
 /// input by over 1000x, so a small file could otherwise expand to exhaust the worker's
 /// memory.
+///
+/// The output is counted in `memory` as it grows, and the compressed body given back.
 fn maybe_gunzip(
     body: Vec<u8>,
     filename: Option<String>,
     max_bytes: u64,
+    memory: &MemoryLease,
 ) -> Result<(Vec<u8>, Option<String>), SourceError> {
     if body.len() < 2 || body[0] != 0x1f || body[1] != 0x8b {
         return Ok((body, filename));
     }
-    let mut out = Vec::new();
-    flate2::read::GzDecoder::new(&body[..])
-        .take(max_bytes.saturating_add(1))
-        .read_to_end(&mut out)
-        .map_err(|e| SourceError::Fetch(format!("gunzip: {e}")))?;
-    if out.len() as u64 > max_bytes {
-        return Err(SourceError::TooLarge(format!(
-            "decompressed content exceeds the {max_bytes} byte cap"
-        )));
+    let mut out: Vec<u8> = Vec::new();
+    let mut decoder = flate2::read::GzDecoder::new(&body[..]);
+    let mut chunk = [0u8; 16 * 1024];
+    loop {
+        let read = match decoder.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(SourceError::Fetch(format!("gunzip: {e}"))),
+        };
+        let needed = out.len() + read;
+        if needed as u64 > max_bytes {
+            return Err(SourceError::TooLarge(format!(
+                "decompressed content exceeds the {max_bytes} byte cap"
+            )));
+        }
+        if needed > out.capacity() {
+            let capacity = grown(out.capacity(), needed, max_bytes);
+            memory.grow_blocking(capacity as u64)?;
+            let old = out.capacity() as u64;
+            let mut bigger = Vec::with_capacity(capacity);
+            bigger.extend_from_slice(&out);
+            out = bigger;
+            memory.shrink(old);
+        }
+        out.extend_from_slice(&chunk[..read]);
     }
+    memory.shrink(body.capacity() as u64);
+    drop(body);
     // Strip the .gz so MIME detection sees the real extension.
     let stripped = filename.map(|f| f.strip_suffix(".gz").map(str::to_owned).unwrap_or(f));
     Ok((out, stripped))
+}
+
+/// Capacity of a buffer that has to hold `needed` bytes: doubled, from 64 KiB, and not
+/// above the cap.
+fn grown(capacity: usize, needed: usize, max_bytes: u64) -> usize {
+    capacity
+        .saturating_mul(2)
+        .max(64 * 1024)
+        .min(usize::try_from(max_bytes).unwrap_or(usize::MAX))
+        .max(needed)
 }
 
 /// Pick a MIME from the content, falling back to the filename's extension.
@@ -403,8 +537,12 @@ mod tests {
     use super::*;
     use crate::guard::UrlGuard;
     use crate::host_policy::HostPolicy;
+    use crate::spool::{Spool, SpoolWriter};
     use chrono::{DateTime, TimeZone, Utc};
+    use meili_ingest_plugin_sdk::{MemoryPool, PluginError};
     use std::io::Write as _;
+    use std::sync::Arc;
+    use std::time::Duration;
     use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -418,7 +556,130 @@ mod tests {
             limits: UrlGuard::default(),
             scheduled_at,
             timezone: "UTC".to_string(),
+            memory: MemoryLease::unlimited(),
+            spool: None,
         }
+    }
+
+    /// Keeps the parts it was given, and what was said about them once complete.
+    #[derive(Debug, Default)]
+    struct Kept(std::sync::Mutex<(Vec<Vec<u8>>, Option<String>)>);
+
+    #[async_trait::async_trait]
+    impl Spool for Arc<Kept> {
+        async fn start(&self) -> Result<Box<dyn SpoolWriter>, PluginError> {
+            Ok(Box::new(self.clone()))
+        }
+        async fn finished(&self) -> Result<Option<String>, PluginError> {
+            Ok(self.0.lock().unwrap().1.clone())
+        }
+        async fn read(&self, memory: &MemoryLease) -> Result<Vec<u8>, PluginError> {
+            let body = self.0.lock().unwrap().0.concat();
+            memory.grow(body.len() as u64).await?;
+            Ok(body)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl SpoolWriter for Arc<Kept> {
+        async fn write(&mut self, part: Vec<u8>) -> Result<(), PluginError> {
+            self.0.lock().unwrap().0.push(part);
+            Ok(())
+        }
+        async fn finish(self: Box<Self>, about: String) -> Result<(), PluginError> {
+            self.0.lock().unwrap().1 = Some(about);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_large_body_is_spooled_and_downloaded_once() {
+        let body = vec![b'x'; 2 * PART + 5];
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/csv; charset=latin1")
+                    .insert_header("etag", "\"v1\"")
+                    .set_body_bytes(body.clone()),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let pool = MemoryPool::with_wait(128 << 20, Duration::ZERO);
+        let holder = pool.lease(Arc::default());
+        holder.grow(120 << 20).await.unwrap();
+        let spool = Arc::new(Kept::default());
+        let location = url_location(format!("{}/a.csv", server.uri()));
+        let resolve = |memory: MemoryLease| {
+            let rt = rt_without_guard(now())
+                .with_memory(memory)
+                .with_spool(Arc::new(spool.clone()));
+            let location = &location;
+            async move {
+                let state = IncrementalState::default();
+                UrlConnector.resolve(location, None, &state, &rt).await
+            }
+        };
+        // It fits part by part, and is refused only once it is complete.
+        let refused = pool.lease(Arc::default());
+        let err = resolve(refused.clone())
+            .await
+            .expect_err("no room to read it");
+        assert!(matches!(err, SourceError::Memory(_)), "{err}");
+        assert!(refused.was_refused());
+        let sizes: Vec<_> = spool.0.lock().unwrap().0.iter().map(Vec::len).collect();
+        assert_eq!(sizes, [PART, PART, 5]);
+        drop((refused, holder));
+
+        let Ok(Resolution::Items { items, state }) = resolve(pool.lease(Arc::default())).await
+        else {
+            panic!("it is read back")
+        };
+        assert!(items[0].bytes == body);
+        assert_eq!(items[0].mime, "text/csv");
+        assert_eq!(items[0].charset.as_deref(), Some("latin1"));
+        assert_eq!(state.etag.as_deref(), Some("\"v1\""));
+        assert!(state.hash.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_fetch_and_its_inflated_content_are_counted_in_memory() {
+        // 1 MiB of zeros behind about 1 KiB of gzip.
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        gz.write_all(&vec![0u8; 1 << 20]).unwrap();
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(gz.finish().unwrap()))
+            .mount(&server)
+            .await;
+        let pool = meili_ingest_plugin_sdk::MemoryPool::with_wait(
+            2 << 20,
+            std::time::Duration::from_millis(50),
+        );
+        let fetch = || async {
+            let lease = pool.lease(Default::default());
+            let rt = rt_without_guard(now()).with_memory(lease.clone());
+            let got = UrlConnector
+                .resolve(
+                    &url_location(format!("{}/a.json.gz", server.uri())),
+                    None,
+                    &IncrementalState::default(),
+                    &rt,
+                )
+                .await;
+            got.map(|_| lease.held())
+        };
+        let other = pool.lease(Default::default());
+        other.grow(1 << 20).await.unwrap();
+        let err = fetch().await.expect_err("no room for the inflated content");
+        assert!(
+            matches!(&err, SourceError::Memory(e) if e.is_retryable()),
+            "{err:?}"
+        );
+        drop(other);
+        assert!(fetch().await.unwrap() >= 1 << 20);
+        assert_eq!(pool.used(), 0);
     }
 
     /// A runtime whose policy allows exactly the given mock servers.
@@ -1066,20 +1327,31 @@ mod tests {
         let bomb = enc.finish().expect("finish");
         assert!(bomb.len() < 8 * 1024, "small on the wire: {}", bomb.len());
 
-        let err = maybe_gunzip(bomb.clone(), Some("x.json.gz".into()), 64 * 1024)
-            .expect_err("inflating past the cap is refused");
+        let unlimited = MemoryLease::unlimited();
+        let err = maybe_gunzip(
+            bomb.clone(),
+            Some("x.json.gz".into()),
+            64 * 1024,
+            &unlimited,
+        )
+        .expect_err("inflating past the cap is refused");
         assert!(matches!(err, SourceError::TooLarge(_)), "{err}");
 
-        let (out, name) =
-            maybe_gunzip(bomb, Some("x.json.gz".into()), 1 << 20).expect("exactly at the cap");
+        let (out, name) = maybe_gunzip(bomb, Some("x.json.gz".into()), 1 << 20, &unlimited)
+            .expect("exactly at the cap");
         assert_eq!(out.len(), 1 << 20);
         assert_eq!(name.as_deref(), Some("x.json"));
     }
 
     #[test]
     fn maybe_gunzip_passes_through_uncompressed_bodies() {
-        let (bytes, name) =
-            maybe_gunzip(b"plain".to_vec(), Some("a.json".into()), 1024).expect("no gzip");
+        let (bytes, name) = maybe_gunzip(
+            b"plain".to_vec(),
+            Some("a.json".into()),
+            1024,
+            &MemoryLease::unlimited(),
+        )
+        .expect("no gzip");
         assert_eq!(bytes, b"plain");
         assert_eq!(name.as_deref(), Some("a.json"));
     }
