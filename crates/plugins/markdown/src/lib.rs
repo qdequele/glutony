@@ -561,6 +561,16 @@ impl<'a> Line<'a> {
         self.rest.is_empty()
     }
 
+    /// Nodes it makes at most when it is blank: one with nothing on it is only a line
+    /// break, and only in code.
+    fn blank_nodes(&self, may_be_code: bool) -> u64 {
+        if self.blanks > 0 || !self.is_empty() {
+            4
+        } else {
+            u64::from(may_be_code)
+        }
+    }
+
     /// Whether it may be a footnote, whose label is not read as a marker.
     fn may_be_footnote(&self) -> bool {
         self.content.starts_with("[^")
@@ -893,7 +903,7 @@ impl Blocks {
             // The block, if this is its first line, and what is left of a tab.
             Some(1 + u64::from(has_cr) + u64::from(!was_code) + u64::from(line.has_tab))
         } else if as_text && is_kept_blank {
-            Some(own_line.max(4 * u64::from(self.may_be_code)))
+            Some(own_line.max(u64::from(self.may_be_code) * line.blank_nodes(true)))
         } else if !as_text {
             // Lines the parser takes nothing off join into one text.
             let joins = only_fence && !stripped && !has_cr;
@@ -1026,11 +1036,7 @@ fn parser_nodes(body: &str) -> (u64, u64) {
                 continue;
             }
             if line.is_blank() {
-                nodes += if blocks.may_be_code || !line.is_empty() {
-                    4
-                } else {
-                    0
-                };
+                nodes += line.blank_nodes(blocks.may_be_code);
                 previous_row = 0;
                 quotes = 0;
                 in_table = false;
@@ -2018,6 +2024,9 @@ Hard break above.
             "*a* __b__ ~~c~~ `d` &amp; \\* ![e](f) <b>\n",
             "term\n: one\n: two\n\n",
             "\tcode\n",
+            "    a\n\n\n    b\n",
+            "[^1]: a\n\n    b\n\n",
+            "- a\n\n  b\n\n  - c\n\n    d\n\n",
         ] {
             let md = md.repeat(20);
             let nodes = Parser::new_ext(&md, OPTIONS)
