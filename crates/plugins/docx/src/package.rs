@@ -12,7 +12,7 @@ use std::io::{Cursor, Read, Seek};
 
 use docx_rs::{EventReader, FromXML, Rels, XmlEvent};
 use meili_ingest_plugin_sdk::PluginError;
-use meili_ingest_plugin_sdk::limits::DecodeBudget;
+use meili_ingest_plugin_sdk::limits::{DecodeBudget, text_memory};
 use zip::ZipArchive;
 
 use crate::NAME;
@@ -42,9 +42,18 @@ const MAX_ELEMENT_DEPTH: usize = 160;
 const DOCUMENT_TYPE: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument";
 
-/// The main part's XML, checked and ready for `docx_rs::Document::from_xml`. `budget` is
-/// charged for the inflated parts and for the tree `docx-rs` builds from them.
-pub(crate) fn document_xml(data: &[u8], budget: &mut DecodeBudget) -> Result<Vec<u8>, PluginError> {
+/// The main part, checked.
+#[derive(Debug)]
+pub(crate) struct MainPart {
+    /// Ready for `docx_rs::Document::from_xml`.
+    pub xml: Vec<u8>,
+    /// Bytes of text between its tags.
+    pub text: u64,
+}
+
+/// Read and check the main part. `budget` then holds its XML and the tree `docx-rs` builds
+/// from it.
+pub(crate) fn main_part(data: &[u8], budget: &mut DecodeBudget) -> Result<MainPart, PluginError> {
     let mut archive = ZipArchive::new(Cursor::new(data)).map_err(|e| {
         PluginError::NonRetryable(format!("not a readable .docx (OOXML zip) file: {e}"))
     })?;
@@ -58,8 +67,8 @@ pub(crate) fn document_xml(data: &[u8], budget: &mut DecodeBudget) -> Result<Vec
         .replace('\\', "/");
     let part = part.trim_start_matches('/');
     let xml = read_part(&mut archive, part, budget)?;
-    check_xml(&xml, part, budget)?;
-    Ok(xml)
+    let text = check_xml(&xml, part, budget)?;
+    Ok(MainPart { xml, text })
 }
 
 /// Inflate one part, bounded by [`MAX_PART_BYTES`] and `budget`.
@@ -80,8 +89,8 @@ fn read_part<R: Read + Seek>(
              refusing to decompress (possible zip bomb)"
         )));
     }
-    budget.add_bytes(declared)?;
-    let mut data = Vec::new();
+    budget.hold(declared)?;
+    let mut data = Vec::with_capacity(declared as usize + 1);
     // One byte past the declared size tells a header that understates it from an exact fit.
     entry
         .take(declared.saturating_add(1))
@@ -101,7 +110,8 @@ fn read_part<R: Read + Seek>(
 
 /// Walk `xml` with the parser `docx-rs` uses, but without recursion: refuse nesting past
 /// the caps and XML that is malformed or cut short, and charge `budget` for the tree.
-fn check_xml(xml: &[u8], part: &str, budget: &mut DecodeBudget) -> Result<(), PluginError> {
+/// Returns the bytes of text.
+fn check_xml(xml: &[u8], part: &str, budget: &mut DecodeBudget) -> Result<u64, PluginError> {
     let malformed = |e: String| {
         PluginError::NonRetryable(format!("malformed XML in `{part}` of the docx: {e}"))
     };
@@ -112,12 +122,15 @@ fn check_xml(xml: &[u8], part: &str, budget: &mut DecodeBudget) -> Result<(), Pl
         ))
     };
     let mut reader = EventReader::new(xml);
-    let mut depth = 0usize;
+    // How many children each open element keeps in a `Vec`.
+    let mut open: Vec<usize> = Vec::new();
     let mut nesting = 0usize;
+    let mut text = 0;
     loop {
         match reader.next_event().map_err(|e| malformed(e.to_string()))? {
             XmlEvent::StartElement { name, .. } => {
-                depth += 1;
+                let cost = element_cost(&name.local_name, open.last_mut());
+                open.push(0);
                 if is_container(&name.local_name) {
                     nesting += 1;
                 }
@@ -127,22 +140,26 @@ fn check_xml(xml: &[u8], part: &str, budget: &mut DecodeBudget) -> Result<(), Pl
                         MAX_NESTING,
                     ));
                 }
-                if depth > MAX_ELEMENT_DEPTH {
+                if open.len() > MAX_ELEMENT_DEPTH {
                     return Err(too_deep("elements", MAX_ELEMENT_DEPTH));
                 }
-                budget.add_bytes(element_cost(&name.local_name))?;
+                budget.hold(cost)?;
             }
-            // The parser checks that end tags match, so neither count can underflow.
+            // The parser checks that end tags match, so neither can go below zero.
             XmlEvent::EndElement { name } => {
-                depth = depth.saturating_sub(1);
+                open.pop();
                 if is_container(&name.local_name) {
                     nesting = nesting.saturating_sub(1);
                 }
             }
-            XmlEvent::EndDocument if depth > 0 => {
+            XmlEvent::Characters(s) => {
+                text += s.len() as u64;
+                budget.hold(text_memory(s.len()))?;
+            }
+            XmlEvent::EndDocument if !open.is_empty() => {
                 return Err(malformed("an element is never closed".into()));
             }
-            XmlEvent::EndDocument => return Ok(()),
+            XmlEvent::EndDocument => return Ok(text),
             _ => {}
         }
     }
@@ -157,20 +174,47 @@ fn is_container(local_name: &str) -> bool {
     )
 }
 
-/// Estimated memory of what `docx-rs` builds for one element: the node, its child slot in
-/// a `Vec` that may be half empty, and a few small strings.
-fn element_cost(local_name: &str) -> u64 {
-    const SMALL: usize = 128;
-    let node = match local_name {
-        "p" => size_of::<docx_rs::Paragraph>(),
-        "r" => size_of::<docx_rs::Run>(),
-        "tbl" => size_of::<docx_rs::Table>(),
-        "tr" => size_of::<docx_rs::TableRow>(),
-        "tc" => size_of::<docx_rs::TableCell>(),
-        "sdt" => size_of::<docx_rs::StructuredDataTag>(),
-        _ => 0,
+/// Memory of what `docx-rs` builds for one element, measured on documents made of each:
+/// the node, and its slot in the `Vec` of its parent, which holds `siblings` already.
+/// Elements that only set a property are folded into their parent.
+fn element_cost(local_name: &str, siblings: Option<&mut usize>) -> u64 {
+    // A property may still be a short string.
+    const PROPERTY: u64 = 32;
+    let paragraph_child = size_of::<docx_rs::ParagraphChild>();
+    let run_child = size_of::<docx_rs::RunChild>();
+    let block = size_of::<docx_rs::DocumentChild>();
+    // The size of the slot, then what the node takes on the heap.
+    let (slot, node) = match local_name {
+        "p" => (block, size_of::<docx_rs::Paragraph>()),
+        "tbl" => (block, size_of::<docx_rs::Table>() + 64),
+        "sdt" => (block, size_of::<docx_rs::StructuredDataTag>() + 48),
+        "tr" => (size_of::<docx_rs::TableChild>(), 0),
+        "tc" => (size_of::<docx_rs::TableRowChild>(), 0),
+        "r" => (paragraph_child, size_of::<docx_rs::Run>()),
+        "ins" | "del" | "moveFrom" | "moveTo" => (paragraph_child, 96),
+        "hyperlink" | "bookmarkStart" | "bookmarkEnd" | "commentRangeEnd" => (paragraph_child, 64),
+        "commentRangeStart" => (paragraph_child, 208),
+        "t" | "delText" | "tab" | "br" | "sym" | "fldChar" | "instrText" | "delInstrText" => {
+            (run_child, 0)
+        }
+        "drawing" => (run_child, size_of::<docx_rs::Drawing>()),
+        "pPrChange" => (0, size_of::<docx_rs::ParagraphProperty>() + 64),
+        _ => return PROPERTY,
     };
-    (node + SMALL) as u64
+    let slots = siblings.map_or(1, |siblings| {
+        let before = capacity(*siblings);
+        *siblings += 1;
+        capacity(*siblings) - before
+    });
+    (slots * slot) as u64 + text_memory(node)
+}
+
+/// Room of a `Vec` filled one by one with `len` values.
+fn capacity(len: usize) -> usize {
+    match len {
+        0 => 0,
+        _ => len.next_power_of_two().max(4),
+    }
 }
 
 #[cfg(test)]
@@ -195,7 +239,7 @@ mod tests {
     }
 
     fn read(data: &[u8], limits: DecodeLimits) -> Result<Vec<u8>, PluginError> {
-        document_xml(data, &mut DecodeBudget::new(limits, NAME))
+        main_part(data, &mut DecodeBudget::new(limits, NAME)).map(|part| part.xml)
     }
 
     fn message(result: Result<Vec<u8>, PluginError>) -> String {
@@ -331,12 +375,29 @@ mod tests {
     fn the_tree_is_charged_before_it_is_built() {
         let xml = nested("", "", 0).replace("<w:p>", &format!("{}<w:p>", "<w:p/>".repeat(1000)));
         let limits = DecodeLimits {
-            max_decoded_bytes: 1024 * 1024,
+            max_decoded_bytes: 512 * 1024,
             ..DecodeLimits::default()
         };
         assert!(xml.len() < 16 * 1024);
         let message = message(read(&package(&xml), limits));
         assert!(message.contains("PARSER_MAX_DECODED_MB"), "{message}");
+    }
+
+    #[test]
+    fn a_long_table_is_accepted() {
+        let cell = "<w:tc><w:tcPr><w:tcW w:w=\"900\" w:type=\"dxa\"/></w:tcPr><w:p><w:r>\
+                    <w:t>a cell</w:t></w:r></w:p></w:tc>";
+        let row = format!("<w:tr>{}</w:tr>", cell.repeat(10));
+        let xml = nested("", "", 0).replace(
+            "<w:p>",
+            &format!("<w:tbl>{}</w:tbl><w:p>", row.repeat(1000)),
+        );
+        // A sixteenth of the default limit, for a sixteenth of 16,000 rows.
+        let limits = DecodeLimits {
+            max_decoded_bytes: DecodeLimits::default().max_decoded_bytes / 16,
+            ..DecodeLimits::default()
+        };
+        read(&package(&xml), limits).unwrap();
     }
 
     #[test]
