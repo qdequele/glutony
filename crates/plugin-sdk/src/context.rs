@@ -2,7 +2,7 @@
 //! heartbeat, checkpoint progress across retries, observe cancellation, report billable
 //! usage, and reach the team's AI Gateway ([`AiTarget`]).
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use tokio::sync::mpsc;
@@ -35,8 +35,9 @@ pub struct ActivityContext {
     progress: Arc<Mutex<Option<serde_json::Value>>>,
     /// The step's share of the worker's memory.
     memory: MemoryLease,
-    /// Documents the destination accepted, whatever the step's outcome.
-    documents_written: Arc<AtomicU64>,
+    /// Documents the destination accepted, whatever the step's outcome. `None` until
+    /// this attempt counts them.
+    documents_written: Arc<Mutex<Option<u64>>>,
 }
 
 /// Key under which [`ActivityContext::heartbeat_details`] nests a checkpoint.
@@ -65,7 +66,7 @@ impl ActivityContext {
             previous_progress: None,
             progress: Arc::new(Mutex::new(None)),
             memory: MemoryLease::unlimited(),
-            documents_written: Arc::new(AtomicU64::new(0)),
+            documents_written: Arc::default(),
         }
     }
 
@@ -88,7 +89,7 @@ impl ActivityContext {
             previous_progress: None,
             progress: Arc::new(Mutex::new(None)),
             memory: MemoryLease::unlimited(),
-            documents_written: Arc::new(AtomicU64::new(0)),
+            documents_written: Arc::default(),
         }
     }
 
@@ -124,13 +125,20 @@ impl ActivityContext {
     /// Set how many documents of this step the destination has accepted so far, over
     /// every attempt. They are billed even when the step then fails, so call it as
     /// batches are accepted rather than at the end.
+    ///
+    /// The value replaces what the previous attempt counted, even when it is lower: a
+    /// retry may learn that what was accepted then failed. Leave it unset until this
+    /// attempt knows; the worker then keeps the previous attempt's count.
     pub fn set_documents_written(&self, total: u64) {
-        self.documents_written.store(total, Ordering::Relaxed);
+        if let Ok(mut written) = self.documents_written.lock() {
+            *written = Some(total);
+        }
     }
 
-    /// The last value given to [`ActivityContext::set_documents_written`].
-    pub fn documents_written(&self) -> u64 {
-        self.documents_written.load(Ordering::Relaxed)
+    /// The last value given to [`ActivityContext::set_documents_written`], or `None`
+    /// when this attempt never set one.
+    pub fn documents_written(&self) -> Option<u64> {
+        self.documents_written.lock().ok().and_then(|w| *w)
     }
 
     /// The job (workflow) this activity belongs to.
@@ -346,6 +354,16 @@ mod tests {
         // None changes nothing.
         let first = ActivityContext::noop().with_previous_progress(None);
         assert!(first.previous_progress().is_none() && first.progress().is_none());
+    }
+
+    #[test]
+    fn documents_written_are_unknown_until_set_and_may_go_down() {
+        let ctx = ActivityContext::noop();
+        assert_eq!(ctx.documents_written(), None);
+        ctx.clone().set_documents_written(50);
+        assert_eq!(ctx.documents_written(), Some(50));
+        ctx.set_documents_written(0);
+        assert_eq!(ctx.documents_written(), Some(0));
     }
 
     #[test]

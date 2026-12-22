@@ -83,8 +83,11 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod bound;
 pub mod clickhouse;
 pub mod lab;
+
+pub use bound::{MAX_REPORT_BYTES, bound_steps, short_name};
 
 use std::fmt;
 use std::sync::Arc;
@@ -411,8 +414,8 @@ impl JobUsageInput {
 /// `text` nor in `jsonb`, and at most [`MAX_JOB_ERROR_CHARS`] characters.
 ///
 /// The text can come from a tenant (a script's `throw`) and be as large as a document,
-/// while a job's usage report carries it several times in one Temporal payload, capped
-/// at 2 MB. A long text loses its middle, not its end: some errors end with what the
+/// while a job's usage report carries one per step in one Temporal payload, capped at
+/// 2 MB ([`JobUsageInput::bounded`] bounds the whole). A long text loses its middle, not its end: some errors end with what the
 /// `reason` codes are read from (`GET <long signed URL>: status 403`). Pure and
 /// idempotent, so workflow code can call it.
 pub fn clean_error(text: &str) -> String {

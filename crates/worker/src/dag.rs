@@ -7,6 +7,7 @@ use meili_ingest_plugin_sdk::{
     Backoff, INDEXER_PLUGIN, IndexReport, JobStatus, PipelineDefinition, PluginInput, PluginOutput,
     RetryConfig, StepActivityOutput, StepDefinition, StepResult, UsageUnits,
 };
+use meili_ingest_usage::{clean_error, short_name};
 
 /// Steps whose dependencies are all in `done` and that are not yet done themselves,
 /// in `order` (topological) order.
@@ -322,11 +323,15 @@ pub fn settle_round(
                 }
             }
             Err(StepFailure::Failed { message, metering }) => {
+                // Cleaned once assembled: the prefixes added on the way (branches, ids)
+                // count too. The job's error travels in payloads of its own.
+                let message = clean_error(&message);
                 round.end.get_or_insert_with(|| {
-                    RoundEnd::Failed(format!(
+                    RoundEnd::Failed(clean_error(&format!(
                         "step {} ({}) failed: {message}",
-                        step.id, step.plugin
-                    ))
+                        short_name(&step.id),
+                        short_name(&step.plugin)
+                    )))
                 });
                 stopped.push(step_row(step, JobStatus::Failed, Some(message), *metering));
             }
@@ -750,6 +755,22 @@ mod tests {
 
     fn steps(ids: &[&str]) -> Vec<StepDefinition> {
         ids.iter().map(|id| StepDefinition::new(*id, "x")).collect()
+    }
+
+    #[test]
+    fn the_job_error_stays_small_whatever_the_step_is_called() {
+        let ready = [StepDefinition::new("s".repeat(1_050_000), "p")];
+        let long = format!("{} (no_gateway)", "x".repeat(5_000));
+        let round = settle_round(&ready, vec![Err(failed(&long, StepMetering::none(1)))]);
+        let Some(RoundEnd::Failed(error)) = round.end else {
+            panic!("{:?}", round.end)
+        };
+        assert!(error.starts_with("step sss"), "{error}");
+        assert!(error.contains("(p) failed: x"), "{error}");
+        assert!(error.ends_with("(no_gateway)"), "{error}");
+        for text in [&error, round.rows[0].error.as_ref().unwrap()] {
+            assert!(text.chars().count() <= meili_ingest_usage::MAX_JOB_ERROR_CHARS);
+        }
     }
 
     #[test]

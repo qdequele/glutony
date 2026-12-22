@@ -13,6 +13,7 @@ use async_trait::async_trait;
 use futures::io::{AsyncRead, AsyncReadExt};
 use meilisearch_sdk::errors::{Error, MeilisearchCommunicationError};
 use meilisearch_sdk::request::{HttpClient, Method, parse_response};
+use meilisearch_sdk::task_info::TaskInfo;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue, USER_AGENT};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -56,6 +57,14 @@ impl TenantHttpClient {
             client,
             request_timeout: REQUEST_TIMEOUT,
         })
+    }
+
+    /// Send `body`, a JSON array of documents already serialized, to the documents route
+    /// `url`. The SDK's `add_or_replace` sends the same request but serializes documents
+    /// that must all be in memory.
+    pub(crate) async fn add_documents(&self, url: &str, body: Vec<u8>) -> Result<TaskInfo, Error> {
+        let body = Some((body, "application/json"));
+        self.send(url, reqwest::Method::POST, &(), body, 202).await
     }
 
     async fn send<Query: Serialize, Output: DeserializeOwned>(
