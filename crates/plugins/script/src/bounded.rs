@@ -41,6 +41,7 @@ pub(crate) fn install(engine: &mut Engine, meter: &Arc<Meter>) {
     split(engine);
     engine.register_fn("parse_json", parse_json);
     text(engine, meter);
+    equality(engine, meter);
     map(engine);
 }
 
@@ -375,6 +376,93 @@ fn write_json(out: &mut Text, value: &Dynamic) -> fmt::Result {
     } else {
         write!(out, "{value:?}")
     }
+}
+
+/// `==` and `!=` on arrays and maps. Rhai's measure each nested value again, out of reach
+/// of the timeout, so the time they take grows with the square of the depth.
+fn equality(engine: &mut Engine, meter: &Arc<Meter>) {
+    macro_rules! compare {
+        ($type:ty, $equal:ident) => {
+            let watch = Arc::clone(meter);
+            engine.register_fn(
+                "==",
+                move |ctx: NativeCallContext, a: &mut $type, mut b: $type| {
+                    $equal(&ctx, &watch, a, &mut b)
+                },
+            );
+            let watch = Arc::clone(meter);
+            engine.register_fn(
+                "!=",
+                move |ctx: NativeCallContext, a: &mut $type, mut b: $type| {
+                    $equal(&ctx, &watch, a, &mut b).map(|equal| !equal)
+                },
+            );
+        };
+    }
+    compare!(Array, equal_arrays);
+    compare!(Map, equal_maps);
+}
+
+fn equal_arrays(
+    ctx: &NativeCallContext,
+    meter: &Meter,
+    a: &mut Array,
+    b: &mut Array,
+) -> Result<bool> {
+    meter.check_clock();
+    if a.len() != b.len() {
+        return Ok(false);
+    }
+    for (a, b) in a.iter_mut().zip(b) {
+        let equal = equal(ctx, meter, a, b).or_else(|e| match *e {
+            // Nothing compares values of two types: they differ.
+            EvalAltResult::ErrorFunctionNotFound(ref name, _)
+                if name.starts_with("==") && a.type_id() != b.type_id() =>
+            {
+                Ok(false)
+            }
+            _ => Err(e),
+        })?;
+        if !equal {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn equal_maps(ctx: &NativeCallContext, meter: &Meter, a: &mut Map, b: &mut Map) -> Result<bool> {
+    meter.check_clock();
+    if a.len() != b.len() {
+        return Ok(false);
+    }
+    for (key, a) in a {
+        let Some(b) = b.get_mut(key) else {
+            return Ok(false);
+        };
+        if !equal(ctx, meter, a, b)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn equal(ctx: &NativeCallContext, meter: &Meter, a: &mut Dynamic, b: &mut Dynamic) -> Result<bool> {
+    if a.is_shared() || b.is_shared() {
+        // They may be the same variable, which cannot be locked twice.
+        return equal(ctx, meter, &mut a.flatten_clone(), &mut b.flatten_clone());
+    }
+    if a.is_array() && b.is_array() {
+        if let (Some(mut a), Some(mut b)) = (a.write_lock(), b.write_lock()) {
+            return equal_arrays(ctx, meter, &mut a, &mut b);
+        }
+    } else if a.is_map()
+        && b.is_map()
+        && let (Some(mut a), Some(mut b)) = (a.write_lock(), b.write_lock())
+    {
+        return equal_maps(ctx, meter, &mut a, &mut b);
+    }
+    let equal = ctx.call_native_fn_raw("==", true, &mut [a, b])?;
+    Ok(equal.as_bool().unwrap_or(false))
 }
 
 /// `map` and `zip` store what the script's function returns, which can be the cell a

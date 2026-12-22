@@ -14,7 +14,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use meili_ingest_plugin_sdk::{DecodeLimits, MemoryLease, PluginError};
@@ -22,6 +22,7 @@ use meili_ingest_plugin_sdk::{DecodeLimits, MemoryLease, PluginError};
 use crate::NAME;
 use crate::cells::Cells;
 use crate::clock::Clock;
+use crate::depth::Gauge;
 
 const MIB: i64 = 1024 * 1024;
 
@@ -43,6 +44,10 @@ const LEASE_STEP: i64 = 4 * MIB;
 /// Operations between two looks at the clock. One operation can take as long as going
 /// through the whole document, a few milliseconds per MB.
 const CLOCK_EVERY: u32 = 16;
+
+/// Operations between two looks at how deep the values are, which takes longer. A script
+/// adds a few thousand levels in between: a small part of what the stack has room for.
+const DEPTH_EVERY: u32 = 16 * CLOCK_EVERY;
 
 thread_local! {
     /// Bytes this thread allocated minus bytes it freed. Negative on a thread that frees
@@ -118,6 +123,8 @@ pub(crate) struct Meter {
     pub(crate) clock: Clock,
     /// The variables its anonymous functions read.
     pub(crate) cells: Cells,
+    /// How deep its values are nested, on a thread with the stack for it.
+    depth: OnceLock<Gauge>,
     memory: MemoryLease,
     /// Most memory the documents of the step may gain.
     max_growth: i64,
@@ -132,7 +139,7 @@ pub(crate) struct Meter {
     /// Growth kept by finished documents. Leased twice: once serialized, the output of
     /// the step takes as much again.
     kept: AtomicI64,
-    /// Operations left before the clock is read again.
+    /// Operations left before the depth is looked at again.
     unclocked: AtomicU32,
     /// Whether `stop` is set, readable on every operation.
     stopped: AtomicBool,
@@ -145,6 +152,7 @@ impl Meter {
         Self {
             clock,
             cells: Cells::default(),
+            depth: OnceLock::new(),
             memory,
             max_growth: i64::try_from(limits.max_decoded_bytes).unwrap_or(i64::MAX),
             start: heap(),
@@ -156,6 +164,11 @@ impl Meter {
             stopped: AtomicBool::new(false),
             stop: Mutex::new(None),
         }
+    }
+
+    /// Stop the scripts whose values are nested too deep for the stack.
+    pub(crate) fn watch_depth(&self, gauge: Gauge) {
+        self.depth.get_or_init(|| gauge);
     }
 
     fn stop_slot(&self) -> MutexGuard<'_, Option<Stop>> {
@@ -214,6 +227,9 @@ impl Meter {
         let size = i64::try_from(size).unwrap_or(i64::MAX);
         let allowance = DOCUMENT_HEADROOM.saturating_add(size.saturating_mul(DOCUMENT_COPIES));
         self.allowance.store(allowance, Ordering::Relaxed);
+        if let Some(depth) = self.depth.get() {
+            depth.reset();
+        }
         self.limit
             .store(heap().saturating_add(allowance), Ordering::Relaxed);
         // The JSON copy it is converted from, the bound values, the converted result.
@@ -263,8 +279,8 @@ impl Meter {
         self.cover(0).map(|_| ())
     }
 
-    /// Check the memory after an operation, and the time after a few. `false` stops the
-    /// script. The time spent waiting for other steps is not the script's.
+    /// Check the memory after an operation, and the time and the stack after a few.
+    /// `false` stops the script. The time spent waiting for other steps is not the script's.
     pub(crate) fn tick(&self) -> bool {
         if self.stopped.load(Ordering::Relaxed) {
             return false;
@@ -282,11 +298,19 @@ impl Meter {
             }
         }
         let left = self.unclocked.load(Ordering::Relaxed);
-        if left > 0 {
-            self.unclocked.store(left - 1, Ordering::Relaxed);
+        self.unclocked.store(
+            left.checked_sub(1).unwrap_or(DEPTH_EVERY - 1),
+            Ordering::Relaxed,
+        );
+        if !left.is_multiple_of(CLOCK_EVERY) {
             return true;
         }
-        self.unclocked.store(CLOCK_EVERY - 1, Ordering::Relaxed);
+        if left == 0 && self.depth.get().is_some_and(Gauge::is_passed) {
+            self.stop(Stop::Document(
+                "the script nests arrays or maps inside each other too deep".into(),
+            ));
+            return false;
+        }
         !self.clock.is_over()
     }
 
